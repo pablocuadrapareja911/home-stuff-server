@@ -31,7 +31,7 @@ services:
       - key: PUBLIC_URL
         value: https://home-stuff-server.onrender.com
       - key: ALLOWED_ORIGINS
-        value: capacitor://localhost,https://home-stuff-server.onrender.com
+        value: capacitor://localhost,https://home-stuff-server.onrender.com,https://pablocuadrapareja911.github.io
       - key: SUPABASE_STORAGE_BUCKET
         value: photos
       - key: DATABASE_URL
