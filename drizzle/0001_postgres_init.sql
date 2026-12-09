@@ -265,36 +265,8 @@ CREATE TABLE "activity_log" (
 --> statement-breakpoint
 CREATE INDEX "activity_log_household_idx" ON "activity_log" ("household_id");
 --> statement-breakpoint
--- Datos iniciales (iguales que en las migraciones SQLite 0002/0003):
--- el grupo "Mi hogar" (id 1) y las 13 categorías iniciales.
-INSERT INTO "households" ("id", "name", "invite_code", "created_at") VALUES (1, 'Mi hogar', 'MIHOGAR1', now());
---> statement-breakpoint
--- El id se puso a mano: hay que avanzar la secuencia o el próximo grupo
--- chocaría con el id 1 al insertarse.
-SELECT setval('households_id_seq', (SELECT MAX("id") FROM "households"));
---> statement-breakpoint
-INSERT INTO "categories" ("name", "section", "household_id", "created_at") VALUES ('Nevera', 'food', 1, now());
---> statement-breakpoint
-INSERT INTO "categories" ("name", "section", "household_id", "created_at") VALUES ('Congelador', 'food', 1, now());
---> statement-breakpoint
-INSERT INTO "categories" ("name", "section", "household_id", "created_at") VALUES ('Despensa', 'food', 1, now());
---> statement-breakpoint
-INSERT INTO "categories" ("name", "section", "household_id", "created_at") VALUES ('Frutas y verduras', 'food', 1, now());
---> statement-breakpoint
-INSERT INTO "categories" ("name", "section", "household_id", "created_at") VALUES ('Lácteos', 'food', 1, now());
---> statement-breakpoint
-INSERT INTO "categories" ("name", "section", "household_id", "created_at") VALUES ('Carnes y pescados', 'food', 1, now());
---> statement-breakpoint
-INSERT INTO "categories" ("name", "section", "household_id", "created_at") VALUES ('Bebidas', 'food', 1, now());
---> statement-breakpoint
-INSERT INTO "categories" ("name", "section", "household_id", "created_at") VALUES ('Otros alimentos', 'food', 1, now());
---> statement-breakpoint
-INSERT INTO "categories" ("name", "section", "household_id", "created_at") VALUES ('Cuarto de baño', 'home', 1, now());
---> statement-breakpoint
-INSERT INTO "categories" ("name", "section", "household_id", "created_at") VALUES ('Productos de limpieza', 'home', 1, now());
---> statement-breakpoint
-INSERT INTO "categories" ("name", "section", "household_id", "created_at") VALUES ('Lavandería', 'home', 1, now());
---> statement-breakpoint
-INSERT INTO "categories" ("name", "section", "household_id", "created_at") VALUES ('Higiene personal', 'home', 1, now());
---> statement-breakpoint
-INSERT INTO "categories" ("name", "section", "household_id", "created_at") VALUES ('Otros productos', 'home', 1, now());
+-- Sin datos iniciales: el grupo "Mi hogar" y sus 13 categorías los crea
+-- en tiempo de ejecución ensureHouseholds (src/actions.ts) cuando la
+-- tabla de grupos está vacía, con un código de invitación aleatorio.
+-- Antes se sembraba aquí un grupo con un código fijo y público, lo que
+-- permitía a cualquiera unirse a él conociendo el código.
