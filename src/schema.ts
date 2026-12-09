@@ -1,0 +1,380 @@
+// Esquema de Home Stuff para Postgres (Supabase): hogar compartido con
+// inventario, compra, recetas, planificador y perfiles individuales. Las
+// fotos se guardan en Supabase Storage (solo se persiste la clave en
+// `photo_blob_key`).
+//
+// Adaptación del esquema SQLite original (server/src/schema.ts del
+// artefacto de Muse). Decisiones de la migración SQLite → Postgres,
+// elegidas para tocar lo mínimo posible la lógica de `actions.ts`:
+//
+// - `id`: `serial` (autoincremento de Postgres) en vez de
+//   `integer PRIMARY KEY AUTOINCREMENT`.
+// - Fechas: `timestamptz` con `mode: "date"` (devuelve `Date` en JS).
+//   El código usa `new Date(...)` al guardar y `.getTime()` / `.toISOString()`
+//   al leer, así que con `timestamptz` no cambia ni una línea de la lógica.
+//   Con `bigint` de milisegundos habría que adaptar cada `.getTime()`.
+// - Booleanos como `integer` 0/1 (NO `boolean` de Postgres): el código
+//   compara `twoFactorEnabled === 1`, `isNewProduct === 1` y guarda
+//   `args.x ? 1 : 0`. Cambiar a booleano obligaría a tocar ~10 sitios.
+// - Enums como `text` simple (sin tipo `enum` de Postgres): la validación
+//   ya la hace zod en cada acción; un tipo enum de Postgres solo añadiría
+//   fricción en migraciones futuras.
+// - `real` → `double precision`.
+// - `auth_rate_limits.window_start` / `locked_until`: milisegundos epoch
+//   como `bigint` (`mode: "number"`), porque el código los compara con
+//   `Date.now()` (números), no con `Date`.
+// - UNIQUE: `email` y `invite_code` (y `token_hash`, `key`) con `.unique()`,
+//   como en la migración 0005 de SQLite; el índice parcial de compras
+//   (`shopping_item_id` no nulo) es un `uniqueIndex` con `.where()`.
+
+import { sql } from "drizzle-orm";
+import {
+  bigint,
+  doublePrecision,
+  index,
+  integer,
+  pgTable,
+  serial,
+  text,
+  timestamp,
+  uniqueIndex,
+} from "drizzle-orm/pg-core";
+
+// timestamptz: instante absoluto, sin sorpresas de zona horaria.
+const ts = (name: string) =>
+  timestamp(name, { mode: "date", withTimezone: true });
+
+const tsNotNull = (name: string) =>
+  timestamp(name, { mode: "date", withTimezone: true })
+    .notNull()
+    .$defaultFn(() => new Date());
+
+export const accounts = pgTable("accounts", {
+  id: serial("id").primaryKey(),
+  name: text("name").notNull(),
+  email: text("email").notNull().unique(),
+  provider: text("provider").notNull().default("password"),
+  passwordHash: text("password_hash"),
+  passwordSalt: text("password_salt"),
+  photoBlobKey: text("photo_blob_key"),
+  twoFactorEnabled: integer("two_factor_enabled").notNull().default(0),
+  twoFactorSecret: text("two_factor_secret"),
+  twoFactorPendingSecret: text("two_factor_pending_secret"),
+  backupCodes: text("backup_codes"),
+  resetCode: text("reset_code"),
+  resetCodeHash: text("reset_code_hash"),
+  resetAttempts: integer("reset_attempts").notNull().default(0),
+  resetExpiresAt: ts("reset_expires_at"),
+  createdAt: tsNotNull("created_at"),
+});
+
+// Sesiones reales de servidor: solo se guarda el hash SHA-256 del token.
+export const sessions = pgTable(
+  "sessions",
+  {
+    id: serial("id").primaryKey(),
+    tokenHash: text("token_hash").notNull().unique(),
+    accountId: integer("account_id")
+      .notNull()
+      .references(() => accounts.id),
+    expiresAt: ts("expires_at").notNull(),
+    createdAt: tsNotNull("created_at"),
+  },
+  (t) => [index("sessions_account_idx").on(t.accountId)],
+);
+
+// Contadores de intentos para rate-limit (login, recuperación, 2FA, unirse).
+// windowStart / lockedUntil son milisegundos epoch (números), no fechas.
+export const authRateLimits = pgTable("auth_rate_limits", {
+  id: serial("id").primaryKey(),
+  key: text("key").notNull().unique(),
+  count: integer("count").notNull().default(0),
+  windowStart: bigint("window_start", { mode: "number" }).notNull(),
+  lockedUntil: bigint("locked_until", { mode: "number" }),
+});
+
+export const households = pgTable("households", {
+  id: serial("id").primaryKey(),
+  name: text("name").notNull(),
+  inviteCode: text("invite_code").notNull().unique(),
+  createdByAccountId: integer("created_by_account_id").references(
+    () => accounts.id,
+  ),
+  createdAt: tsNotNull("created_at"),
+});
+
+export const members = pgTable(
+  "members",
+  {
+    id: serial("id").primaryKey(),
+    householdId: integer("household_id").references(() => households.id),
+    accountId: integer("account_id").references(() => accounts.id),
+    name: text("name").notNull(),
+    color: text("color").notNull().default("#1e6b4f"),
+    role: text("role").notNull().default("member").$type<"admin" | "member">(),
+    preferences: text("preferences"),
+    notes: text("notes"),
+    createdAt: tsNotNull("created_at"),
+  },
+  (t) => [
+    index("members_household_idx").on(t.householdId),
+    index("members_account_idx").on(t.accountId),
+  ],
+);
+
+export const categories = pgTable(
+  "categories",
+  {
+    id: serial("id").primaryKey(),
+    householdId: integer("household_id").references(() => households.id),
+    name: text("name").notNull(),
+    section: text("section").notNull().$type<"food" | "home">(),
+    createdAt: tsNotNull("created_at"),
+  },
+  (t) => [index("categories_household_idx").on(t.householdId)],
+);
+
+export const products = pgTable(
+  "products",
+  {
+    id: serial("id").primaryKey(),
+    householdId: integer("household_id").references(() => households.id),
+    name: text("name").notNull(),
+    brand: text("brand"),
+    category: text("category").notNull(),
+    section: text("section").notNull().default("food").$type<"food" | "home">(),
+    packageQuantity: doublePrecision("package_quantity").notNull(),
+    currentQuantity: doublePrecision("current_quantity").notNull(),
+    unit: text("unit").notNull(),
+    lowThreshold: integer("low_threshold").notNull().default(20),
+    ingredients: text("ingredients"),
+    // JSON: {energyKcal, protein, fat, saturatedFat, carbs, sugars, fiber, salt} por 100 g/ml
+    nutrition: text("nutrition"),
+    notes: text("notes"),
+    // JSON: {positives[], improvements[], additives[], processingLevel, summary}
+    aiAnalysis: text("ai_analysis"),
+    photoBlobKey: text("photo_blob_key"),
+    nutritionPhotoBlobKey: text("nutrition_photo_blob_key"),
+    ingredientsPhotoBlobKey: text("ingredients_photo_blob_key"),
+    typicalDurationDays: doublePrecision("typical_duration_days"),
+    createdAt: tsNotNull("created_at"),
+    updatedAt: tsNotNull("updated_at"),
+  },
+  (t) => [index("products_household_idx").on(t.householdId)],
+);
+
+export const productRatings = pgTable(
+  "product_ratings",
+  {
+    id: serial("id").primaryKey(),
+    productId: integer("product_id")
+      .notNull()
+      .references(() => products.id),
+    memberId: integer("member_id")
+      .notNull()
+      .references(() => members.id),
+    stars: integer("stars"),
+    sentiment: text("sentiment").$type<"positive" | "negative">(),
+    comment: text("comment"),
+    buyAgain: integer("buy_again"),
+    createdAt: tsNotNull("created_at"),
+  },
+  (t) => [index("product_ratings_product_idx").on(t.productId)],
+);
+
+export const shoppingItems = pgTable(
+  "shopping_items",
+  {
+    id: serial("id").primaryKey(),
+    householdId: integer("household_id").references(() => households.id),
+    productId: integer("product_id").references(() => products.id),
+    freeName: text("free_name"),
+    quantity: doublePrecision("quantity").notNull(),
+    unit: text("unit").notNull(),
+    note: text("note"),
+    requestedBy: integer("requested_by")
+      .notNull()
+      .references(() => members.id),
+    isNewProduct: integer("is_new_product").notNull().default(0),
+    createdAt: tsNotNull("created_at"),
+  },
+  (t) => [index("shopping_items_household_idx").on(t.householdId)],
+);
+
+export const purchases = pgTable(
+  "purchases",
+  {
+    id: serial("id").primaryKey(),
+    householdId: integer("household_id").references(() => households.id),
+    productId: integer("product_id").references(() => products.id),
+    name: text("name").notNull(),
+    quantity: doublePrecision("quantity").notNull(),
+    unit: text("unit").notNull(),
+    price: doublePrecision("price"),
+    boughtBy: integer("bought_by")
+      .notNull()
+      .references(() => members.id),
+    shoppingItemId: integer("shopping_item_id"),
+    purchasedAt: tsNotNull("purchased_at"),
+  },
+  (t) => [
+    index("purchases_household_idx").on(t.householdId),
+    // Anti-doble-compra: un ítem de la lista solo se puede comprar una vez.
+    uniqueIndex("purchases_shopping_item_unique")
+      .on(t.shoppingItemId)
+      .where(sql`${t.shoppingItemId} IS NOT NULL`),
+  ],
+);
+
+export const stockMovements = pgTable(
+  "stock_movements",
+  {
+    id: serial("id").primaryKey(),
+    householdId: integer("household_id").references(() => households.id),
+    productId: integer("product_id")
+      .notNull()
+      .references(() => products.id),
+    delta: doublePrecision("delta").notNull(),
+    reason: text("reason").notNull().$type<"initial" | "purchase" | "consumption" | "manual">(),
+    note: text("note"),
+    memberId: integer("member_id").references(() => members.id),
+    createdAt: tsNotNull("created_at"),
+  },
+  (t) => [
+    index("stock_movements_household_idx").on(t.householdId),
+    index("stock_movements_product_idx").on(t.productId),
+  ],
+);
+
+export const recipes = pgTable(
+  "recipes",
+  {
+    id: serial("id").primaryKey(),
+    householdId: integer("household_id").references(() => households.id),
+    name: text("name").notNull(),
+    description: text("description"),
+    instructions: text("instructions"),
+    prepMinutes: integer("prep_minutes"),
+    difficulty: text("difficulty").$type<"fácil" | "media" | "difícil">(),
+    mealCategories: text("meal_categories").notNull().default("[]"),
+    tags: text("tags").notNull().default("[]"),
+    externalUrl: text("external_url"),
+    videoUrl: text("video_url"),
+    notes: text("notes"),
+    photoBlobKey: text("photo_blob_key"),
+    createdBy: integer("created_by").references(() => members.id),
+    createdAt: tsNotNull("created_at"),
+  },
+  (t) => [index("recipes_household_idx").on(t.householdId)],
+);
+
+export const recipeIngredients = pgTable(
+  "recipe_ingredients",
+  {
+    id: serial("id").primaryKey(),
+    recipeId: integer("recipe_id")
+      .notNull()
+      .references(() => recipes.id),
+    productId: integer("product_id").references(() => products.id),
+    ingredientName: text("ingredient_name").notNull(),
+    baseQuantity: doublePrecision("base_quantity").notNull(),
+    unit: text("unit").notNull(),
+  },
+  (t) => [index("recipe_ingredients_recipe_idx").on(t.recipeId)],
+);
+
+export const memberPortions = pgTable(
+  "member_portions",
+  {
+    id: serial("id").primaryKey(),
+    recipeId: integer("recipe_id")
+      .notNull()
+      .references(() => recipes.id),
+    recipeIngredientId: integer("recipe_ingredient_id")
+      .notNull()
+      .references(() => recipeIngredients.id),
+    memberId: integer("member_id")
+      .notNull()
+      .references(() => members.id),
+    quantity: doublePrecision("quantity").notNull(),
+  },
+  (t) => [index("member_portions_recipe_idx").on(t.recipeId)],
+);
+
+export const mealPlans = pgTable(
+  "meal_plans",
+  {
+    id: serial("id").primaryKey(),
+    householdId: integer("household_id").references(() => households.id),
+    date: text("date").notNull(), // YYYY-MM-DD, día civil del usuario
+    mealSlot: text("meal_slot").notNull().$type<"desayuno" | "media_mañana" | "almuerzo" | "merienda" | "cena">(),
+    recipeId: integer("recipe_id").references(() => recipes.id),
+    dishName: text("dish_name").notNull(),
+    note: text("note"),
+    photoBlobKey: text("photo_blob_key"),
+    externalUrl: text("external_url"),
+    videoUrl: text("video_url"),
+    createdBy: integer("created_by").references(() => members.id),
+    preparedAt: ts("prepared_at"),
+    createdAt: tsNotNull("created_at"),
+  },
+  (t) => [index("meal_plans_household_idx").on(t.householdId)],
+);
+
+export const mealParticipants = pgTable(
+  "meal_participants",
+  {
+    id: serial("id").primaryKey(),
+    mealPlanId: integer("meal_plan_id")
+      .notNull()
+      .references(() => mealPlans.id),
+    memberId: integer("member_id")
+      .notNull()
+      .references(() => members.id),
+  },
+  (t) => [index("meal_participants_plan_idx").on(t.mealPlanId)],
+);
+
+export const mealProposals = pgTable(
+  "meal_proposals",
+  {
+    id: serial("id").primaryKey(),
+    householdId: integer("household_id").references(() => households.id),
+    date: text("date").notNull(),
+    mealSlot: text("meal_slot").notNull().$type<"desayuno" | "media_mañana" | "almuerzo" | "merienda" | "cena">(),
+    recipeId: integer("recipe_id").references(() => recipes.id),
+    dishName: text("dish_name").notNull(),
+    proposedBy: integer("proposed_by")
+      .notNull()
+      .references(() => members.id),
+    createdAt: tsNotNull("created_at"),
+  },
+  (t) => [index("meal_proposals_household_idx").on(t.householdId)],
+);
+
+export const proposalVotes = pgTable(
+  "proposal_votes",
+  {
+    id: serial("id").primaryKey(),
+    proposalId: integer("proposal_id")
+      .notNull()
+      .references(() => mealProposals.id),
+    memberId: integer("member_id")
+      .notNull()
+      .references(() => members.id),
+  },
+  (t) => [index("proposal_votes_proposal_idx").on(t.proposalId)],
+);
+
+export const activityLog = pgTable(
+  "activity_log",
+  {
+    id: serial("id").primaryKey(),
+    householdId: integer("household_id").references(() => households.id),
+    memberId: integer("member_id").references(() => members.id),
+    type: text("type").notNull(),
+    description: text("description").notNull(),
+    createdAt: tsNotNull("created_at"),
+  },
+  (t) => [index("activity_log_household_idx").on(t.householdId)],
+);
