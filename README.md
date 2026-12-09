@@ -28,7 +28,7 @@ y servidor gratis en **Render** (recomendado, sin tarjeta) o Fly.io
 |---|---|
 | `src/actions.ts` | Acciones del artefacto, con PATCH-1 (email) y PATCH-2 (Postgres). |
 | `src/schema.ts` | Esquema Drizzle para Postgres (`pg-core`), 19 tablas. |
-| `drizzle/` | Migración consolidada `0001_postgres_init.sql` (las 5 de SQLite en una, porque en Supabase se empieza vacío) + `meta/_journal.json`. |
+| `drizzle/` | Migración consolidada `0001_postgres_init.sql` (las 5 de SQLite en una, porque en Supabase se empieza vacío; sin datos iniciales: el grupo "Mi hogar" lo crea `ensureHouseholds` con código aleatorio) + `0002_regenerate_seed_invite_code.sql` (regenera el código de cualquier grupo que aún tenga el código fijo de la siembra inicial) + `meta/_journal.json`. |
 | `src/db.ts` | Driver `postgres` (postgres.js) + Drizzle; `prepare: false` (obligatorio con el pooler de Supabase en modo transacción, puerto 6543); aplica las migraciones al arrancar. |
 | `src/server.ts` | HTTP con Bun: `POST /actions`, `GET /health`, `GET /blobs/*`, `GET /join`. |
 | `src/blobs.ts` | Fotos en Supabase Storage (bucket público `photos`) si hay credenciales; disco local como fallback en desarrollo. |
