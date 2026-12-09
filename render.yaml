@@ -1,0 +1,46 @@
+# render.yaml — Home Stuff (servidor alojado)
+# VÍA RECOMENDADA: Render gratis, SIN tarjeta.
+# Despliegue: conecta el repo en render.com → New → Blueprint → este
+# archivo, o crea el Web Service a mano con estos mismos valores.
+# NO desplegado todavía: faltan las claves de Supabase (ver README.md).
+#
+# Plan gratis de Render (verificado diciembre de 2026):
+# - Sin tarjeta, 750 h de instancia al mes por workspace, 512 MB RAM.
+# - La instancia SE DUERME tras 15 min sin tráfico y tarda ~1 min en
+#   despertar. La primera petición tras dormir es lenta; las siguientes,
+#   normales. No se pierde NADA al dormir: la base está en Supabase y las
+#   fotos en Supabase Storage, no en el disco local.
+# - 500 min de build al mes (suficiente: cada despliegue tarda 1-2 min).
+# - El Postgres gratis de Render NO se usa (caduca); la base es Supabase.
+#
+# Las variables marcadas `sync: false` se ponen en el panel de Render
+# (Environment → Environment Variables) y nunca en este archivo.
+
+services:
+  - type: web
+    name: home-stuff-server
+    # Docker, no Node: el runtime Node de Render no trae Bun y el
+    # buildCommand con `bun install` fallaría. Con Docker se usa el
+    # Dockerfile del repo (oven/bun:1), que ya instala y arranca todo.
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    region: frankfurt
+    healthCheckPath: /health
+    envVars:
+      - key: PUBLIC_URL
+        value: https://home-stuff-server.onrender.com
+      - key: ALLOWED_ORIGINS
+        value: capacitor://localhost,https://home-stuff-server.onrender.com
+      - key: SUPABASE_STORAGE_BUCKET
+        value: photos
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: RESEND_FROM
+        sync: false

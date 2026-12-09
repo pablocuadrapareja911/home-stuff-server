@@ -1,0 +1,54 @@
+# fly.toml — Home Stuff (servidor alojado, Supabase)
+# ALTERNATIVA con tarjeta. La vía recomendada sin tarjeta es Render gratis
+# (ver render.yaml y README.md). Despliegue con: fly launch / fly deploy.
+# NO desplegado todavía: hacen falta cuenta de Fly.io y tarjeta.
+#
+# Plan Free de Fly.io (noviembre de 2026): 5 $ de crédito al mes con
+# tarjeta. 1 máquina shared-cpu-1x con 256 MB (~2,19 $/mes siempre
+# encendida) cabe en el crédito: la factura sería 0 $. Sin volumen: la base
+# de datos vive en Supabase (Postgres) y las fotos en Supabase Storage, así
+# que la máquina no guarda nada en disco.
+# RIESGO: si el uso pasa de 5 $ en un mes, Fly pasa a pago por uso y cobra
+# TODO el mes desde el primer céntimo, sin tope. Vigilar el consumo en el
+# panel de Fly.io (Billing). Ver README.md.
+#
+# Secretos (poner antes del primer despliegue, nunca en este archivo):
+#   fly secrets set DATABASE_URL="postgres://postgres.<ref>:<clave>@aws-0-eu-west-1.pooler.supabase.com:6543/postgres"
+#   fly secrets set SUPABASE_URL="https://<ref>.supabase.co"
+#   fly secrets set SUPABASE_SERVICE_ROLE_KEY="<clave service_role>"
+#   fly secrets set RESEND_API_KEY="<redacted>"   (opcional, email de recuperación)
+
+app = "home-stuff-server"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8080"
+  SUPABASE_STORAGE_BUCKET = "photos"
+  # PUBLIC_URL y ALLOWED_ORIGINS se fijan tras el primer despliegue, con la
+  # URL real *.fly.dev (ver README.md). Sin PUBLIC_URL, las fotos saldrían
+  # con http://localhost:8080 y no se verían en la app.
+  # PUBLIC_URL = "https://home-stuff-server.fly.dev"
+  # ALLOWED_ORIGINS = "capacitor://localhost,https://home-stuff-server.fly.dev"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  processes = ["app"]
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    path = "/health"
+    protocol = "http"
+    timeout = "5s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
