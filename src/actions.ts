@@ -255,12 +255,34 @@ const movementOut = z.object({
   createdAt: z.string(),
 });
 
+const recipeAlternativeSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  quantity: z.number().positive().max(1_000_000),
+  unit: unitField,
+  note: z.string().trim().min(1).max(300).nullable().optional(),
+});
+type RecipeAlternative = z.infer<typeof recipeAlternativeSchema>;
+
+/** Ingrediente al crear o editar una receta (sin id; updateRecipe añade `id`). */
+const recipeIngredientInputBase = z.object({
+  productId: z.number().int().positive().nullable().optional(),
+  name: z.string().trim().min(1).max(120),
+  quantity: z.number().positive().max(1_000_000),
+  unit: unitField,
+  alternatives: z.array(recipeAlternativeSchema).max(12).optional(),
+  selectedAlternative: z.number().int().min(0).max(11).optional(),
+});
+
 const recipeIngredientOut = z.object({
   id: z.number(),
   productId: z.number().nullable(),
   name: z.string(),
   baseQuantity: z.number(),
   unit: z.string(),
+  /** Opciones con "o" ([{name, quantity, unit, note?}]) o [] si es uno solo. */
+  alternatives: z.array(recipeAlternativeSchema),
+  /** Índice de la alternativa elegida (0 = la primera; sin alternativas, 0). */
+  selectedAlternative: z.number(),
 });
 
 const recipeOut = z.object({
@@ -301,6 +323,12 @@ const mealPlanOut = z.object({
   createdBy: z.number().nullable(),
   preparedAt: z.string().nullable(),
   participantIds: z.array(z.number()),
+  /** Serie de repetición (v1.0.34): grupo compartido por sus apariciones, o null. */
+  repeatGroupId: z.string().nullable(),
+  /** Regla de repetición en JSON ({kind, days?, until}), o null si no se repite. */
+  repeatRule: z.string().nullable(),
+  /** Hasta cuándo se repite (YYYY-MM-DD), o null si no se repite. */
+  repeatUntil: z.string().nullable(),
 });
 
 const proposalOut = z.object({
@@ -311,6 +339,8 @@ const proposalOut = z.object({
   dishName: z.string(),
   proposedBy: z.number(),
   voterIds: z.array(z.number()),
+  /** Comentarios en la propuesta (v1.0.34). */
+  commentCount: z.number(),
 });
 
 const activityOut = z.object({
@@ -357,6 +387,118 @@ function parseStringArray(raw: string): string[] {
   return Array.isArray(parsed)
     ? parsed.filter((v): v is string => typeof v === "string")
     : [];
+}
+
+/** Alternativas guardadas (JSON) -> lista validada, o [] si no hay. */
+function parseAlternatives(raw: string | null): RecipeAlternative[] {
+  const parsed = parseJson<unknown>(raw);
+  if (!Array.isArray(parsed)) return [];
+  const out: RecipeAlternative[] = [];
+  for (const v of parsed) {
+    const r = recipeAlternativeSchema.safeParse(v);
+    if (r.success) out.push(r.data);
+  }
+  return out;
+}
+
+/**
+ * Ingrediente que llega del cliente (crear o editar receta). Si trae
+ * alternativas, el nombre, la cantidad y la unidad guardados son los
+ * de la elegida (selectedAlternative, por defecto la primera); si no
+ * trae, como siempre. Devuelve lo que se guarda en la fila.
+ */
+function resolveIngredientInput(i: {
+  productId?: number | null;
+  name: string;
+  quantity: number;
+  unit: string;
+  alternatives?: RecipeAlternative[];
+  selectedAlternative?: number;
+}): {
+  productId: number | null;
+  name: string;
+  quantity: number;
+  unit: string;
+  alternativesJson: string | null;
+  selectedAlternative: number;
+} {
+  const alts = i.alternatives ?? [];
+  if (alts.length === 0) {
+    return {
+      productId: i.productId ?? null,
+      name: i.name,
+      quantity: i.quantity,
+      unit: i.unit,
+      alternativesJson: null,
+      selectedAlternative: 0,
+    };
+  }
+  const idx = i.selectedAlternative ?? 0;
+  if (idx < 0 || idx >= alts.length)
+    throw new Error("La alternativa elegida no existe.");
+  const chosen = alts[idx];
+  if (!chosen) throw new Error("La alternativa elegida no existe.");
+  return {
+    productId: i.productId ?? null,
+    name: chosen.name,
+    quantity: chosen.quantity,
+    unit: chosen.unit,
+    alternativesJson: JSON.stringify(alts),
+    selectedAlternative: idx,
+  };
+}
+
+// ---------- Repetición de comidas (v1.0.34) ----------
+
+const repeatRuleSchema = z.object({
+  kind: z.enum(["daily", "weekdays", "weekends", "weekly", "custom"]),
+  /** Días de la semana JS (0=domingo…6=sábado), solo para kind=custom. */
+  days: z.array(z.number().int().min(0).max(6)).max(7).optional(),
+  until: dateField,
+});
+type RepeatRule = z.infer<typeof repeatRuleSchema>;
+
+/**
+ * Fechas (YYYY-MM-DD) de una repetición: el primer día siempre, y
+ * luego los días que tocan según la regla hasta `until` incluido.
+ * Como mucho 4 semanas (28 días) desde el primer día y 31 apariciones:
+ * si `until` pasa de ahí, se recorta. Días civiles en UTC para no
+ * depender de la zona horaria del servidor.
+ */
+function repeatOccurrences(
+  start: string,
+  rule: RepeatRule,
+): string[] {
+  const parse = (s: string) => {
+    const [y, m, d] = s.split("-").map(Number);
+    return new Date(Date.UTC(y ?? 1970, (m ?? 1) - 1, d ?? 1));
+  };
+  const fmt = (d: Date) => d.toISOString().slice(0, 10);
+  const startDate = parse(start);
+  const maxUntil = new Date(startDate);
+  maxUntil.setUTCDate(maxUntil.getUTCDate() + 28);
+  const endDate = parse(rule.until);
+  const end = endDate > maxUntil ? maxUntil : endDate;
+  const wanted = rule.kind === "custom" ? new Set(rule.days ?? []) : null;
+  const out: string[] = [fmt(startDate)];
+  const cur = new Date(startDate);
+  cur.setUTCDate(cur.getUTCDate() + 1);
+  while (cur <= end && out.length < 31) {
+    const dow = cur.getUTCDay();
+    const take =
+      rule.kind === "daily"
+        ? true
+        : rule.kind === "weekdays"
+          ? dow >= 1 && dow <= 5
+          : rule.kind === "weekends"
+            ? dow === 0 || dow === 6
+            : rule.kind === "weekly"
+              ? (cur.getTime() - startDate.getTime()) % (7 * 86400000) === 0
+              : (wanted?.has(dow) ?? false);
+    if (take) out.push(fmt(cur));
+    cur.setUTCDate(cur.getUTCDate() + 1);
+  }
+  return out;
 }
 
 const DEFAULT_CATEGORIES: { name: string; section: "food" | "home" }[] = [
@@ -1386,7 +1528,7 @@ export const Actions = {
       const planIds = planRows.map((p) => p.id);
       const proposalIds = proposalRows.map((p) => p.id);
       const empty = <T,>(): T[] => [];
-      const [ratingRows, ingredientRows, portionRows, participantRows, voteRows] =
+      const [ratingRows, ingredientRows, portionRows, participantRows, voteRows, commentRows] =
         await Promise.all([
           productIds.length > 0
             ? db
@@ -1399,6 +1541,7 @@ export const Actions = {
                 .select()
                 .from(schema.recipeIngredients)
                 .where(inArray(schema.recipeIngredients.recipeId, recipeIds))
+                .orderBy(schema.recipeIngredients.id)
             : Promise.resolve(empty<typeof schema.recipeIngredients.$inferSelect>()),
           recipeIds.length > 0
             ? db
@@ -1418,6 +1561,12 @@ export const Actions = {
                 .from(schema.proposalVotes)
                 .where(inArray(schema.proposalVotes.proposalId, proposalIds))
             : Promise.resolve(empty<typeof schema.proposalVotes.$inferSelect>()),
+          proposalIds.length > 0
+            ? db
+                .select()
+                .from(schema.proposalComments)
+                .where(inArray(schema.proposalComments.proposalId, proposalIds))
+            : Promise.resolve(empty<typeof schema.proposalComments.$inferSelect>()),
         ]);
 
       const lastPurchaseByProduct = new Map<number, string>();
@@ -1474,6 +1623,8 @@ export const Actions = {
               name: i.ingredientName,
               baseQuantity: i.baseQuantity,
               unit: i.unit,
+              alternatives: parseAlternatives(i.alternatives),
+              selectedAlternative: i.selectedAlternative ?? 0,
             })),
         })),
       );
@@ -1559,6 +1710,9 @@ export const Actions = {
             participantIds: participantRows
               .filter((x) => x.mealPlanId === p.id)
               .map((x) => x.memberId),
+            repeatGroupId: p.repeatGroupId,
+            repeatRule: p.repeatRule,
+            repeatUntil: p.repeatUntil,
           })),
         ),
         proposals: proposalRows.map((p) => ({
@@ -1571,6 +1725,8 @@ export const Actions = {
           voterIds: voteRows
             .filter((v) => v.proposalId === p.id)
             .map((v) => v.memberId),
+          commentCount: commentRows.filter((c) => c.proposalId === p.id)
+            .length,
         })),
         activity: activityRows.map((a) => ({
           id: a.id,
@@ -2836,14 +2992,7 @@ export const Actions = {
       ...sessionField,
       photo: imageInput.nullable().optional(),
       ingredients: z
-        .array(
-          z.object({
-            productId: z.number().int().positive().nullable().optional(),
-            name: z.string().trim().min(1).max(120),
-            quantity: z.number().positive().max(1_000_000),
-            unit: unitField,
-          }),
-        )
+        .array(recipeIngredientInputBase)
         .max(40)
         .default([]),
     }),
@@ -2899,13 +3048,18 @@ export const Actions = {
             insertedId = inserted.id;
             if (args.ingredients.length > 0) {
               await tx.insert(schema.recipeIngredients).values(
-                args.ingredients.map((i) => ({
-                  recipeId: inserted.id,
-                  productId: i.productId ?? null,
-                  ingredientName: i.name,
-                  baseQuantity: i.quantity,
-                  unit: i.unit,
-                })),
+                args.ingredients.map((i) => {
+                  const resolved = resolveIngredientInput(i);
+                  return {
+                    recipeId: inserted.id,
+                    productId: resolved.productId,
+                    ingredientName: resolved.name,
+                    baseQuantity: resolved.quantity,
+                    unit: resolved.unit,
+                    alternatives: resolved.alternativesJson,
+                    selectedAlternative: resolved.selectedAlternative,
+                  };
+                }),
               );
             }
           },
@@ -2946,12 +3100,8 @@ export const Actions = {
       ...sessionField,
       ingredients: z
         .array(
-          z.object({
+          recipeIngredientInputBase.extend({
             id: z.number().int().positive().nullable().optional(),
-            productId: z.number().int().positive().nullable().optional(),
-            name: z.string().trim().min(1).max(120),
-            quantity: z.number().positive().max(1_000_000),
-            unit: unitField,
           }),
         )
         .max(40)
@@ -3040,16 +3190,19 @@ export const Actions = {
           }
         }
         for (const ing of ingredients) {
+          const resolved = resolveIngredientInput(ing);
           if (ing.id != null) {
             const ingredientId = ing.id;
             steps.push((tx) =>
               tx
                 .update(schema.recipeIngredients)
                 .set({
-                  productId: ing.productId ?? null,
-                  ingredientName: ing.name,
-                  baseQuantity: ing.quantity,
-                  unit: ing.unit,
+                  productId: resolved.productId,
+                  ingredientName: resolved.name,
+                  baseQuantity: resolved.quantity,
+                  unit: resolved.unit,
+                  alternatives: resolved.alternativesJson,
+                  selectedAlternative: resolved.selectedAlternative,
                 })
                 .where(eq(schema.recipeIngredients.id, ingredientId)),
             );
@@ -3057,10 +3210,12 @@ export const Actions = {
             steps.push((tx) =>
               tx.insert(schema.recipeIngredients).values({
                 recipeId: id,
-                productId: ing.productId ?? null,
-                ingredientName: ing.name,
-                baseQuantity: ing.quantity,
-                unit: ing.unit,
+                productId: resolved.productId,
+                ingredientName: resolved.name,
+                baseQuantity: resolved.quantity,
+                unit: resolved.unit,
+                alternatives: resolved.alternativesJson,
+                selectedAlternative: resolved.selectedAlternative,
               }),
             );
           }
@@ -3171,6 +3326,65 @@ export const Actions = {
     },
   }),
 
+  selectIngredientAlternative: defineAction({
+    description:
+      "Elige qué alternativa se toma en un ingrediente con opciones («40 gr de arroz o 210 gr de patata»): la elegida pasa a ser el nombre, la cantidad y la unidad del ingrediente, así manda en «Se necesitan», el semáforo, la lista de la compra y el descuento al preparar. Las cantidades personales y el producto vinculado eran de la opción anterior y se restablecen.",
+    request: z.object({
+      recipeId: z.number().int().positive(),
+      recipeIngredientId: z.number().int().positive(),
+      alternativeIndex: z.number().int().min(0).max(11),
+      ...sessionField,
+    }),
+    response: okOut,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const account = await requireSession(db, args.sessionToken);
+      await assertRecipeAccess(db, account, args.recipeId);
+      const rows = await db
+        .select()
+        .from(schema.recipeIngredients)
+        .where(
+          and(
+            eq(schema.recipeIngredients.id, args.recipeIngredientId),
+            eq(schema.recipeIngredients.recipeId, args.recipeId),
+          ),
+        )
+        .limit(1);
+      const ing = rows[0];
+      if (!ing) throw new Error("Ese ingrediente no existe en la receta.");
+      const alts = parseAlternatives(ing.alternatives);
+      if (alts.length === 0)
+        throw new Error("Ese ingrediente no tiene alternativas para elegir.");
+      if (args.alternativeIndex >= alts.length)
+        throw new Error("La alternativa elegida no existe.");
+      const chosen = alts[args.alternativeIndex];
+      if (!chosen) throw new Error("La alternativa elegida no existe.");
+      await inTransaction(db, [
+        (tx) =>
+          tx
+            .update(schema.recipeIngredients)
+            .set({
+              ingredientName: chosen.name,
+              baseQuantity: chosen.quantity,
+              unit: chosen.unit,
+              selectedAlternative: args.alternativeIndex,
+              // El producto vinculado era de la opción anterior.
+              productId: null,
+            })
+            .where(eq(schema.recipeIngredients.id, ing.id)),
+        // Las cantidades personales eran de la opción anterior.
+        (tx) =>
+          tx
+            .delete(schema.memberPortions)
+            .where(
+              eq(schema.memberPortions.recipeIngredientId, args.recipeIngredientId),
+            ),
+      ]);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
   // ---------- Planificador ----------
   planMeal: defineAction({
     description:
@@ -3186,10 +3400,18 @@ export const Actions = {
       participantIds: z.array(z.number().int().positive()).max(50).default([]),
       createdBy: z.number().int().positive().nullable().optional(),
       householdId: z.number().int().positive().nullable().optional(),
+      /** Repetición (v1.0.34): si viene, se crean las apariciones hasta `until` (máx. 4 semanas). */
+      repeat: repeatRuleSchema.optional(),
       ...sessionField,
       photo: imageInput.nullable().optional(),
     }),
-    response: idOut,
+    response: z.object({
+      id: z.number(),
+      /** Apariciones creadas (1 sin repetición). */
+      created: z.number(),
+      /** Días saltados porque esa receta ya estaba planificada ahí. */
+      skipped: z.number(),
+    }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
@@ -3245,6 +3467,70 @@ export const Actions = {
       const photoBlobKey = args.photo
         ? await storeImage(ctx, args.photo, "meals")
         : null;
+      // Repetición (v1.0.34): el primer día siempre, y luego los días
+      // que tocan según la regla. Las apariciones son filas reales que
+      // comparten `repeatGroupId`, así el planificador, el anti-duplicado
+      // y el borrado de una sola aparición funcionan sin cambios.
+      const repeat = args.repeat ?? null;
+      const occurrences = repeat
+        ? repeatOccurrences(args.date, repeat)
+        : [args.date];
+      const repeatGroupId = repeat
+        ? `repeat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+        : null;
+      const repeatUntil = repeat ? occurrences[occurrences.length - 1] ?? null : null;
+      const isDuplicateError = (err: unknown) => {
+        // Drizzle envuelve el error de Postgres en `cause` (el código
+        // 23505 va en cause.code, no en err.code) y el mensaje es
+        // "Failed query: ..." sin el nombre del índice.
+        const code = (err as { code?: unknown })?.code;
+        const cause = (err as {
+          cause?: { code?: unknown; message?: string; detail?: string };
+        })?.cause;
+        const msg = err instanceof Error ? err.message : "";
+        return (
+          code === "23505" ||
+          cause?.code === "23505" ||
+          msg.includes("meal_plans_unique") ||
+          (cause?.message ?? "").includes("meal_plans_unique") ||
+          (cause?.detail ?? "").includes("meal_plans_unique")
+        );
+      };
+      const insertOne = async (date: string, tx?: Tx) => {
+        const insertInto = async (dbOrTx: typeof db | Tx) => {
+          const rows = await dbOrTx
+            .insert(schema.mealPlans)
+            .values({
+              householdId: planHouseholdId,
+              date,
+              mealSlot: args.mealSlot,
+              recipeId: args.recipeId ?? null,
+              dishName: args.dishName,
+              note: args.note ?? null,
+              externalUrl: args.externalUrl ?? null,
+              videoUrl: args.videoUrl ?? null,
+              photoBlobKey,
+              createdBy: args.createdBy ?? null,
+              repeatGroupId,
+              repeatRule: repeat ? JSON.stringify(repeat) : null,
+              repeatUntil,
+            })
+            .returning({ id: schema.mealPlans.id });
+          const inserted = rows[0];
+          if (!inserted) throw new Error("No se pudo planificar la comida.");
+          const uniqueParticipants = [...new Set(args.participantIds)];
+          if (uniqueParticipants.length > 0) {
+            await dbOrTx.insert(schema.mealParticipants).values(
+              uniqueParticipants.map((memberId) => ({
+                mealPlanId: inserted.id,
+                memberId,
+              })),
+            );
+          }
+          return inserted.id;
+        };
+        return tx ? insertInto(tx) : insertInto(db);
+      };
       // La comida y sus participantes van en una única transacción (todo
       // o nada). Si algo falla después de subir la foto, se borra para
       // no dejar un blob huérfano.
@@ -3252,33 +3538,7 @@ export const Actions = {
       try {
         await inTransaction(db, [
           async (tx) => {
-            const rows = await tx
-              .insert(schema.mealPlans)
-              .values({
-                householdId: planHouseholdId,
-                date: args.date,
-                mealSlot: args.mealSlot,
-                recipeId: args.recipeId ?? null,
-                dishName: args.dishName,
-                note: args.note ?? null,
-                externalUrl: args.externalUrl ?? null,
-                videoUrl: args.videoUrl ?? null,
-                photoBlobKey,
-                createdBy: args.createdBy ?? null,
-              })
-              .returning({ id: schema.mealPlans.id });
-            const inserted = rows[0];
-            if (!inserted) throw new Error("No se pudo planificar la comida.");
-            insertedId = inserted.id;
-            const uniqueParticipants = [...new Set(args.participantIds)];
-            if (uniqueParticipants.length > 0) {
-              await tx.insert(schema.mealParticipants).values(
-                uniqueParticipants.map((memberId) => ({
-                  mealPlanId: inserted.id,
-                  memberId,
-                })),
-              );
-            }
+            insertedId = await insertOne(args.date, tx);
           },
         ]);
       } catch (err) {
@@ -3286,9 +3546,7 @@ export const Actions = {
         // Dos peticiones a la vez pueden pasar la comprobación de
         // arriba: el índice único (0007) rechaza la segunda con 23505
         // y se traduce al mismo mensaje claro.
-        const code = (err as { code?: unknown })?.code;
-        const msg = err instanceof Error ? err.message : "";
-        if (code === "23505" || msg.includes("meal_plans_unique")) {
+        if (isDuplicateError(err)) {
           throw new Error(
             "Esa receta ya está planificada para ese día y esa comida.",
           );
@@ -3296,15 +3554,36 @@ export const Actions = {
         throw err;
       }
       if (insertedId == null) throw new Error("No se pudo planificar la comida.");
+      // Resto de apariciones: si en un día esa receta ya está
+      // planificada (anti-duplicado v1.0.33), se salta ese día y se
+      // cuenta, sin romper la serie. El plato libre (recipeId null)
+      // nunca choca. La foto ya está en uso por la primera aparición,
+      // así que un fallo aquí no la borra.
+      let created = 1;
+      let skipped = 0;
+      for (const date of occurrences.slice(1)) {
+        try {
+          await insertOne(date);
+          created += 1;
+        } catch (err) {
+          if (isDuplicateError(err)) {
+            skipped += 1;
+            continue;
+          }
+          throw err;
+        }
+      }
       const who = await memberName(db, args.createdBy ?? null);
       await logActivity(
         db,
         args.createdBy ?? null,
         "plan",
-        `${who} ha planificado «${args.dishName}» para el ${args.date}`,
+        repeat
+          ? `${who} ha planificado «${args.dishName}» para el ${args.date} (se repite hasta el ${repeatUntil})`
+          : `${who} ha planificado «${args.dishName}» para el ${args.date}`,
       );
       ctx.invalidateQueries();
-      return { id: insertedId };
+      return { id: insertedId, created, skipped };
     },
   }),
 
@@ -3335,6 +3614,49 @@ export const Actions = {
       await deleteBlobBestEffort(ctx, planRow.photoBlobKey);
       ctx.invalidateQueries();
       return { ok: true as const };
+    },
+  }),
+
+  deleteMealSeries: defineAction({
+    description:
+      "Elimina TODAS las apariciones de una serie de comidas repetidas (las que comparten repeatGroupId), con sus participantes. Para borrar una sola aparición se usa deleteMealPlan.",
+    request: z.object({
+      repeatGroupId: z.string().trim().min(1).max(100),
+      ...sessionField,
+    }),
+    response: z.object({ ok: z.literal(true), deleted: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const account = await requireSession(db, args.sessionToken);
+      const plans = await db
+        .select()
+        .from(schema.mealPlans)
+        .where(eq(schema.mealPlans.repeatGroupId, args.repeatGroupId));
+      if (plans.length === 0)
+        throw new Error("No hay ninguna comida en esa serie.");
+      const hid = plans[0]?.householdId;
+      if (hid != null) await assertHouseholdAccess(db, account, hid);
+      for (const p of plans) {
+        if (p.householdId != null && p.householdId !== hid)
+          throw new Error("La serie mezcla grupos distintos.");
+      }
+      const ids = plans.map((p) => p.id);
+      await inTransaction(db, [
+        (tx) =>
+          tx
+            .delete(schema.mealParticipants)
+            .where(inArray(schema.mealParticipants.mealPlanId, ids)),
+        (tx) =>
+          tx
+            .delete(schema.mealPlans)
+            .where(eq(schema.mealPlans.repeatGroupId, args.repeatGroupId)),
+      ]);
+      // Las fotos de la serie ya no las referencia nadie.
+      for (const p of plans) {
+        await deleteBlobBestEffort(ctx, p.photoBlobKey);
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const, deleted: plans.length };
     },
   }),
 
@@ -3687,7 +4009,7 @@ export const Actions = {
   }),
 
   deleteProposal: defineAction({
-    description: "Elimina una propuesta de comida y sus votos.",
+    description: "Elimina una propuesta de comida, sus votos y sus comentarios.",
     request: z.object({ id: z.number().int().positive(), ...sessionField }),
     response: okOut,
     async handler(ctx, args) {
@@ -3707,6 +4029,10 @@ export const Actions = {
           tx
             .delete(schema.proposalVotes)
             .where(eq(schema.proposalVotes.proposalId, args.id)),
+        (tx) =>
+          tx
+            .delete(schema.proposalComments)
+            .where(eq(schema.proposalComments.proposalId, args.id)),
         (tx) =>
           tx.delete(schema.mealProposals).where(eq(schema.mealProposals.id, args.id)),
       ]);
@@ -3763,6 +4089,112 @@ export const Actions = {
       }
       ctx.invalidateQueries();
       return { ok: true as const };
+    },
+  }),
+
+  // ---------- Comentarios en las propuestas (v1.0.34) ----------
+
+  addProposalComment: defineAction({
+    description:
+      "Añade un comentario de un miembro a una propuesta del planificador; se ve quién escribió qué y cuándo.",
+    request: z.object({
+      proposalId: z.number().int().positive(),
+      memberId: z.number().int().positive(),
+      text: z.string().trim().min(1).max(500),
+      ...sessionField,
+    }),
+    response: idOut,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const account = await requireSession(db, args.sessionToken);
+      const propRows = await db
+        .select()
+        .from(schema.mealProposals)
+        .where(eq(schema.mealProposals.id, args.proposalId))
+        .limit(1);
+      const propRow = propRows[0];
+      if (!propRow) throw new Error("La propuesta no existe.");
+      if (propRow.householdId != null)
+        await assertHouseholdAccess(db, account, propRow.householdId);
+      if (propRow.householdId != null) {
+        await assertActingMember(db, account, propRow.householdId, args.memberId);
+      } else {
+        await actingMemberHousehold(db, account, args.memberId);
+      }
+      const rows = await db
+        .insert(schema.proposalComments)
+        .values({
+          proposalId: args.proposalId,
+          memberId: args.memberId,
+          text: args.text,
+        })
+        .returning({ id: schema.proposalComments.id });
+      const inserted = rows[0];
+      if (!inserted) throw new Error("No se pudo guardar el comentario.");
+      ctx.invalidateQueries();
+      return { id: inserted.id };
+    },
+  }),
+
+  getProposalComments: defineAction({
+    description:
+      "Lista los comentarios de una propuesta, en orden, con el nombre y el color de quien escribió cada uno.",
+    request: z.object({
+      proposalId: z.number().int().positive(),
+      ...sessionField,
+    }),
+    response: z.object({
+      comments: z.array(
+        z.object({
+          id: z.number(),
+          memberId: z.number(),
+          memberName: z.string(),
+          memberColor: z.string(),
+          text: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const account = await requireSession(db, args.sessionToken);
+      const propRows = await db
+        .select()
+        .from(schema.mealProposals)
+        .where(eq(schema.mealProposals.id, args.proposalId))
+        .limit(1);
+      const propRow = propRows[0];
+      if (!propRow) throw new Error("La propuesta no existe.");
+      if (propRow.householdId != null)
+        await assertHouseholdAccess(db, account, propRow.householdId);
+      const rows = await db
+        .select()
+        .from(schema.proposalComments)
+        .where(eq(schema.proposalComments.proposalId, args.proposalId))
+        .orderBy(schema.proposalComments.id)
+        .limit(100);
+      const memberIds = [...new Set(rows.map((r) => r.memberId))];
+      const memberRows =
+        memberIds.length > 0
+          ? await db
+              .select()
+              .from(schema.members)
+              .where(inArray(schema.members.id, memberIds))
+          : [];
+      const byId = new Map(memberRows.map((m) => [m.id, m]));
+      return {
+        comments: rows.map((c) => {
+          const m = byId.get(c.memberId);
+          return {
+            id: c.id,
+            memberId: c.memberId,
+            memberName: m?.name ?? "Miembro",
+            memberColor: m?.color ?? "#059669",
+            text: c.text,
+            createdAt: c.createdAt.toISOString(),
+          };
+        }),
+      };
     },
   }),
 

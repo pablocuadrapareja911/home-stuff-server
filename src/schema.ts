@@ -296,6 +296,17 @@ export const recipeIngredients = pgTable(
     ingredientName: text("ingredient_name").notNull(),
     baseQuantity: doublePrecision("base_quantity").notNull(),
     unit: text("unit").notNull(),
+    // Alternativas con "o" (v1.0.34): JSON con la lista de opciones del
+    // ingrediente, cada una con su nombre, cantidad, unidad y nota
+    // opcional: [{name, quantity, unit, note?}]. NULL cuando el
+    // ingrediente es uno solo (recetas de siempre, sin cambios).
+    // `ingredientName`/`baseQuantity`/`unit` son SIEMPRE los de la
+    // alternativa elegida, así todo lo que ya existe (semáforo, compra,
+    // descuento al preparar) sigue funcionando sin tocarlo.
+    alternatives: text("alternatives"),
+    // Índice de la alternativa elegida en `alternatives` (0 = la
+    // primera). Sin alternativas, siempre 0.
+    selectedAlternative: integer("selected_alternative").notNull().default(0),
   },
   (t) => [index("recipe_ingredients_recipe_idx").on(t.recipeId)],
 );
@@ -333,10 +344,21 @@ export const mealPlans = pgTable(
     videoUrl: text("video_url"),
     createdBy: integer("created_by").references(() => members.id),
     preparedAt: ts("prepared_at"),
+    // Repetición (v1.0.34): las repeticiones se materializan en filas
+    // (una por día), así el planificador, el anti-duplicado y el borrado
+    // de una sola aparición funcionan sin cambios. Las filas de una misma
+    // serie comparten `repeatGroupId`; `repeatUntil` dice hasta cuándo se
+    // repite (como mucho 4 semanas desde el primer día). Sin repetición,
+    // los tres son NULL. `repeatRule` guarda la regla elegida en JSON
+    // ({kind: daily|weekdays|weekends|weekly|custom, days?: [0-6]}).
+    repeatGroupId: text("repeat_group_id"),
+    repeatRule: text("repeat_rule"),
+    repeatUntil: text("repeat_until"),
     createdAt: tsNotNull("created_at"),
   },
   (t) => [
     index("meal_plans_household_idx").on(t.householdId),
+    index("meal_plans_repeat_group_idx").on(t.repeatGroupId),
     // Una misma receta no se puede planificar dos veces el mismo día
     // en la misma franja (v1.0.33): el índice único lo impide aunque
     // dos peticiones lleguen a la vez; `recipe_id` NULL (plato libre)
@@ -393,6 +415,25 @@ export const proposalVotes = pgTable(
       .references(() => members.id),
   },
   (t) => [index("proposal_votes_proposal_idx").on(t.proposalId)],
+);
+
+// Comentarios en las propuestas del planificador (v1.0.34): cualquiera
+// del grupo puede comentar una propuesta; se guarda quién escribió
+// cada uno. Al borrar una propuesta se borran sus comentarios.
+export const proposalComments = pgTable(
+  "proposal_comments",
+  {
+    id: serial("id").primaryKey(),
+    proposalId: integer("proposal_id")
+      .notNull()
+      .references(() => mealProposals.id),
+    memberId: integer("member_id")
+      .notNull()
+      .references(() => members.id),
+    text: text("text").notNull(),
+    createdAt: tsNotNull("created_at"),
+  },
+  (t) => [index("proposal_comments_proposal_idx").on(t.proposalId)],
 );
 
 export const activityLog = pgTable(

@@ -101,8 +101,8 @@ const health = await fetch(`${BASE}/health`).then((r) => r.json());
 eq(health.ok, true, "health.ok");
 eq(health.db, "postgres", "health.db = postgres");
 eq(health.storage, "disk", "health.storage = disk (sin credenciales Supabase)");
-eq(health.actions, 50, "health.actions = 50");
-eq(health.version, "1.0.28", "health.version = 1.0.28 (desde package.json)");
+eq(health.actions, 54, "health.actions = 54");
+eq(health.version, "1.0.29", "health.version = 1.0.29 (desde package.json)");
 const healthRes = await fetch(`${BASE}/health`);
 check("cabecera Strict-Transport-Security", (healthRes.headers.get("strict-transport-security") ?? "").startsWith("max-age=31536000"));
 eq(healthRes.headers.get("x-content-type-options"), "nosniff", "cabecera X-Content-Type-Options: nosniff");
@@ -652,6 +652,229 @@ const planOtroDia = await call(
   pabloToken2,
 );
 check("la misma receta sí se puede planificar otro día", typeof planOtroDia.id === "number");
+
+console.log("== Alternativas con «o» (v1.0.34) ==");
+// El carbohidrato de la dieta de Pablo: "100 gr de konjac o 40 gr de
+// frijoles o 40 gr de arroz o 40 gr de quinoa o 40 gramos de cous cous
+// o 210 gr de patata,batata o 125 gr de ñoquis o 1 tortas de trigo".
+const altRecipe = await call(
+  "createRecipe",
+  {
+    name: "Comida 3 - Opción 1",
+    householdId: miHogarId,
+    createdBy: member.id,
+    ingredients: [
+      {
+        name: "Konjac",
+        quantity: 100,
+        unit: "g",
+        alternatives: [
+          { name: "Konjac", quantity: 100, unit: "g" },
+          { name: "Frijoles", quantity: 40, unit: "g" },
+          { name: "Arroz", quantity: 40, unit: "g" },
+          { name: "Quinoa", quantity: 40, unit: "g" },
+          { name: "Cous cous", quantity: 40, unit: "g" },
+          { name: "Patata, batata", quantity: 210, unit: "g" },
+          { name: "Ñoquis", quantity: 125, unit: "g" },
+          { name: "Tortas de trigo integral", quantity: 1, unit: "ud" },
+        ],
+      },
+      {
+        name: "Pollo, pavo o cerdo",
+        quantity: 200,
+        unit: "g",
+        alternatives: [
+          { name: "Pollo, pavo o cerdo", quantity: 200, unit: "g" },
+          { name: "Pescado blanco", quantity: 250, unit: "g" },
+        ],
+      },
+    ],
+  },
+  pabloToken2,
+);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+const altRow = state.recipes.find((r) => r.id === altRecipe.id);
+const carb = altRow.ingredients[0];
+eq(carb.alternatives.length, 8, "el carbohidrato guarda 8 alternativas");
+eq(carb.selectedAlternative, 0, "preseleccionada la primera (konjac)");
+eq(carb.name, "Konjac", "el nombre es el de la elegida (konjac)");
+eq(carb.baseQuantity, 100, "«Se necesitan» es 100 g con el konjac");
+const prot = altRow.ingredients[1];
+eq(prot.alternatives.length, 2, "la proteína guarda 2 alternativas");
+eq(prot.baseQuantity, 200, "«Se necesitan» es 200 g con pollo/pavo/cerdo");
+const oldRow = state.recipes.find((r) => r.id === recipe.id);
+eq(oldRow.ingredients[0].alternatives.length, 0, "la receta vieja no tiene alternativas");
+eq(oldRow.ingredients[0].selectedAlternative, 0, "la receta vieja tiene selectedAlternative 0");
+// Cambiar la elección: arroz → 40 g; patata → 210 g.
+await call(
+  "selectIngredientAlternative",
+  { recipeId: altRecipe.id, recipeIngredientId: carb.id, alternativeIndex: 2 },
+  pabloToken2,
+);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+const carbArroz = state.recipes.find((r) => r.id === altRecipe.id).ingredients[0];
+eq(carbArroz.name, "Arroz", "al elegir arroz el nombre es Arroz");
+eq(carbArroz.baseQuantity, 40, "al elegir arroz «Se necesitan» es 40 g");
+eq(carbArroz.selectedAlternative, 2, "queda guardada la elección");
+await call(
+  "selectIngredientAlternative",
+  { recipeId: altRecipe.id, recipeIngredientId: carb.id, alternativeIndex: 5 },
+  pabloToken2,
+);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+const carbPatata = state.recipes.find((r) => r.id === altRecipe.id).ingredients[0];
+eq(carbPatata.name, "Patata, batata", "al elegir patata el nombre es Patata, batata");
+eq(carbPatata.baseQuantity, 210, "al elegir patata «Se necesitan» es 210 g");
+await expectError(
+  "índice fuera de rango se rechaza",
+  () =>
+    call(
+      "selectIngredientAlternative",
+      { recipeId: altRecipe.id, recipeIngredientId: carb.id, alternativeIndex: 9 },
+      pabloToken2,
+    ),
+  "no existe",
+);
+await expectError(
+  "ingrediente sin alternativas se rechaza",
+  () =>
+    call(
+      "selectIngredientAlternative",
+      {
+        recipeId: recipe.id,
+        recipeIngredientId: oldRow.ingredients[0].id,
+        alternativeIndex: 0,
+      },
+      pabloToken2,
+    ),
+  "no tiene alternativas",
+);
+// updateRecipe conserva las alternativas (editar solo la nota).
+await call("updateRecipe", { id: altRecipe.id, notes: "nota de prueba" }, pabloToken2);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+const altRow2 = state.recipes.find((r) => r.id === altRecipe.id);
+eq(altRow2.ingredients[0].alternatives.length, 8, "updateRecipe conserva las 8 alternativas");
+eq(altRow2.ingredients[0].selectedAlternative, 5, "updateRecipe conserva la elección (patata)");
+
+console.log("== Repetir una comida planificada (v1.0.34) ==");
+const tortilla = await call(
+  "createRecipe",
+  { name: "Tortilla", householdId: miHogarId, createdBy: member.id, ingredients: [] },
+  pabloToken2,
+);
+const planMealRepeat = (date, mealSlot, repeat) =>
+  call(
+    "planMeal",
+    {
+      date,
+      mealSlot,
+      recipeId: tortilla.id,
+      dishName: "Tortilla",
+      participantIds: [member.id],
+      createdBy: member.id,
+      householdId: miHogarId,
+      repeat,
+    },
+    pabloToken2,
+  );
+// Todos los días: lun 14 → mié 16 = 3 apariciones.
+const serieDiaria = await planMealRepeat("2026-12-14", "cena", { kind: "daily", until: "2026-12-16" });
+eq(serieDiaria.created, 3, "repetir todos los días crea 3 apariciones (14, 15, 16)");
+eq(serieDiaria.skipped, 0, "sin repetición no hay saltos");
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+const serieRows = state.mealPlans.filter((p) => p.dishName === "Tortilla" && p.mealSlot === "cena");
+eq(serieRows.length, 3, "las 3 apariciones están en el plan");
+check(
+  "las apariciones comparten repeatGroupId",
+  serieRows.every((p) => p.repeatGroupId === serieRows[0].repeatGroupId && p.repeatGroupId != null),
+);
+eq(serieRows[0].repeatUntil, "2026-12-16", "se ve hasta cuándo se repite (2026-12-16)");
+const serieDiariaGroup = serieRows[0].repeatGroupId;
+// Entre semana: vie 18 → lun 21 = vie 18 y lun 21 (sáb/dom no).
+const serieSemana = await planMealRepeat("2026-12-18", "almuerzo", { kind: "weekdays", until: "2026-12-21" });
+eq(serieSemana.created, 2, "entre semana crea vie 18 y lun 21, sin finde");
+// Personalizada: lunes y jueves, 14 → 21 = lun 14, jue 17, lun 21.
+const serieCustom = await planMealRepeat("2026-12-14", "desayuno", { kind: "custom", days: [1, 4], until: "2026-12-21" });
+eq(serieCustom.created, 3, "lunes y jueves crea lun 14, jue 17 y lun 21");
+// Fines de semana: desde vie 18 → dom 20 = vie 18 (la comida que se
+// acaba de planificar) + sáb 19 y dom 20.
+const serieFinde = await planMealRepeat("2026-12-18", "merienda", { kind: "weekends", until: "2026-12-20" });
+eq(serieFinde.created, 3, "fines de semana crea vie 18, sáb 19 y dom 20");
+// Choque con el anti-duplicado (v1.0.33): planifico la tortilla
+// suelta el 15 en merienda y la serie diaria 14→16 en merienda debe
+// saltarse el 15.
+await call(
+  "planMeal",
+  {
+    date: "2026-12-15",
+    mealSlot: "merienda",
+    recipeId: tortilla.id,
+    dishName: "Tortilla",
+    participantIds: [member.id],
+    createdBy: member.id,
+    householdId: miHogarId,
+  },
+  pabloToken2,
+);
+const serieChoque = await planMealRepeat("2026-12-14", "merienda", { kind: "daily", until: "2026-12-16" });
+eq(serieChoque.created, 2, "la serie con choque crea 14 y 16");
+eq(serieChoque.skipped, 1, "el 15 se salta porque esa receta ya estaba planificada ahí");
+// Borrar toda la serie diaria (3 apariciones) y nada más.
+const delSerie = await call("deleteMealSeries", { repeatGroupId: serieDiariaGroup }, pabloToken2);
+eq(delSerie.deleted, 3, "borrar la serie elimina sus 3 apariciones");
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+eq(
+  state.mealPlans.filter((p) => p.repeatGroupId === serieDiariaGroup).length,
+  0,
+  "no queda ninguna aparición de la serie borrada",
+);
+await expectError(
+  "borrar una serie inexistente se rechaza",
+  () => call("deleteMealSeries", { repeatGroupId: "repeat-noexiste" }, pabloToken2),
+  "No hay ninguna comida",
+);
+
+console.log("== Comentarios en las propuestas (v1.0.34) ==");
+const prop = await call(
+  "proposeMeal",
+  { date: "2026-12-20", mealSlot: "almuerzo", dishName: "Tortilla", proposedBy: pabloSuegraMember.id },
+  pabloToken,
+);
+await call(
+  "addProposalComment",
+  { proposalId: prop.id, memberId: pabloSuegraMember.id, text: "Yo la hago con cebolla" },
+  pabloToken,
+);
+await call(
+  "addProposalComment",
+  { proposalId: prop.id, memberId: luciaMemberId, text: "Mejor sin cebolla" },
+  luciaToken,
+);
+const comments = await call("getProposalComments", { proposalId: prop.id }, luciaToken);
+eq(comments.comments.length, 2, "dos comentarios en la propuesta");
+eq(comments.comments[0].memberName, "Pablo", "se ve quién escribió el primero");
+eq(comments.comments[1].memberName, "Lucía", "se ve quién escribió el segundo");
+eq(comments.comments[1].memberColor, "#2563eb", "el color de Lucía es azul");
+state = await call("getState", { householdId: suegraId }, luciaToken);
+eq(
+  state.proposals.find((p) => p.id === prop.id).commentCount,
+  2,
+  "getState trae commentCount 2",
+);
+await expectError(
+  "comentario vacío se rechaza",
+  () => call("addProposalComment", { proposalId: prop.id, memberId: luciaMemberId, text: "   " }, luciaToken),
+);
+await expectError(
+  "un miembro de otro grupo no puede comentar",
+  () =>
+    call(
+      "addProposalComment",
+      { proposalId: prop.id, memberId: member.id, text: "De otro grupo" },
+      pabloToken2,
+    ),
+  "no pertenece a ese grupo",
+);
 
 console.log("== Recuperación de contraseña ==");
 const reset = await call("requestPasswordReset", { email: emailPablo });
