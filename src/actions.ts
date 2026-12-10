@@ -61,7 +61,8 @@
 // solo se reclama un grupo semilla VACÍO y `deleteAccount` borra los grupos
 // que quedan sin miembros con todos sus datos; el secreto TOTP se cifra con
 // AES-GCM (`TOTP_ENCRYPTION_KEY`) y cada código solo vale una vez (contador
-// anti-replay); `changePassword` revoca todas las sesiones; `registerAccount`
+// anti-replay); `changePassword` revoca las sesiones de otros dispositivos
+// y rota la actual (devuelve el token nuevo); `registerAccount`
 // no enumera emails (respuesta genérica); las fotos se validan por magic
 // bytes (JPEG/PNG/WebP, máx. 8 MB); el miembro con el que se actúa se valida
 // (propio o admin actuando como otro); `adjustStock` es atómico con bloqueo
@@ -83,7 +84,7 @@ import {
   type ActionsModule,
   type Ctx,
 } from "@hatch/space-sdk";
-import { and, desc, eq, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, lt, ne, sql } from "drizzle-orm";
 import * as schema from "./schema";
 
 type Db = ReturnType<Ctx["db"]>;
@@ -1268,7 +1269,7 @@ export const Actions = {
           );
         await db.insert(schema.members).values({
           name: account.name,
-          color: "#1e6b4f",
+          color: "#059669",
           role: "admin",
           householdId: newId,
           accountId: account.id,
@@ -1571,12 +1572,55 @@ export const Actions = {
     },
   }),
 
+  // ---------- Historial de compras (paginado) ----------
+  getPurchases: defineAction({
+    description:
+      "Historial de compras de un grupo, paginado de 100 en 100 para el botón «Ver más» de la lista de la compra. getState solo devuelve las 100 más recientes.",
+    request: z.object({
+      householdId: z.number().int().positive(),
+      offset: z.number().int().min(0).max(100_000).default(0),
+      limit: z.number().int().min(1).max(100).default(100),
+      ...sessionField,
+    }),
+    response: z.object({
+      purchases: z.array(purchaseOut),
+      hasMore: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const account = await requireSession(db, args.sessionToken);
+      await assertHouseholdAccess(db, account, args.householdId);
+      const rows = await db
+        .select()
+        .from(schema.purchases)
+        .where(eq(schema.purchases.householdId, args.householdId))
+        .orderBy(desc(schema.purchases.purchasedAt), desc(schema.purchases.id))
+        .limit(args.limit + 1)
+        .offset(args.offset);
+      const hasMore = rows.length > args.limit;
+      const page = hasMore ? rows.slice(0, args.limit) : rows;
+      return {
+        purchases: page.map((p) => ({
+          id: p.id,
+          productId: p.productId,
+          name: p.name,
+          quantity: p.quantity,
+          unit: p.unit,
+          price: p.price,
+          boughtBy: p.boughtBy,
+          purchasedAt: p.purchasedAt.toISOString(),
+        })),
+        hasMore,
+      };
+    },
+  }),
+
   // ---------- Miembros ----------
   createMember: defineAction({
     description: "Crea un nuevo miembro del hogar con nombre, color y rol.",
     request: z.object({
       name: nameField,
-      color: z.string().trim().min(1).max(20).default("#1e6b4f"),
+      color: z.string().trim().min(1).max(20).default("#059669"),
       role: z.enum(["admin", "member"]).default("member"),
       householdId: z.number().int().positive().nullable().optional(),
       accountId: z.number().int().positive().nullable().optional(),
@@ -1757,11 +1801,10 @@ export const Actions = {
         throw new Error("Escribe un mensaje o enlaza una receta.");
       }
       // Un mensaje por segundo por cuenta: si acaba de enviar uno, el
-      // siguiente espera. El bloqueo se consulta antes de escribir.
+      // siguiente espera. El bloqueo se consulta antes de escribir,
+      // DESPUÉS de comprobar quién escribe: si el miembro no es el
+      // propio, el error es de pertenencia, no de rate-limit.
       const chatKey = `chat:${account.id}`;
-      if (await rateLimitBlocked(db, chatKey)) {
-        throw new Error("Espera un momento antes de enviar otro mensaje.");
-      }
       // El miembro con el que se escribe tiene que ser el propio miembro
       // vinculado a la cuenta, dentro de este grupo: en el chat nadie
       // escribe como otro miembro, ni siquiera un admin.
@@ -1776,6 +1819,9 @@ export const Actions = {
       }
       if (member.accountId !== account.id) {
         throw new Error("Solo puedes escribir con tu propio miembro.");
+      }
+      if (await rateLimitBlocked(db, chatKey)) {
+        throw new Error("Espera un momento antes de enviar otro mensaje.");
       }
       // La receta enlazada, si viene, tiene que ser del mismo grupo.
       if (recipeId != null) {
@@ -2088,6 +2134,15 @@ export const Actions = {
         if (v === undefined) continue;
         set[k] = k === "nutrition" && v !== null ? JSON.stringify(v) : v;
       }
+      // El envase no puede quedar por debajo de lo que hay en casa: si
+      // se achica el envase, la cantidad actual se ajusta a él (si no,
+      // la ficha diría "Quedan 1000 g de 800 g" y Reponer sobreestima).
+      if (
+        args.packageQuantity != null &&
+        args.packageQuantity < product.currentQuantity
+      ) {
+        set.currentQuantity = args.packageQuantity;
+      }
       // Fotos sustituidas (o quitadas con null): la foto vieja queda
       // huérfana si no se borra tras guardar bien. Si la actualización
       // falla después de subir la nueva, se borra la nueva.
@@ -2319,36 +2374,85 @@ export const Actions = {
         throw new Error("Indica qué producto hay que comprar.");
       }
       const hid = await actingMemberHousehold(db, account, args.requestedBy);
+      let product: { id: number; name: string; unit: string } | null = null;
       if (args.productId != null) {
-        const product = await productRow(db, args.productId);
-        if (product.householdId !== hid)
+        const row = await productRow(db, args.productId);
+        if (row.householdId !== hid)
           throw new Error("El producto no pertenece a tu grupo.");
+        product = row;
       }
-      const rows = await db
-        .insert(schema.shoppingItems)
-        .values({
-          productId: args.productId ?? null,
-          freeName: args.productId != null ? null : (args.freeName ?? null),
-          quantity: args.quantity,
-          unit: args.unit,
-          note: args.note ?? null,
-          requestedBy: args.requestedBy,
-          isNewProduct: args.isNewProduct ? 1 : 0,
-          householdId: hid,
-        })
-        .returning({ id: schema.shoppingItems.id });
-      const inserted = rows[0];
-      if (!inserted) throw new Error("No se pudo añadir a la lista.");
-      const who = await memberName(db, args.requestedBy);
-      let label = args.freeName ?? "";
-      if (args.productId != null) {
-        const prods = await db
+      // La unidad es siempre la del producto registrado (si lo hay):
+      // si el cliente manda otra (p. ej. "unidades" para un producto
+      // en "g"), se ignora. Antes se guardaba tal cual y al comprar se
+      // sumaban 2 g a un stock de 1600 g, corrompiendo el inventario
+      // en silencio (v1.0.32).
+      const unit = product?.unit ?? args.unit;
+      const freeName =
+        product != null ? null : (args.freeName?.trim() ?? null);
+      // Fusionar duplicados: si el mismo producto (o el mismo nombre
+      // libre) ya está pendiente en la lista, se suma la cantidad a
+      // esa fila en vez de crear otra idéntica. La búsqueda y la
+      // escritura van en transacción para que dos añadidos a la vez
+      // no creen dos filas.
+      let itemId: number | null = null;
+      await db.transaction(async (tx) => {
+        const existing = await tx
           .select()
-          .from(schema.products)
-          .where(eq(schema.products.id, args.productId))
+          .from(schema.shoppingItems)
+          .where(
+            product != null
+              ? and(
+                  eq(schema.shoppingItems.householdId, hid),
+                  eq(schema.shoppingItems.productId, product.id),
+                )
+              : and(
+                  eq(schema.shoppingItems.householdId, hid),
+                  isNull(schema.shoppingItems.productId),
+                  eq(
+                    sql`lower(trim(${schema.shoppingItems.freeName}))`,
+                    (freeName ?? "").toLowerCase(),
+                  ),
+                ),
+          )
           .limit(1);
-        label = prods[0]?.name ?? label;
-      }
+        const found = existing[0];
+        if (found) {
+          await tx
+            .update(schema.shoppingItems)
+            .set({
+              // Incremento en SQL, no lectura+escritura.
+              quantity: sql`${schema.shoppingItems.quantity} + ${args.quantity}`,
+              // Normaliza la unidad de filas viejas creadas antes
+              // de que la unidad quedara fijada al producto.
+              unit,
+              note: found.note ?? args.note ?? null,
+              isNewProduct:
+                found.isNewProduct === 1 || args.isNewProduct ? 1 : 0,
+            })
+            .where(eq(schema.shoppingItems.id, found.id));
+          itemId = found.id;
+          return;
+        }
+        const rows = await tx
+          .insert(schema.shoppingItems)
+          .values({
+            productId: product?.id ?? null,
+            freeName,
+            quantity: args.quantity,
+            unit,
+            note: args.note ?? null,
+            requestedBy: args.requestedBy,
+            isNewProduct: args.isNewProduct ? 1 : 0,
+            householdId: hid,
+          })
+          .returning({ id: schema.shoppingItems.id });
+        const inserted = rows[0];
+        if (!inserted) throw new Error("No se pudo añadir a la lista.");
+        itemId = inserted.id;
+      });
+      if (itemId == null) throw new Error("No se pudo añadir a la lista.");
+      const who = await memberName(db, args.requestedBy);
+      const label = product?.name ?? freeName ?? "";
       await logActivity(
         db,
         args.requestedBy,
@@ -2356,7 +2460,7 @@ export const Actions = {
         `${who} ha añadido «${label}» a la lista de la compra`,
       );
       ctx.invalidateQueries();
-      return { id: inserted.id };
+      return { id: itemId };
     },
   }),
 
@@ -2432,6 +2536,11 @@ export const Actions = {
       }
       const qty = args.quantity ?? item.quantity;
       const purchaseHouseholdId: number = item.householdId ?? buyerHid;
+      // La unidad de la compra es la del producto vinculado (o la del
+      // producto que se registra ahora): nunca la del ítem de la lista,
+      // que podía ser otra (filas viejas creadas antes de la v1.0.32,
+      // cuando la unidad se podía cambiar al añadir).
+      let purchaseUnit = item.unit;
 
       let productId: number | null =
         item.productId ?? args.linkProductId ?? null;
@@ -2479,6 +2588,7 @@ export const Actions = {
           ingredientsPhotoBlobKey: null,
         };
         displayName = cp.name;
+        purchaseUnit = cp.unit;
         steps.push(async (tx) => {
           const rows = await tx
             .insert(schema.products)
@@ -2530,6 +2640,7 @@ export const Actions = {
         if (product.householdId !== purchaseHouseholdId)
           throw new Error("El producto vinculado no pertenece a tu grupo.");
         displayName = product.name;
+        purchaseUnit = product.unit;
         const createdByThisPurchase =
           args.createProduct != null && item.productId == null;
         if (!createdByThisPurchase) {
@@ -2562,7 +2673,7 @@ export const Actions = {
             productId,
             name: displayName,
             quantity: qty,
-            unit: item.unit,
+            unit: purchaseUnit,
             price: args.price ?? null,
             boughtBy: args.boughtBy,
             shoppingItemId: args.shoppingItemId,
@@ -2584,7 +2695,7 @@ export const Actions = {
         db,
         args.boughtBy,
         "purchase",
-        `${who} ha comprado «${displayName}» (${qty} ${item.unit})`,
+        `${who} ha comprado «${displayName}» (${qty} ${purchaseUnit})`,
       );
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -3558,7 +3669,7 @@ export const Actions = {
     request: z.object({
       name: nameField,
       memberName: z.string().trim().max(120).optional(),
-      memberColor: z.string().trim().min(1).max(20).default("#1e6b4f"),
+      memberColor: z.string().trim().min(1).max(20).default("#059669"),
       accountId: z.number().int().positive().nullable().optional(),
       ...sessionField,
     }),
@@ -3648,6 +3759,37 @@ export const Actions = {
           .limit(1);
         if (existing[0]) {
           memberId = existing[0].id;
+          return;
+        }
+        // Adoptar el perfil sin vincular con el mismo nombre: si el
+        // admin ya creó el perfil de esta persona (p. ej. "Lucía")
+        // antes de que se uniera con el código, se vincula ese perfil
+        // a su cuenta en vez de crear un segundo miembro con el mismo
+        // nombre. El nombre y el color se conservan (los eligió el
+        // admin); solo se enlaza la cuenta. La comparación ignora
+        // mayúsculas y espacios de más. No cambia la regla de
+        // seguridad de que createMember no vincule a otra cuenta.
+        const unlinked = await tx
+          .select()
+          .from(schema.members)
+          .where(
+            and(
+              eq(schema.members.householdId, target.id),
+              isNull(schema.members.accountId),
+            ),
+          )
+          .orderBy(schema.members.id);
+        const wanted = args.memberName.trim().toLowerCase();
+        const adopt = unlinked.find(
+          (m) => m.name.trim().toLowerCase() === wanted,
+        );
+        if (adopt) {
+          await tx
+            .update(schema.members)
+            .set({ accountId: account.id })
+            .where(eq(schema.members.id, adopt.id));
+          memberId = adopt.id;
+          created = true;
           return;
         }
         const mrows = await tx
@@ -3976,9 +4118,9 @@ export const Actions = {
   }),
 
   changePassword: defineAction({
-    description: "Cambia la contraseña de una cuenta verificando la contraseña actual.",
+    description: "Cambia la contraseña de una cuenta verificando la contraseña actual. Revoca las sesiones de otros dispositivos, pero mantiene la actual: devuelve un token nuevo para seguir dentro sin volver a entrar.",
     request: z.object({ accountId: z.number().int().positive(), currentPassword: z.string().min(1).max(200), newPassword: z.string().min(8, "La contraseña debe tener al menos 8 caracteres").max(200), ...sessionField }),
-    response: okOut,
+    response: z.object({ ok: z.literal(true), sessionToken: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const sessionAccount = await requireSession(db, args.sessionToken);
@@ -3992,13 +4134,21 @@ export const Actions = {
       }
       const { hash, salt } = await hashPassword(args.newPassword);
       await db.update(schema.accounts).set({ passwordHash: hash, passwordSalt: salt, provider: acc.provider === "google" && !acc.passwordHash ? "google+password" : acc.provider }).where(eq(schema.accounts.id, args.accountId));
-      // Cambiar la contraseña revoca TODAS las sesiones de la cuenta
-      // (incluida la actual, como ya hacía resetPassword): si alguien
-      // tenía la sesión abierta en otro dispositivo, tiene que volver a
-      // entrar con la contraseña nueva.
-      await db.delete(schema.sessions).where(eq(schema.sessions.accountId, args.accountId));
+      // Cambiar la contraseña revoca las sesiones de OTROS dispositivos,
+      // pero la actual sigue: se rota (token nuevo) y se devuelve para
+      // que la app no expulse al usuario a la pantalla de acceso sin
+      // avisar. Antes se revocaban TODAS incluida la actual.
+      const currentHash = await sha256Hex(args.sessionToken ?? "");
+      await db.delete(schema.sessions).where(
+        and(
+          eq(schema.sessions.accountId, args.accountId),
+          ne(schema.sessions.tokenHash, currentHash),
+        ),
+      );
+      await db.delete(schema.sessions).where(eq(schema.sessions.tokenHash, currentHash));
+      const sessionToken = await createSession(db, args.accountId);
       ctx.invalidateQueries();
-      return { ok: true as const };
+      return { ok: true as const, sessionToken };
     },
   }),
 

@@ -101,8 +101,8 @@ const health = await fetch(`${BASE}/health`).then((r) => r.json());
 eq(health.ok, true, "health.ok");
 eq(health.db, "postgres", "health.db = postgres");
 eq(health.storage, "disk", "health.storage = disk (sin credenciales Supabase)");
-eq(health.actions, 44, "health.actions = 44");
-eq(health.version, "1.0.25", "health.version = 1.0.25 (desde package.json)");
+eq(health.actions, 48, "health.actions = 48");
+eq(health.version, "1.0.27", "health.version = 1.0.27 (desde package.json)");
 const healthRes = await fetch(`${BASE}/health`);
 check("cabecera Strict-Transport-Security", (healthRes.headers.get("strict-transport-security") ?? "").startsWith("max-age=31536000"));
 eq(healthRes.headers.get("x-content-type-options"), "nosniff", "cabecera X-Content-Type-Options: nosniff");
@@ -224,6 +224,19 @@ await expectError(
   "administrador",
 );
 const luciaMemberId = joined.memberId;
+// Color por defecto del miembro: tiene que ser uno de la paleta del
+// selector (antes #1e6b4f, que no estaba y ningún círculo salía marcado).
+const sinColor = await call(
+  "createMember",
+  { name: "SinColor", householdId: suegraId },
+  pabloToken,
+);
+const stateColores = await call("getState", { householdId: suegraId }, pabloToken);
+eq(
+  stateColores.members.find((m) => m.id === sinColor.id)?.color,
+  "#059669",
+  "createMember sin color usa el verde de la paleta",
+);
 await expectError(
   "Lucía no puede hacerse admin a sí misma",
   () => call("updateMember", { id: luciaMemberId, role: "admin" }, luciaToken),
@@ -343,8 +356,11 @@ await expectError(
     ),
   "Escribe un mensaje",
 );
+// La pertenencia se comprueba ANTES que el rate-limit: escribir como
+// el miembro de otra cuenta se rechaza por pertenencia aunque se acabe
+// de enviar un mensaje (dentro de la ventana de 1 s), sin esperar.
 await expectError(
-  "escribir como el miembro de otra cuenta se rechaza",
+  "escribir como el miembro de otra cuenta se rechaza (incluso dentro de la ventana de 1 s)",
   () =>
     call(
       "sendChatMessage",
@@ -879,6 +895,28 @@ state = await call("getState", { householdId: miHogarId }, pabloToken2);
 check("deleteRecipe: receta borrada", !state.recipes.some((r) => r.id === tempRecipe.id));
 check("deleteProduct: producto borrado", !state.products.some((p) => p.id === tempProduct.id));
 
+// Editar el envase por debajo de lo que hay en casa ajusta la cantidad
+// actual al envase nuevo (antes quedaba "1000 g de 800 g").
+const envaseProduct = await call(
+  "createProduct",
+  {
+    name: "Lentejas",
+    category: "Legumbres",
+    section: "food",
+    packageQuantity: 1000,
+    currentQuantity: 1000,
+    unit: "g",
+    householdId: miHogarId,
+    memberId: member.id,
+  },
+  pabloToken2,
+);
+await call("updateProduct", { id: envaseProduct.id, packageQuantity: 800 }, pabloToken2);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+const lentejas = state.products.find((p) => p.id === envaseProduct.id);
+eq(lentejas?.currentQuantity, 800, "envase 1000->800 ajusta lo que hay a 800");
+eq(lentejas?.packageQuantity, 800, "envase 1000->800 guarda el envase nuevo");
+
 // Borrar un producto con foto borra también el blob (antes quedaba
 // huérfano y público en Storage).
 const photoProduct = await call(
@@ -953,16 +991,19 @@ await expectError(
   "Inicia sesión",
 );
 
-console.log("== changePassword revoca todas las sesiones ==");
+console.log("== changePassword rota la sesión actual y revoca las demás ==");
 const emailCambio = `cambio-${stamp}@test.local`;
 const regCambio = await call("registerAccount", { name: "Cambio", email: emailCambio, password: "Segura111" });
 const cambioTokenA = regCambio.sessionToken;
 const cambioId = regCambio.account.id;
 const loginCambio = await call("loginAccount", { email: emailCambio, password: "Segura111" });
 const cambioTokenB = loginCambio.sessionToken;
-await call("changePassword", { accountId: cambioId, currentPassword: "Segura111", newPassword: "Segura222" }, cambioTokenA);
+const cambioRes = await call("changePassword", { accountId: cambioId, currentPassword: "Segura111", newPassword: "Segura222" }, cambioTokenA);
+check("changePassword devuelve un token nuevo", typeof cambioRes.sessionToken === "string" && cambioRes.sessionToken !== cambioTokenA);
+const cambioState = await call("getState", {}, cambioRes.sessionToken);
+check("tras changePassword, el token nuevo sigue dentro", cambioState.household != null);
 await expectError(
-  "tras changePassword, la sesión usada queda revocada",
+  "tras changePassword, la sesión vieja usada queda revocada",
   () => call("getState", {}, cambioTokenA),
   "Inicia sesión",
 );
