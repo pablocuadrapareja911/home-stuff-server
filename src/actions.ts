@@ -66,6 +66,16 @@
 // bytes (JPEG/PNG/WebP, máx. 8 MB); el miembro con el que se actúa se valida
 // (propio o admin actuando como otro); `adjustStock` es atómico con bloqueo
 // de fila y `markMealPrepared` limita cada deducción al stock actual.
+//
+// Revisión 2026-12-10 (PATCH-5, chat del grupo, v1.0.30): migración
+// 0005_chat con la tabla `chat_messages` y tres acciones nuevas
+// (`sendChatMessage`, `getChatMessages`, `deleteChatMessage`, 47 en
+// total). El remitente tiene que ser el propio miembro vinculado a la
+// cuenta (en el chat nadie escribe como otro miembro); la receta
+// enlazada tiene que ser del mismo grupo; borrar lo puede hacer el
+// autor o un admin; un mensaje por segundo por cuenta (mismo rate-limit
+// atómico). Al borrar un miembro se borran sus mensajes y al borrar un
+// grupo, todos sus mensajes (ver deleteMember y deleteHouseholdContents).
 
 import {
   defineAction,
@@ -73,7 +83,7 @@ import {
   type ActionsModule,
   type Ctx,
 } from "@hatch/space-sdk";
-import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import * as schema from "./schema";
 
 type Db = ReturnType<Ctx["db"]>;
@@ -297,6 +307,23 @@ const activityOut = z.object({
   memberId: z.number().nullable(),
   type: z.string(),
   description: z.string(),
+  createdAt: z.string(),
+});
+
+const chatMessageOut = z.object({
+  id: z.number(),
+  memberId: z.number(),
+  memberName: z.string(),
+  memberColor: z.string(),
+  text: z.string().nullable(),
+  recipe: z
+    .object({
+      id: z.number(),
+      name: z.string(),
+      mealCategories: z.array(z.string()),
+      photoUrl: z.string().nullable(),
+    })
+    .nullable(),
   createdAt: z.string(),
 });
 
@@ -767,6 +794,7 @@ async function deleteHouseholdContents(tx: Tx, hid: number): Promise<void> {
   await tx.execute(sql`DELETE FROM "purchases" WHERE "household_id" = ${hid}`);
   await tx.execute(sql`DELETE FROM "shopping_items" WHERE "household_id" = ${hid}`);
   await tx.execute(sql`DELETE FROM "activity_log" WHERE "household_id" = ${hid}`);
+  await tx.execute(sql`DELETE FROM "chat_messages" WHERE "household_id" = ${hid}`);
   await tx.execute(sql`DELETE FROM "products" WHERE "household_id" = ${hid}`);
   await tx.execute(sql`DELETE FROM "categories" WHERE "household_id" = ${hid}`);
   await tx.execute(sql`DELETE FROM "members" WHERE "household_id" = ${hid}`);
@@ -1676,6 +1704,10 @@ export const Actions = {
             .where(eq(schema.mealProposals.proposedBy, args.id)),
         (tx) =>
           tx
+            .delete(schema.chatMessages)
+            .where(eq(schema.chatMessages.memberId, args.id)),
+        (tx) =>
+          tx
             .delete(schema.shoppingItems)
             .where(eq(schema.shoppingItems.requestedBy, args.id)),
         (tx) =>
@@ -1694,6 +1726,173 @@ export const Actions = {
             .where(eq(schema.stockMovements.memberId, args.id)),
         (tx) => tx.delete(schema.members).where(eq(schema.members.id, args.id)),
       ]);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  // ---------- Chat del grupo (v1.0.30) ----------
+  // Mensajes de texto corto y/o una receta enlazada del mismo grupo.
+  // El sondeo del cliente usa SOLO getChatMessages (cada 15 s), nunca
+  // getState entero. El rate-limit es de un mensaje por segundo por
+  // cuenta, con el mismo mecanismo atómico de autenticación.
+  sendChatMessage: defineAction({
+    description:
+      "Envía un mensaje al chat del grupo: texto (máx. 1000 caracteres) y/o una receta enlazada del mismo grupo.",
+    request: z.object({
+      householdId: z.number().int().positive(),
+      memberId: z.number().int().positive(),
+      text: z.string().trim().max(1000).optional(),
+      recipeId: z.number().int().positive().nullable().optional(),
+      ...sessionField,
+    }),
+    response: idOut,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const account = await requireSession(db, args.sessionToken);
+      await assertHouseholdAccess(db, account, args.householdId);
+      const text = args.text?.trim() ? args.text.trim() : null;
+      const recipeId = args.recipeId ?? null;
+      if (!text && recipeId == null) {
+        throw new Error("Escribe un mensaje o enlaza una receta.");
+      }
+      // Un mensaje por segundo por cuenta: si acaba de enviar uno, el
+      // siguiente espera. El bloqueo se consulta antes de escribir.
+      const chatKey = `chat:${account.id}`;
+      if (await rateLimitBlocked(db, chatKey)) {
+        throw new Error("Espera un momento antes de enviar otro mensaje.");
+      }
+      // El miembro con el que se escribe tiene que ser el propio miembro
+      // vinculado a la cuenta, dentro de este grupo: en el chat nadie
+      // escribe como otro miembro, ni siquiera un admin.
+      const memberRows = await db
+        .select()
+        .from(schema.members)
+        .where(eq(schema.members.id, args.memberId))
+        .limit(1);
+      const member = memberRows[0];
+      if (!member || member.householdId !== args.householdId) {
+        throw new Error("Ese miembro no pertenece a este grupo.");
+      }
+      if (member.accountId !== account.id) {
+        throw new Error("Solo puedes escribir con tu propio miembro.");
+      }
+      // La receta enlazada, si viene, tiene que ser del mismo grupo.
+      if (recipeId != null) {
+        await assertRecipeAccess(db, account, recipeId);
+      }
+      await rateLimitHit(db, chatKey, 1, 1000, 1000);
+      const rows = await db
+        .insert(schema.chatMessages)
+        .values({
+          householdId: args.householdId,
+          memberId: args.memberId,
+          text,
+          recipeId,
+        })
+        .returning({ id: schema.chatMessages.id });
+      const inserted = rows[0];
+      if (!inserted) throw new Error("No se pudo enviar el mensaje.");
+      ctx.invalidateQueries();
+      return { id: inserted.id };
+    },
+  }),
+
+  getChatMessages: defineAction({
+    description:
+      "Devuelve los últimos mensajes del chat del grupo, de más antiguo a más reciente, con el nombre y color del miembro y los datos básicos de la receta enlazada.",
+    request: z.object({
+      householdId: z.number().int().positive(),
+      beforeId: z.number().int().positive().optional(),
+      ...sessionField,
+    }),
+    response: z.object({
+      messages: z.array(chatMessageOut),
+      hasMore: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const account = await requireSession(db, args.sessionToken);
+      await assertHouseholdAccess(db, account, args.householdId);
+      // Se piden 51 de más reciente a más antiguo para saber si hay
+      // más; luego se devuelven en orden cronológico.
+      const conditions = [eq(schema.chatMessages.householdId, args.householdId)];
+      if (args.beforeId != null) {
+        conditions.push(lt(schema.chatMessages.id, args.beforeId));
+      }
+      const rows = await db
+        .select()
+        .from(schema.chatMessages)
+        .where(and(...conditions))
+        .orderBy(desc(schema.chatMessages.id))
+        .limit(51);
+      const hasMore = rows.length > 50;
+      const page = (hasMore ? rows.slice(0, 50) : rows).reverse();
+      // Nombre y color del autor y datos de la receta: se resuelven en
+      // dos consultas (miembros y recetas del grupo), no una por mensaje.
+      const memberRows = await db
+        .select()
+        .from(schema.members)
+        .where(eq(schema.members.householdId, args.householdId));
+      const memberById = new Map(memberRows.map((m) => [m.id, m]));
+      const recipeIds = [...new Set(page.map((m) => m.recipeId).filter((v): v is number => v != null))];
+      const recipeById = new Map<number, typeof schema.recipes.$inferSelect>();
+      if (recipeIds.length > 0) {
+        const recipeRows = await db
+          .select()
+          .from(schema.recipes)
+          .where(inArray(schema.recipes.id, recipeIds));
+        for (const r of recipeRows) recipeById.set(r.id, r);
+      }
+      const messages: Array<z.infer<typeof chatMessageOut>> = [];
+      for (const m of page) {
+        const author = memberById.get(m.memberId);
+        const recipe = m.recipeId != null ? recipeById.get(m.recipeId) : undefined;
+        messages.push({
+          id: m.id,
+          memberId: m.memberId,
+          memberName: author?.name ?? "Miembro eliminado",
+          memberColor: author?.color ?? "#94a3b8",
+          text: m.text,
+          recipe: recipe
+            ? {
+                id: recipe.id,
+                name: recipe.name,
+                mealCategories: parseStringArray(recipe.mealCategories),
+                photoUrl: await blobUrl(ctx, recipe.photoBlobKey),
+              }
+            : null,
+          createdAt: m.createdAt.toISOString(),
+        });
+      }
+      return { messages, hasMore };
+    },
+  }),
+
+  deleteChatMessage: defineAction({
+    description:
+      "Borra un mensaje del chat del grupo. Solo lo puede borrar su autor o un administrador del grupo.",
+    request: z.object({ id: z.number().int().positive(), ...sessionField }),
+    response: okOut,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const account = await requireSession(db, args.sessionToken);
+      const rows = await db
+        .select()
+        .from(schema.chatMessages)
+        .where(eq(schema.chatMessages.id, args.id))
+        .limit(1);
+      const message = rows[0];
+      if (!message) throw new Error("El mensaje no existe.");
+      await assertHouseholdAccess(db, account, message.householdId);
+      // Autor o admin: cualquier otro miembro no puede borrarlo.
+      const mine = await myMemberIn(db, account, message.householdId);
+      if (message.memberId !== mine?.id) {
+        await assertHouseholdAdmin(db, account, message.householdId);
+      }
+      await db
+        .delete(schema.chatMessages)
+        .where(eq(schema.chatMessages.id, args.id));
       ctx.invalidateQueries();
       return { ok: true as const };
     },
