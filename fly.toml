@@ -1,7 +1,8 @@
 # fly.toml — Home Stuff (servidor alojado, Supabase)
-# ALTERNATIVA con tarjeta. La vía recomendada sin tarjeta es Render gratis
-# (ver render.yaml y README.md). Despliegue con: fly launch / fly deploy.
-# NO desplegado todavía: hacen falta cuenta de Fly.io y tarjeta.
+# ALTERNATIVA con tarjeta, NO usada: el servidor SÍ está desplegado en
+# Render gratis (ver render.yaml y README.md). En Fly.io no hay nada
+# desplegado; este archivo solo queda como alternativa documentada.
+# Despliegue con: fly launch / fly deploy (harían falta cuenta y tarjeta).
 #
 # Plan Free de Fly.io (noviembre de 2026): 5 $ de crédito al mes con
 # tarjeta. 1 máquina shared-cpu-1x con 256 MB (~2,19 $/mes siempre
@@ -27,9 +28,11 @@ primary_region = "iad"
 [env]
   PORT = "8080"
   SUPABASE_STORAGE_BUCKET = "photos"
-  # PUBLIC_URL y ALLOWED_ORIGINS se fijan tras el primer despliegue, con la
-  # URL real *.fly.dev (ver README.md). Sin PUBLIC_URL, las fotos saldrían
-  # con http://localhost:8080 y no se verían en la app.
+  # PUBLIC_URL y ALLOWED_ORIGINS se fijarían tras un primer despliegue
+  # en Fly, con la URL real *.fly.dev (ver README.md). Sin PUBLIC_URL,
+  # las fotos saldrían con http://localhost:8080 y no se verían en la app.
+  # NOTA: ALLOWED_ORIGINS vive solo en render.yaml (único sitio
+  # canónico); aquí solo se documenta el valor que llevaría en Fly.
   # PUBLIC_URL = "https://home-stuff-server.fly.dev"
   # ALLOWED_ORIGINS = "capacitor://localhost,https://home-stuff-server.fly.dev"
 

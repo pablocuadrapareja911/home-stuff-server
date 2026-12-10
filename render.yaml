@@ -2,7 +2,15 @@
 # VÍA RECOMENDADA: Render gratis, SIN tarjeta.
 # Despliegue: conecta el repo en render.com → New → Blueprint → este
 # archivo, o crea el Web Service a mano con estos mismos valores.
-# NO desplegado todavía: faltan las claves de Supabase (ver README.md).
+# DESPLEGADO: el servidor está en Render como home-stuff-server
+# (https://home-stuff-server.onrender.com, plan Free, región Frankfurt).
+#
+# ALLOWED_ORIGINS vive SOLO aquí (variable de entorno): es el único
+# sitio canónico de los orígenes permitidos. Incluye la web pública en
+# GitHub Pages (https://pablocuadrapareja911.github.io), que va al
+# unísono con la APK, además de la propia URL del servidor y
+# capacitor://localhost (la APK). src/server.ts lo lee de la variable de
+# entorno; no hay un segundo sitio con otra lista.
 #
 # Plan gratis de Render (verificado diciembre de 2026):
 # - Sin tarjeta, 750 h de instancia al mes por workspace, 512 MB RAM.
@@ -43,4 +51,10 @@ services:
       - key: RESEND_API_KEY
         sync: false
       - key: RESEND_FROM
+        sync: false
+      # Clave para cifrar los secretos TOTP con AES-GCM (ver README.md):
+      # una frase larga y aleatoria. Sin ella, los secretos se guardan
+      # sin cifrar como antes (con aviso en el log) y el login sigue
+      # funcionando. No ponerla nunca en este archivo.
+      - key: TOTP_ENCRYPTION_KEY
         sync: false
