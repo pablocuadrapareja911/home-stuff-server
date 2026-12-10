@@ -290,6 +290,114 @@ await expectError(
 const luciaState = await call("getState", { householdId: suegraId }, luciaToken);
 eq(luciaState.household.name, "Casa de la suegra", "Lucía ve el grupo de la suegra");
 
+console.log("== Chat del grupo ==");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const chatRecipe = await call(
+  "createRecipe",
+  {
+    name: "Tortilla de la suegra",
+    householdId: suegraId,
+    createdBy: pabloSuegraMember.id,
+    mealCategories: ["Cena"],
+    ingredients: [],
+  },
+  pabloToken,
+);
+const chatM1 = await call(
+  "sendChatMessage",
+  { householdId: suegraId, memberId: pabloSuegraMember.id, text: "Hola, ¿qué cenamos hoy?" },
+  pabloToken,
+);
+check("Pablo envía solo texto al chat", typeof chatM1.id === "number");
+await sleep(1100);
+const chatM2 = await call(
+  "sendChatMessage",
+  { householdId: suegraId, memberId: luciaMemberId, text: "Yo voto tortilla", recipeId: chatRecipe.id },
+  luciaToken,
+);
+check("Lucía envía texto + receta enlazada", typeof chatM2.id === "number");
+await sleep(1100);
+const chatM3 = await call(
+  "sendChatMessage",
+  { householdId: suegraId, memberId: pabloSuegraMember.id, recipeId: chatRecipe.id },
+  pabloToken,
+);
+check("Pablo envía solo receta (sin texto)", typeof chatM3.id === "number");
+await expectError(
+  "dos mensajes seguidos en menos de 1 s se rechazan",
+  () =>
+    call(
+      "sendChatMessage",
+      { householdId: suegraId, memberId: pabloSuegraMember.id, text: "demasiado rápido" },
+      pabloToken,
+    ),
+  "Espera un momento",
+);
+await expectError(
+  "mensaje sin texto ni receta se rechaza",
+  () =>
+    call(
+      "sendChatMessage",
+      { householdId: suegraId, memberId: pabloSuegraMember.id },
+      pabloToken,
+    ),
+  "Escribe un mensaje",
+);
+await expectError(
+  "escribir como el miembro de otra cuenta se rechaza",
+  () =>
+    call(
+      "sendChatMessage",
+      { householdId: suegraId, memberId: luciaMemberId, text: "suplantando a Lucía" },
+      pabloToken,
+    ),
+  "tu propio miembro",
+);
+const chatList = await call("getChatMessages", { householdId: suegraId }, luciaToken);
+eq(chatList.messages.length, 3, "el chat tiene 3 mensajes en orden cronológico");
+eq(chatList.messages[1].memberName, "Lucía", "el mensaje trae el nombre del miembro");
+eq(
+  chatList.messages[1].recipe?.name,
+  "Tortilla de la suegra",
+  "la receta enlazada trae su nombre y franja",
+);
+eq(chatList.messages[2].text, null, "el mensaje solo-receta tiene texto null");
+eq(chatList.hasMore, false, "sin más páginas");
+await expectError(
+  "Lucía (miembro normal) no puede borrar un mensaje de Pablo",
+  () => call("deleteChatMessage", { id: chatM1.id }, luciaToken),
+  "Solo el propietario o un administrador",
+);
+const chatDelOwn = await call("deleteChatMessage", { id: chatM2.id }, luciaToken);
+eq(chatDelOwn.ok, true, "Lucía sí borra su propio mensaje");
+await sleep(1100);
+const chatM4 = await call(
+  "sendChatMessage",
+  { householdId: suegraId, memberId: luciaMemberId, text: "otro mensaje para el admin" },
+  luciaToken,
+);
+const chatDelAdmin = await call("deleteChatMessage", { id: chatM4.id }, pabloToken);
+eq(chatDelAdmin.ok, true, "Pablo (admin) borra un mensaje de otro miembro");
+const emailAislado = `aislado-${stamp}@test.local`;
+const regAislado = await call("registerAccount", { name: "Aislado", email: emailAislado, password: "Segura000" });
+const aisladoToken = regAislado.sessionToken;
+await call("getState", {}, aisladoToken);
+await expectError(
+  "una cuenta de otro grupo no puede leer este chat",
+  () => call("getChatMessages", { householdId: suegraId }, aisladoToken),
+  "No tienes acceso",
+);
+await expectError(
+  "una cuenta de otro grupo no puede escribir en este chat",
+  () =>
+    call(
+      "sendChatMessage",
+      { householdId: suegraId, memberId: pabloSuegraMember.id, text: "hola" },
+      aisladoToken,
+    ),
+  "No tienes acceso",
+);
+
 console.log("== 2FA ==");
 await expectError(
   "iniciar la 2FA sin la contraseña actual se rechaza",
