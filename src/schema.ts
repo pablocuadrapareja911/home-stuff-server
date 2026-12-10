@@ -394,3 +394,26 @@ export const activityLog = pgTable(
   },
   (t) => [index("activity_log_household_idx").on(t.householdId)],
 );
+
+// Mensajes del chat del grupo (v1.0.30): texto corto y/o una receta
+// enlazada del mismo grupo. `text` es null cuando el mensaje solo
+// enlaza una receta; `recipeId` es null cuando es solo texto.
+export const chatMessages = pgTable(
+  "chat_messages",
+  {
+    id: serial("id").primaryKey(),
+    householdId: integer("household_id")
+      .notNull()
+      .references(() => households.id),
+    memberId: integer("member_id")
+      .notNull()
+      .references(() => members.id),
+    text: text("text"),
+    recipeId: integer("recipe_id").references(() => recipes.id),
+    createdAt: tsNotNull("created_at"),
+  },
+  (t) => [
+    index("chat_messages_household_idx").on(t.householdId),
+    index("chat_messages_household_id_idx").on(t.householdId, t.id),
+  ],
+);
