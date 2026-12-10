@@ -101,7 +101,7 @@ const health = await fetch(`${BASE}/health`).then((r) => r.json());
 eq(health.ok, true, "health.ok");
 eq(health.db, "postgres", "health.db = postgres");
 eq(health.storage, "disk", "health.storage = disk (sin credenciales Supabase)");
-eq(health.actions, 43, "health.actions = 43");
+eq(health.actions, 44, "health.actions = 44");
 
 console.log("== Sesión ==");
 await expectError(
@@ -160,6 +160,21 @@ const joined = await call(
 );
 eq(joined.householdId, suegraId, "Lucía se une al grupo de la suegra");
 eq(joined.householdName, "Casa de la suegra", "nombre del grupo al unirse");
+
+// Unirse dos veces al mismo grupo es idempotente: devuelve el mismo
+// miembro y no crea duplicados.
+const joinedAgain = await call(
+  "joinHousehold",
+  { inviteCode: suegra.inviteCode, memberName: "Lucía", memberColor: "#2563eb" },
+  luciaToken,
+);
+eq(joinedAgain.memberId, joined.memberId, "unirse dos veces devuelve el mismo miembro");
+const suegraState = await call("getState", { householdId: suegraId }, luciaToken);
+eq(
+  suegraState.members.filter((m) => m.name === "Lucía").length,
+  1,
+  "solo hay un miembro «Lucía» en el grupo tras unirse dos veces",
+);
 
 const luciaHouseholds = await call("listHouseholds", {}, luciaToken);
 const suegraAsLucia = luciaHouseholds.households.find((h) => h.id === suegraId);
@@ -224,6 +239,19 @@ await expectError(
       twoFactorCode: backupCode,
     }),
   "incorrecto",
+);
+// Consumo atómico: dos inicios de sesión simultáneos con el mismo código
+// de respaldo; solo uno puede entrar (el segundo espera al bloqueo de
+// fila y ya no encuentra el hash).
+const backupCode2 = backupCodes[1];
+const [firstTry, secondTry] = await Promise.allSettled([
+  call("loginAccount", { email: emailPablo, password: "Segura123", twoFactorCode: backupCode2 }),
+  call("loginAccount", { email: emailPablo, password: "Segura123", twoFactorCode: backupCode2 }),
+]);
+eq(
+  [firstTry, secondTry].filter((r) => r.status === "fulfilled").length,
+  1,
+  "uso simultáneo del mismo código de respaldo: solo uno entra",
 );
 
 console.log("== Compra → inventario ==");
@@ -347,6 +375,104 @@ check(
   state.movements.some((m) => m.productId === pasta.id && m.reason === "manual"),
 );
 
+console.log("== Deducciones recalculadas por el servidor ==");
+// El servidor ya no se fía de deductions[]: recalcula desde la receta
+// (base 120 g tras el updateRecipe anterior, 1 participante) y los
+// participantes. Stock: 900 g.
+const plan3 = await call(
+  "planMeal",
+  {
+    date: "2026-12-09",
+    mealSlot: "cena",
+    recipeId: recipe.id,
+    dishName: "Macarrones con tomate",
+    participantIds: [member.id],
+    createdBy: member.id,
+    householdId: miHogarId,
+  },
+  pabloToken2,
+);
+await call(
+  "markMealPrepared",
+  { mealPlanId: plan3.id, memberId: member.id, deductions: [] },
+  pabloToken2,
+);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+pastaRow = state.products.find((p) => p.id === pasta.id);
+eq(pastaRow.currentQuantity, 780, "sin deductions del cliente el servidor descuenta lo calculado (120 g): 900 − 120 = 780");
+
+const plan4 = await call(
+  "planMeal",
+  {
+    date: "2026-12-10",
+    mealSlot: "almuerzo",
+    recipeId: recipe.id,
+    dishName: "Macarrones con tomate",
+    participantIds: [member.id],
+    createdBy: member.id,
+    householdId: miHogarId,
+  },
+  pabloToken2,
+);
+await call(
+  "markMealPrepared",
+  { mealPlanId: plan4.id, memberId: member.id, deductions: [{ productId: pasta.id, quantity: 99999 }] },
+  pabloToken2,
+);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+pastaRow = state.products.find((p) => p.id === pasta.id);
+eq(pastaRow.currentQuantity, 660, "cantidad absurda del cliente (99999 g) se limita a lo calculado (120 g): 780 − 120 = 660");
+
+// Mismo producto en dos ingredientes (100 + 50 g): una sola deducción
+// agregada de 150 g, aunque el cliente lo envíe en dos entradas.
+const recipeDup = await call(
+  "createRecipe",
+  {
+    name: "Pasta doble",
+    householdId: miHogarId,
+    createdBy: member.id,
+    ingredients: [
+      { productId: pasta.id, name: "Pasta", quantity: 100, unit: "g" },
+      { productId: pasta.id, name: "Pasta extra", quantity: 50, unit: "g" },
+    ],
+  },
+  pabloToken2,
+);
+const plan5 = await call(
+  "planMeal",
+  {
+    date: "2026-12-10",
+    mealSlot: "cena",
+    recipeId: recipeDup.id,
+    dishName: "Pasta doble",
+    participantIds: [member.id],
+    createdBy: member.id,
+    householdId: miHogarId,
+  },
+  pabloToken2,
+);
+await call(
+  "markMealPrepared",
+  {
+    mealPlanId: plan5.id,
+    memberId: member.id,
+    deductions: [
+      { productId: pasta.id, quantity: 100 },
+      { productId: pasta.id, quantity: 50 },
+    ],
+  },
+  pabloToken2,
+);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+pastaRow = state.products.find((p) => p.id === pasta.id);
+eq(pastaRow.currentQuantity, 510, "producto duplicado: una sola deducción de 150 g (100 + 50): 660 − 150 = 510");
+eq(
+  state.movements.filter((m) => m.productId === pasta.id && m.reason === "consumption" && m.delta === -150).length,
+  2,
+  "producto duplicado: un solo movimiento de −150 g (no dos)",
+);
+await call("deleteRecipe", { id: recipeDup.id }, pabloToken2);
+
 const plan2 = await call(
   "planMeal",
   {
@@ -393,6 +519,30 @@ state = await call("getState", { householdId: miHogarId }, pabloToken2);
 check("deleteRecipe: receta borrada", !state.recipes.some((r) => r.id === tempRecipe.id));
 check("deleteProduct: producto borrado", !state.products.some((p) => p.id === tempProduct.id));
 
+// Borrar un producto con foto borra también el blob (antes quedaba
+// huérfano y público en Storage).
+const photoProduct = await call(
+  "createProduct",
+  {
+    name: "Zumo",
+    category: "Bebidas",
+    section: "food",
+    packageQuantity: 1000,
+    currentQuantity: 1000,
+    unit: "ml",
+    householdId: miHogarId,
+    memberId: member.id,
+    photo: { dataBase64: PNG_1X1, mimeType: "image/png" },
+  },
+  pabloToken2,
+);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+const photoUrl = state.products.find((p) => p.id === photoProduct.id).photoUrl;
+check("producto con foto: photoUrl presente", typeof photoUrl === "string" && photoUrl.startsWith(`${BASE}/blobs/products/`));
+await call("deleteProduct", { id: photoProduct.id }, pabloToken2);
+const goneRes = await fetch(photoUrl);
+eq(goneRes.status, 404, "deleteProduct: la foto ya no se sirve (404, blob borrado)");
+
 console.log("== Seguridad: bloqueo por intentos y revocación de sesión ==");
 const emailCarlos = `carlos-${stamp}@test.local`;
 await call("registerAccount", { name: "Carlos", email: emailCarlos, password: "Segura789" });
@@ -410,6 +560,36 @@ await call("logoutAccount", {}, pabloToken2);
 await expectError(
   "tras cerrar sesión el token queda revocado",
   () => call("getState", {}, pabloToken2),
+  "Inicia sesión",
+);
+
+console.log("== Borrar cuenta (deleteAccount) ==");
+const emailBorrar = `borrar-${stamp}@test.local`;
+const regBorrar = await call("registerAccount", { name: "Borrar", email: emailBorrar, password: "Segura000" });
+const borrarToken = regBorrar.sessionToken;
+const borrarId = regBorrar.account.id;
+// La primera getState crea su grupo propio y su miembro.
+await call("getState", {}, borrarToken);
+await expectError(
+  "deleteAccount con contraseña incorrecta se rechaza",
+  () => call("deleteAccount", { accountId: borrarId, password: "mala" }, borrarToken),
+  "contraseña actual",
+);
+await expectError(
+  "nadie puede borrar la cuenta de otro",
+  () => call("deleteAccount", { accountId: borrarId, password: "Segura000" }, pabloToken),
+  "No tienes acceso",
+);
+const del = await call("deleteAccount", { accountId: borrarId, password: "Segura000" }, borrarToken);
+eq(del.ok, true, "deleteAccount ok con contraseña correcta");
+await expectError(
+  "tras borrarla, el login ya no funciona",
+  () => call("loginAccount", { email: emailBorrar, password: "Segura000" }),
+  "incorrectos",
+);
+await expectError(
+  "tras borrarla, su token queda revocado",
+  () => call("getState", {}, borrarToken),
   "Inicia sesión",
 );
 
