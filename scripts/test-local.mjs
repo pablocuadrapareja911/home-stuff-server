@@ -101,8 +101,8 @@ const health = await fetch(`${BASE}/health`).then((r) => r.json());
 eq(health.ok, true, "health.ok");
 eq(health.db, "postgres", "health.db = postgres");
 eq(health.storage, "disk", "health.storage = disk (sin credenciales Supabase)");
-eq(health.actions, 48, "health.actions = 48");
-eq(health.version, "1.0.27", "health.version = 1.0.27 (desde package.json)");
+eq(health.actions, 50, "health.actions = 50");
+eq(health.version, "1.0.28", "health.version = 1.0.28 (desde package.json)");
 const healthRes = await fetch(`${BASE}/health`);
 check("cabecera Strict-Transport-Security", (healthRes.headers.get("strict-transport-security") ?? "").startsWith("max-age=31536000"));
 eq(healthRes.headers.get("x-content-type-options"), "nosniff", "cabecera X-Content-Type-Options: nosniff");
@@ -414,6 +414,56 @@ await expectError(
   "No tienes acceso",
 );
 
+// Mensajes sin leer (v1.0.33): getUnreadChatCount / markChatRead.
+// Quedan 2 mensajes de Pablo (M1 y M3); los de Lucía se borraron.
+const unreadLucia0 = await call(
+  "getUnreadChatCount",
+  { householdId: suegraId, memberId: luciaMemberId },
+  luciaToken,
+);
+eq(unreadLucia0.count, 2, "Lucía tiene 2 sin leer (los de Pablo; los suyos no cuentan)");
+const unreadPablo0 = await call(
+  "getUnreadChatCount",
+  { householdId: suegraId, memberId: pabloSuegraMember.id },
+  pabloToken,
+);
+eq(unreadPablo0.count, 0, "Pablo tiene 0 sin leer (los suyos no cuentan; los de Lucía se borraron)");
+await sleep(1100);
+const chatM5 = await call(
+  "sendChatMessage",
+  { householdId: suegraId, memberId: pabloSuegraMember.id, text: "¿quedamos a las 8?" },
+  pabloToken,
+);
+check("Pablo envía otro mensaje al chat", typeof chatM5.id === "number");
+const unreadLucia1 = await call(
+  "getUnreadChatCount",
+  { householdId: suegraId, memberId: luciaMemberId },
+  luciaToken,
+);
+eq(unreadLucia1.count, 3, "al escribir Pablo, a Lucía le sube a 3 sin leer");
+const marked = await call(
+  "markChatRead",
+  { householdId: suegraId, memberId: luciaMemberId },
+  luciaToken,
+);
+eq(marked.ok, true, "Lucía marca el chat como leído");
+const unreadLucia2 = await call(
+  "getUnreadChatCount",
+  { householdId: suegraId, memberId: luciaMemberId },
+  luciaToken,
+);
+eq(unreadLucia2.count, 0, "tras marcar como leído, 0 sin leer");
+await expectError(
+  "marcar como leído el miembro de otra cuenta se rechaza",
+  () => call("markChatRead", { householdId: suegraId, memberId: pabloSuegraMember.id }, luciaToken),
+  "tus propios mensajes",
+);
+await expectError(
+  "una cuenta de otro grupo no puede consultar los no leídos",
+  () => call("getUnreadChatCount", { householdId: suegraId, memberId: luciaMemberId }, aisladoToken),
+  "No tienes acceso",
+);
+
 console.log("== 2FA ==");
 await expectError(
   "iniciar la 2FA sin la contraseña actual se rechaza",
@@ -567,6 +617,41 @@ await expectError(
     ),
   "ya se marcó",
 );
+
+// Duplicado del planificador (v1.0.33): misma receta, mismo día y
+// misma franja = duplicado, da igual los comensales. En otra fecha sí.
+await expectError(
+  "planificar la misma receta dos veces en la misma franja se rechaza",
+  () =>
+    call(
+      "planMeal",
+      {
+        date: "2026-12-09",
+        mealSlot: "almuerzo",
+        recipeId: recipe.id,
+        dishName: "Macarrones con tomate",
+        participantIds: [member.id],
+        createdBy: member.id,
+        householdId: miHogarId,
+      },
+      pabloToken2,
+    ),
+  "ya está planificada",
+);
+const planOtroDia = await call(
+  "planMeal",
+  {
+    date: "2026-12-11",
+    mealSlot: "almuerzo",
+    recipeId: recipe.id,
+    dishName: "Macarrones con tomate",
+    participantIds: [member.id],
+    createdBy: member.id,
+    householdId: miHogarId,
+  },
+  pabloToken2,
+);
+check("la misma receta sí se puede planificar otro día", typeof planOtroDia.id === "number");
 
 console.log("== Recuperación de contraseña ==");
 const reset = await call("requestPasswordReset", { email: emailPablo });
