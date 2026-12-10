@@ -34,6 +34,7 @@ import {
   index,
   integer,
   pgTable,
+  primaryKey,
   serial,
   text,
   timestamp,
@@ -334,7 +335,19 @@ export const mealPlans = pgTable(
     preparedAt: ts("prepared_at"),
     createdAt: tsNotNull("created_at"),
   },
-  (t) => [index("meal_plans_household_idx").on(t.householdId)],
+  (t) => [
+    index("meal_plans_household_idx").on(t.householdId),
+    // Una misma receta no se puede planificar dos veces el mismo día
+    // en la misma franja (v1.0.33): el índice único lo impide aunque
+    // dos peticiones lleguen a la vez; `recipe_id` NULL (plato libre)
+    // no choca nunca en un índice único de Postgres.
+    uniqueIndex("meal_plans_unique").on(
+      t.householdId,
+      t.date,
+      t.mealSlot,
+      t.recipeId,
+    ),
+  ],
 );
 
 export const mealParticipants = pgTable(
@@ -415,5 +428,30 @@ export const chatMessages = pgTable(
   (t) => [
     index("chat_messages_household_idx").on(t.householdId),
     index("chat_messages_household_id_idx").on(t.householdId, t.id),
+  ],
+);
+
+// Último mensaje del chat leído por cada miembro (v1.0.33): la pestaña
+// 💬 Chat de la barra inferior enseña una insignia roja con los
+// mensajes sin leer (los del grupo con id mayor que este, sin contar
+// los propios). Una fila por miembro y grupo; al borrar un miembro se
+// borra su fila y al borrar un grupo, todas sus filas.
+export const chatReads = pgTable(
+  "chat_reads",
+  {
+    householdId: integer("household_id")
+      .notNull()
+      .references(() => households.id),
+    memberId: integer("member_id")
+      .notNull()
+      .references(() => members.id),
+    lastReadMessageId: integer("last_read_message_id")
+      .notNull()
+      .default(0),
+    updatedAt: tsNotNull("updated_at"),
+  },
+  (t) => [
+    index("chat_reads_member_idx").on(t.memberId),
+    primaryKey({ columns: [t.householdId, t.memberId] }),
   ],
 );

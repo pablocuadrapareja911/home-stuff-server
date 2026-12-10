@@ -68,6 +68,16 @@
 // (propio o admin actuando como otro); `adjustStock` es atómico con bloqueo
 // de fila y `markMealPrepared` limita cada deducción al stock actual.
 //
+// Revisión 2026-12-10 (PATCH-6, chat abajo con aviso + planificador,
+// v1.0.33): migración 0006_chat_reads con la tabla `chat_reads` y dos
+// acciones nuevas (`getUnreadChatCount`, `markChatRead`, 50 en total):
+// la pestaña 💬 Chat enseña una insignia roja con los mensajes sin
+// leer de cada miembro. Migración 0007_meal_plans_unique con índice
+// único (grupo, fecha, franja, receta): `planMeal` rechaza la misma
+// receta dos veces en la misma franja, da igual los comensales; el
+// índice lo impide también si dos peticiones llegan a la vez (error
+// 23505 → mismo mensaje claro).
+//
 // Revisión 2026-12-10 (PATCH-5, chat del grupo, v1.0.30): migración
 // 0005_chat con la tabla `chat_messages` y tres acciones nuevas
 // (`sendChatMessage`, `getChatMessages`, `deleteChatMessage`, 47 en
@@ -84,7 +94,7 @@ import {
   type ActionsModule,
   type Ctx,
 } from "@hatch/space-sdk";
-import { and, desc, eq, inArray, isNotNull, isNull, lt, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNotNull, isNull, lt, ne, sql } from "drizzle-orm";
 import * as schema from "./schema";
 
 type Db = ReturnType<Ctx["db"]>;
@@ -796,6 +806,7 @@ async function deleteHouseholdContents(tx: Tx, hid: number): Promise<void> {
   await tx.execute(sql`DELETE FROM "shopping_items" WHERE "household_id" = ${hid}`);
   await tx.execute(sql`DELETE FROM "activity_log" WHERE "household_id" = ${hid}`);
   await tx.execute(sql`DELETE FROM "chat_messages" WHERE "household_id" = ${hid}`);
+  await tx.execute(sql`DELETE FROM "chat_reads" WHERE "household_id" = ${hid}`);
   await tx.execute(sql`DELETE FROM "products" WHERE "household_id" = ${hid}`);
   await tx.execute(sql`DELETE FROM "categories" WHERE "household_id" = ${hid}`);
   await tx.execute(sql`DELETE FROM "members" WHERE "household_id" = ${hid}`);
@@ -1752,6 +1763,10 @@ export const Actions = {
             .where(eq(schema.chatMessages.memberId, args.id)),
         (tx) =>
           tx
+            .delete(schema.chatReads)
+            .where(eq(schema.chatReads.memberId, args.id)),
+        (tx) =>
+          tx
             .delete(schema.shoppingItems)
             .where(eq(schema.shoppingItems.requestedBy, args.id)),
         (tx) =>
@@ -1940,6 +1955,105 @@ export const Actions = {
         .delete(schema.chatMessages)
         .where(eq(schema.chatMessages.id, args.id));
       ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  getUnreadChatCount: defineAction({
+    description:
+      "Cuántos mensajes sin leer tiene un miembro en el chat del grupo: los del grupo con id mayor que el último leído, sin contar los suyos. Consulta ligera para la insignia roja de la pestaña 💬 Chat.",
+    request: z.object({
+      householdId: z.number().int().positive(),
+      memberId: z.number().int().positive(),
+      ...sessionField,
+    }),
+    response: z.object({ count: z.number().int() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const account = await requireSession(db, args.sessionToken);
+      await assertHouseholdAccess(db, account, args.householdId);
+      // Solo se puede preguntar por el propio miembro vinculado a la
+      // cuenta, dentro de este grupo (igual que al escribir).
+      const memberRows = await db
+        .select()
+        .from(schema.members)
+        .where(eq(schema.members.id, args.memberId))
+        .limit(1);
+      const member = memberRows[0];
+      if (!member || member.householdId !== args.householdId) {
+        throw new Error("Ese miembro no pertenece a este grupo.");
+      }
+      if (member.accountId !== account.id) {
+        throw new Error("Solo puedes consultar tus propios mensajes sin leer.");
+      }
+      const readRows = await db
+        .select()
+        .from(schema.chatReads)
+        .where(
+          and(
+            eq(schema.chatReads.householdId, args.householdId),
+            eq(schema.chatReads.memberId, args.memberId),
+          ),
+        )
+        .limit(1);
+      const lastRead = readRows[0]?.lastReadMessageId ?? 0;
+      const countRows = await db
+        .select({ n: sql<number>`count(*)::int` })
+        .from(schema.chatMessages)
+        .where(
+          and(
+            eq(schema.chatMessages.householdId, args.householdId),
+            ne(schema.chatMessages.memberId, args.memberId),
+            gt(schema.chatMessages.id, lastRead),
+          ),
+        );
+      return { count: countRows[0]?.n ?? 0 };
+    },
+  }),
+
+  markChatRead: defineAction({
+    description:
+      "Marca el chat del grupo como leído hasta el último mensaje para un miembro (al abrir el chat y mientras está abierto).",
+    request: z.object({
+      householdId: z.number().int().positive(),
+      memberId: z.number().int().positive(),
+      ...sessionField,
+    }),
+    response: okOut,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const account = await requireSession(db, args.sessionToken);
+      await assertHouseholdAccess(db, account, args.householdId);
+      const memberRows = await db
+        .select()
+        .from(schema.members)
+        .where(eq(schema.members.id, args.memberId))
+        .limit(1);
+      const member = memberRows[0];
+      if (!member || member.householdId !== args.householdId) {
+        throw new Error("Ese miembro no pertenece a este grupo.");
+      }
+      if (member.accountId !== account.id) {
+        throw new Error("Solo puedes marcar como leídos tus propios mensajes.");
+      }
+      const maxRows = await db
+        .select({ m: sql<number | null>`max(${schema.chatMessages.id})` })
+        .from(schema.chatMessages)
+        .where(eq(schema.chatMessages.householdId, args.householdId));
+      const maxId = maxRows[0]?.m ?? 0;
+      const now = new Date();
+      await db
+        .insert(schema.chatReads)
+        .values({
+          householdId: args.householdId,
+          memberId: args.memberId,
+          lastReadMessageId: maxId,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: [schema.chatReads.householdId, schema.chatReads.memberId],
+          set: { lastReadMessageId: maxId, updatedAt: now },
+        });
       return { ok: true as const };
     },
   }),
@@ -3106,6 +3220,28 @@ export const Actions = {
         if (phid !== planHouseholdId)
           throw new Error("Un participante no pertenece a ese grupo.");
       }
+      // Misma receta dos veces en la misma franja (v1.0.33): se rechaza
+      // con un mensaje claro. Da igual los comensales. El plato libre
+      // (recipeId null) no se comprueba: cada plato libre es distinto.
+      if (args.recipeId != null) {
+        const dup = await db
+          .select({ id: schema.mealPlans.id })
+          .from(schema.mealPlans)
+          .where(
+            and(
+              eq(schema.mealPlans.householdId, planHouseholdId),
+              eq(schema.mealPlans.date, args.date),
+              eq(schema.mealPlans.mealSlot, args.mealSlot),
+              eq(schema.mealPlans.recipeId, args.recipeId),
+            ),
+          )
+          .limit(1);
+        if (dup.length > 0) {
+          throw new Error(
+            "Esa receta ya está planificada para ese día y esa comida.",
+          );
+        }
+      }
       const photoBlobKey = args.photo
         ? await storeImage(ctx, args.photo, "meals")
         : null;
@@ -3147,6 +3283,16 @@ export const Actions = {
         ]);
       } catch (err) {
         await deleteUploadedBlobs(ctx, [photoBlobKey]);
+        // Dos peticiones a la vez pueden pasar la comprobación de
+        // arriba: el índice único (0007) rechaza la segunda con 23505
+        // y se traduce al mismo mensaje claro.
+        const code = (err as { code?: unknown })?.code;
+        const msg = err instanceof Error ? err.message : "";
+        if (code === "23505" || msg.includes("meal_plans_unique")) {
+          throw new Error(
+            "Esa receta ya está planificada para ese día y esa comida.",
+          );
+        }
         throw err;
       }
       if (insertedId == null) throw new Error("No se pudo planificar la comida.");
