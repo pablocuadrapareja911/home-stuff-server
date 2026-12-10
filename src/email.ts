@@ -34,12 +34,18 @@ export async function sendPasswordResetCode(
   email: string,
   code: string,
 ): Promise<void> {
+  // Timeout propio: sin él, una API de Resend lenta o inalcanzable
+  // dejaría la petición de recuperación colgada (el fetch de Bun no
+  // caduca solo). El código ya quedó guardado con hash antes de llamar
+  // al hook, así que un fallo de envío solo significa que el usuario
+  // tendrá que pedir otro código; nunca se devuelve el código.
   const res = await fetch("https://api.resend.com/emails", {
     method: "POST",
     headers: {
       Authorization: `Bearer ${config.apiKey}`,
       "Content-Type": "application/json",
     },
+    signal: AbortSignal.timeout(15_000),
     body: JSON.stringify({
       from: config.from,
       to: [email],

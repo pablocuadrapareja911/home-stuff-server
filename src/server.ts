@@ -28,13 +28,14 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
-import { sql } from "drizzle-orm";
+import { lt, sql } from "drizzle-orm";
 import { isAction } from "@hatch/space-sdk";
 import { Actions } from "./actions";
 import { createBlobStore } from "./blobs";
 import { createCtx } from "./ctx";
 import { createAppDb, runMigrations } from "./db";
 import { isEmailConfigured } from "./email";
+import * as schema from "./schema";
 
 const VERSION = "1.0.0";
 const MAX_BODY_BYTES = 20 * 1024 * 1024;
@@ -98,6 +99,18 @@ function json(body: unknown, status = 200, req?: Request): Response {
 mkdirSync(BLOBS_DIR, { recursive: true });
 const db = createAppDb();
 await runMigrations(db);
+// Purga de sesiones caducadas al arrancar: las sesiones duran 30 días y
+// sin purga la tabla crecería siempre. Usa el índice sessions_expires_idx
+// (migración 0003). Solo se borran las caducadas; las activas no se tocan.
+const purgedSessions = await db
+  .delete(schema.sessions)
+  .where(lt(schema.sessions.expiresAt, new Date()))
+  .returning({ id: schema.sessions.id });
+if (purgedSessions.length > 0) {
+  console.log(
+    `[home-stuff] sesiones caducadas purgadas al arrancar: ${purgedSessions.length}`,
+  );
+}
 const {
   store: blobs,
   kind: blobsKind,

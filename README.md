@@ -6,7 +6,7 @@ adaptado a **Supabase (Postgres gratis, sin tarjeta)**. **No desplegado
 todavía.**
 
 Es la misma lógica del artefacto de Muse "Home Stuff": las 43 acciones de
-`server/src/actions.ts` (3.029 líneas) y el mismo esquema lógico de
+`server/src/actions.ts` (3.029 líneas) más `deleteAccount` (44 en total) y el mismo esquema lógico de
 19 tablas, migrado de SQLite a Postgres. El cliente React de la app y la
 APK apuntan a este servidor con `POST /actions` y los datos se comparten
 entre todos los teléfonos y la web.
@@ -108,7 +108,7 @@ POST /actions   { "action": "<nombre>", "args": { ... } }
 El token de sesión viaja en `args.sessionToken`, como ya hace el cliente
 (lo inyecta desde `localStorage`). Otros endpoints:
 
-- `GET /health` → `{ ok, service, version, actions: 43, ai: false, email: true|false, db: "postgres"|"error", storage: "supabase"|"disk" }`
+- `GET /health` → `{ ok, service, version, actions: 44, ai: false, email: true|false, db: "postgres"|"error", storage: "supabase"|"disk" }`
 - `GET /blobs/<clave>` → la foto guardada, con su content-type original
   (solo se usa con el fallback de disco; con Supabase las fotos se
   sirven desde Storage con su URL pública).
@@ -298,16 +298,20 @@ DATABASE_URL="postgres://homestuff:test-local-only@localhost:5432/homestuff_test
 bun run scripts/test-local.mjs http://localhost:3101
 ```
 
-Cubren: salud (`db: postgres`, `storage: disk`, 43 acciones),
+Cubren: salud (`db: postgres`, `storage: disk`, 44 acciones),
 `getState` sin sesión rechazado, registro con foto de perfil (servida
 en `/blobs/`), email duplicado, login correcto/incorrecto, 13
 categorías, grupo "Casa de la suegra", unión por código, `inviteCode`
 oculto a no-admin, aislamiento entre grupos, 2FA TOTP + 8 códigos de
-respaldo (segundo uso rechazado), ciclo compra (500 + 500 = 1000 g) con
+respaldo (segundo uso rechazado, también en simultáneo), ciclo compra (500 + 500 = 1000 g) con
 segunda compra rechazada, receta → plan → descuento (1000 − 150 = 850 g,
-suma por persona) con segunda preparación rechazada, recuperación sin
-fuga de código y sin enumerar emails, `updateRecipe`, `adjustStock`,
-borrados (`deleteMealPlan`, `deleteRecipe`, `deleteProduct`), bloqueo
+suma por persona) con segunda preparación rechazada, deducciones
+recalculadas por el servidor (sin `deductions`, cantidad absurda
+limitada a lo calculado, producto duplicado en una sola deducción),
+recuperación sin fuga de código y sin enumerar emails, `updateRecipe`, `adjustStock`,
+borrados (`deleteMealPlan`, `deleteRecipe`, `deleteProduct` con su foto
+borrada del almacén), `deleteAccount` (contraseña incorrecta, cuenta
+ajena, borrado y token revocado), bloqueo
 de login tras 5 fallos y revocación del token al cerrar sesión.
 Reinicio del servidor verificado: login con 2FA y datos intactos
 (migraciones idempotentes).
