@@ -58,6 +58,11 @@ export const accounts = pgTable("accounts", {
   passwordSalt: text("password_salt"),
   photoBlobKey: text("photo_blob_key"),
   twoFactorEnabled: integer("two_factor_enabled").notNull().default(0),
+  // El secreto TOTP NO se puede hashear: para verificar un código hay
+  // que poder recalcularlo con el secreto en cada inicio de sesión (es
+  // un secreto simétrico, no una contraseña). Solo vive en el servidor
+  // y nunca se envía al cliente salvo durante la configuración inicial.
+  // Los códigos de respaldo sí se guardan solo como hash SHA-256.
   twoFactorSecret: text("two_factor_secret"),
   twoFactorPendingSecret: text("two_factor_pending_secret"),
   backupCodes: text("backup_codes"),
@@ -80,7 +85,12 @@ export const sessions = pgTable(
     expiresAt: ts("expires_at").notNull(),
     createdAt: tsNotNull("created_at"),
   },
-  (t) => [index("sessions_account_idx").on(t.accountId)],
+  (t) => [
+    index("sessions_account_idx").on(t.accountId),
+    // Purga de sesiones caducadas al arrancar (server.ts) y consultas por
+    // caducidad: el índice evita un escaneo completo de la tabla.
+    index("sessions_expires_idx").on(t.expiresAt),
+  ],
 );
 
 // Contadores de intentos para rate-limit (login, recuperación, 2FA, unirse).

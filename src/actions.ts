@@ -38,6 +38,21 @@
 // (`preparedAt IS NULL` en el WHERE + comprobar la fila actualizada), en
 // vez de comprobarse solo antes. En uso normal el comportamiento es
 // idéntico.
+//
+// Revisión 2026-12-10 (PATCH-3, servidor alojado): el servidor ya no se
+// fía de `deductions[]` del cliente en `markMealPrepared`: recalcula
+// desde los ingredientes de la receta y los participantes (ver ahí).
+// Los códigos de respaldo 2FA se guardan solo como hash SHA-256 y se
+// consumen en transacción con bloqueo de fila (ver `checkTwoFactor`);
+// el secreto TOTP NO se puede hashear (ver `hashBackupCode`). El
+// rate-limit es atómico (`INSERT ... ON CONFLICT DO UPDATE`, ver
+// `rateLimitHit`). Las fotos se borran al borrar/sustituir el producto,
+// receta o perfil, y no quedan blobs huérfanos si la creación falla
+// (ver `deleteBlobBestEffort`). La creación de producto en la compra y
+// la de receta con ingredientes van dentro de su transacción. Nueva
+// acción `deleteAccount` (44 acciones en total). Unirse a un grupo es
+// idempotente por cuenta+grupo (ver `joinHousehold`): no crea miembros
+// duplicados si la cuenta ya pertenece al grupo.
 
 import {
   defineAction,
@@ -369,19 +384,54 @@ async function findAccountByEmail(db: Db, email: string) {
   const rows = await db.select().from(schema.accounts).where(eq(schema.accounts.email, email.trim().toLowerCase())).limit(1);
   return rows[0] ?? null;
 }
+/** Hash de un código de respaldo 2FA (SHA-256 de `${accountId}:${código}`),
+ * igual que el código de recuperación: en la base solo vive el hash,
+ * nunca el código en claro. Se compara con el hash guardado, como una
+ * contraseña. El secreto TOTP, en cambio, NO se puede hashear: para
+ * verificar un código TOTP hay que poder recalcularlo con el secreto en
+ * cada inicio de sesión (es un secreto simétrico, no una contraseña: el
+ * servidor necesita el valor original, no solo comprobar igualdad con
+ * un hash). Por eso el secreto se guarda tal cual, solo en el servidor,
+ * y nunca se envía al cliente salvo durante la configuración inicial
+ * (beginTwoFactorSetup). */
+async function hashBackupCode(accountId: number, code: string): Promise<string> {
+  return sha256Hex(`${accountId}:${code.trim().toUpperCase()}`);
+}
+
 async function checkTwoFactor(db: Db, account: typeof schema.accounts.$inferSelect, code: string | undefined): Promise<boolean> {
   if (account.twoFactorEnabled !== 1) return true;
   if (!code) return false;
   const clean = code.trim();
   if (account.twoFactorSecret && (await verifyTotp(account.twoFactorSecret, clean))) return true;
-  const backups = parseJson<string[]>(account.backupCodes) ?? [];
-  const idx = backups.indexOf(clean.toUpperCase());
-  if (idx >= 0) {
-    backups.splice(idx, 1);
-    await db.update(schema.accounts).set({ backupCodes: JSON.stringify(backups) }).where(eq(schema.accounts.id, account.id));
-    return true;
-  }
-  return false;
+  // Códigos de respaldo: solo se guardan sus hashes (ver hashBackupCode).
+  // El consumo es atómico: dentro de una transacción se bloquea la fila
+  // de la cuenta (FOR UPDATE), se comprueba que el hash sigue presente y
+  // se quita. Dos inicios de sesión simultáneos con el mismo código: el
+  // segundo espera al bloqueo, relee la fila y ya no encuentra el hash,
+  // así que se rechaza. Leer-quitar-guardar sin transacción permitiría
+  // usar el mismo código dos veces a la vez.
+  const hash = await hashBackupCode(account.id, clean);
+  let consumed = false;
+  await db.transaction(async (tx) => {
+    const rows = await tx
+      .select()
+      .from(schema.accounts)
+      .where(eq(schema.accounts.id, account.id))
+      .for("update")
+      .limit(1);
+    const fresh = rows[0];
+    if (!fresh) return;
+    const hashes = parseJson<string[]>(fresh.backupCodes) ?? [];
+    const idx = hashes.indexOf(hash);
+    if (idx < 0) return;
+    hashes.splice(idx, 1);
+    await tx
+      .update(schema.accounts)
+      .set({ backupCodes: JSON.stringify(hashes) })
+      .where(eq(schema.accounts.id, account.id));
+    consumed = true;
+  });
+  return consumed;
 }
 
 function generateInviteCode(): string {
@@ -639,35 +689,34 @@ async function rateLimitHit(
   windowMs: number,
   lockMs: number,
 ): Promise<void> {
+  // Atómico: un solo INSERT ... ON CONFLICT DO UPDATE. Antes era leer el
+  // contador → escribir el contador sin transacción, así que dos
+  // peticiones simultáneas leían el mismo valor y se perdía un intento
+  // (el bloqueo por intentos podía no saltar). La semántica es la misma
+  // de antes: ventana caducada → contador a 1 y ventana nueva (con
+  // bloqueo si max <= 1); si no, contador + 1 y bloqueo al llegar a max.
   const now = Date.now();
-  const rows = await db
-    .select()
-    .from(schema.authRateLimits)
-    .where(eq(schema.authRateLimits.key, key))
-    .limit(1);
-  const row = rows[0];
-  if (!row || now - row.windowStart > windowMs) {
-    const lockedUntil = max <= 1 ? now + lockMs : null;
-    if (row) {
-      await db
-        .update(schema.authRateLimits)
-        .set({ count: 1, windowStart: now, lockedUntil })
-        .where(eq(schema.authRateLimits.id, row.id));
-    } else {
-      await db
-        .insert(schema.authRateLimits)
-        .values({ key, count: 1, windowStart: now, lockedUntil });
-    }
-    return;
-  }
-  const count = row.count + 1;
+  const expired = sql`${now} - ${schema.authRateLimits.windowStart} > ${windowMs}`;
   await db
-    .update(schema.authRateLimits)
-    .set({
-      count,
-      lockedUntil: count >= max ? now + lockMs : row.lockedUntil,
+    .insert(schema.authRateLimits)
+    .values({
+      key,
+      count: 1,
+      windowStart: now,
+      lockedUntil: max <= 1 ? now + lockMs : null,
     })
-    .where(eq(schema.authRateLimits.id, row.id));
+    .onConflictDoUpdate({
+      target: schema.authRateLimits.key,
+      set: {
+        count: sql`CASE WHEN ${expired} THEN 1 ELSE ${schema.authRateLimits.count} + 1 END`,
+        windowStart: sql`CASE WHEN ${expired} THEN ${now} ELSE ${schema.authRateLimits.windowStart} END`,
+        lockedUntil: sql`CASE
+          WHEN ${expired} AND ${max} <= 1 THEN ${now + lockMs}
+          WHEN ${expired} THEN NULL
+          WHEN ${schema.authRateLimits.count} + 1 >= ${max} THEN ${now + lockMs}
+          ELSE ${schema.authRateLimits.lockedUntil} END`,
+      },
+    });
 }
 
 async function rateLimitClear(db: Db, key: string): Promise<void> {
@@ -758,6 +807,31 @@ async function blobUrl(ctx: Ctx, key: string | null): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+/** Borra un blob sin fallar si ya no existe o si el almacén da error:
+ * se usa al limpiar fotos sustituidas o borradas, donde un fallo de
+ * Storage no debe tumbar la operación principal (la fila ya está
+ * borrada o actualizada en base de datos). */
+async function deleteBlobBestEffort(ctx: Ctx, key: string | null): Promise<void> {
+  if (!key) return;
+  try {
+    await ctx.blobs.delete(key);
+  } catch (err) {
+    console.error(
+      `[blobs] no se pudo borrar ${key}:`,
+      err instanceof Error ? err.message : err,
+    );
+  }
+}
+
+/** Borra (best-effort) las fotos que se subieron pero cuya creación en
+ * base de datos falló después, para no dejar blobs huérfanos en Storage. */
+async function deleteUploadedBlobs(
+  ctx: Ctx,
+  keys: Array<string | null>,
+): Promise<void> {
+  for (const key of keys) await deleteBlobBestEffort(ctx, key);
 }
 
 // Campos de producto reutilizados al crear (también desde la compra).
@@ -1372,39 +1446,58 @@ export const Actions = {
       const ingredientsPhotoBlobKey = args.ingredientsPhoto
         ? await storeImage(ctx, args.ingredientsPhoto, "products")
         : null;
-      const rows = await db
-        .insert(schema.products)
-        .values({
-          name: args.name,
-          brand: args.brand ?? null,
-          category: args.category,
-          section: args.section,
-          packageQuantity: args.packageQuantity,
-          currentQuantity: args.currentQuantity,
-          unit: args.unit,
-          lowThreshold: args.lowThreshold,
-          ingredients: args.ingredients ?? null,
-          nutrition: args.nutrition ? JSON.stringify(args.nutrition) : null,
-          notes: args.notes ?? null,
-          typicalDurationDays: args.typicalDurationDays ?? null,
+      // El producto y su movimiento inicial van en una única transacción
+      // (todo o nada). Si algo falla después de subir las fotos, se
+      // borran para no dejar blobs huérfanos.
+      let insertedId: number | null = null;
+      try {
+        await inTransaction(db, [
+          async (tx) => {
+            const rows = await tx
+              .insert(schema.products)
+              .values({
+                name: args.name,
+                brand: args.brand ?? null,
+                category: args.category,
+                section: args.section,
+                packageQuantity: args.packageQuantity,
+                currentQuantity: args.currentQuantity,
+                unit: args.unit,
+                lowThreshold: args.lowThreshold,
+                ingredients: args.ingredients ?? null,
+                nutrition: args.nutrition ? JSON.stringify(args.nutrition) : null,
+                notes: args.notes ?? null,
+                typicalDurationDays: args.typicalDurationDays ?? null,
+                photoBlobKey,
+                nutritionPhotoBlobKey,
+                ingredientsPhotoBlobKey,
+                householdId: hid,
+              })
+              .returning({ id: schema.products.id });
+            const inserted = rows[0];
+            if (!inserted) throw new Error("No se pudo registrar el producto.");
+            insertedId = inserted.id;
+            if (args.currentQuantity > 0) {
+              await tx.insert(schema.stockMovements).values({
+                productId: inserted.id,
+                delta: args.currentQuantity,
+                reason: "initial",
+                note: "Registro inicial del producto",
+                memberId: args.memberId ?? null,
+                householdId: hid,
+              });
+            }
+          },
+        ]);
+      } catch (err) {
+        await deleteUploadedBlobs(ctx, [
           photoBlobKey,
           nutritionPhotoBlobKey,
           ingredientsPhotoBlobKey,
-          householdId: hid,
-        })
-        .returning({ id: schema.products.id });
-      const inserted = rows[0];
-      if (!inserted) throw new Error("No se pudo registrar el producto.");
-      if (args.currentQuantity > 0) {
-        await db.insert(schema.stockMovements).values({
-          productId: inserted.id,
-          delta: args.currentQuantity,
-          reason: "initial",
-          note: "Registro inicial del producto",
-          memberId: args.memberId ?? null,
-          householdId: hid,
-        });
+        ]);
+        throw err;
       }
+      if (insertedId == null) throw new Error("No se pudo registrar el producto.");
       const who = await memberName(db, args.memberId ?? null);
       await logActivity(
         db,
@@ -1413,7 +1506,7 @@ export const Actions = {
         `${who} ha registrado «${args.name}» en ${args.category}`,
       );
       ctx.invalidateQueries();
-      return { id: inserted.id };
+      return { id: insertedId };
     },
   }),
 
@@ -1442,7 +1535,7 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
-      await assertProductAccess(db, account, args.id);
+      const product = await assertProductAccess(db, account, args.id);
       const { id, photo, nutritionPhoto, ingredientsPhoto, sessionToken: _st, ...fields } =
         args;
       const set: Record<string, unknown> = { updatedAt: new Date() };
@@ -1450,25 +1543,42 @@ export const Actions = {
         if (v === undefined) continue;
         set[k] = k === "nutrition" && v !== null ? JSON.stringify(v) : v;
       }
-      if (photo !== undefined) {
-        set.photoBlobKey = photo
-          ? await storeImage(ctx, photo, "products")
-          : null;
+      // Fotos sustituidas (o quitadas con null): la foto vieja queda
+      // huérfana si no se borra tras guardar bien. Si la actualización
+      // falla después de subir la nueva, se borra la nueva.
+      const oldKeys: Array<string | null> = [];
+      if (photo !== undefined) oldKeys.push(product.photoBlobKey);
+      if (nutritionPhoto !== undefined) oldKeys.push(product.nutritionPhotoBlobKey);
+      if (ingredientsPhoto !== undefined) oldKeys.push(product.ingredientsPhotoBlobKey);
+      const newKeys: Array<string | null> = [];
+      try {
+        if (photo !== undefined) {
+          set.photoBlobKey = photo
+            ? await storeImage(ctx, photo, "products")
+            : null;
+          newKeys.push(set.photoBlobKey as string | null);
+        }
+        if (nutritionPhoto !== undefined) {
+          set.nutritionPhotoBlobKey = nutritionPhoto
+            ? await storeImage(ctx, nutritionPhoto, "products")
+            : null;
+          newKeys.push(set.nutritionPhotoBlobKey as string | null);
+        }
+        if (ingredientsPhoto !== undefined) {
+          set.ingredientsPhotoBlobKey = ingredientsPhoto
+            ? await storeImage(ctx, ingredientsPhoto, "products")
+            : null;
+          newKeys.push(set.ingredientsPhotoBlobKey as string | null);
+        }
+        await db
+          .update(schema.products)
+          .set(set)
+          .where(eq(schema.products.id, id));
+      } catch (err) {
+        await deleteUploadedBlobs(ctx, newKeys);
+        throw err;
       }
-      if (nutritionPhoto !== undefined) {
-        set.nutritionPhotoBlobKey = nutritionPhoto
-          ? await storeImage(ctx, nutritionPhoto, "products")
-          : null;
-      }
-      if (ingredientsPhoto !== undefined) {
-        set.ingredientsPhotoBlobKey = ingredientsPhoto
-          ? await storeImage(ctx, ingredientsPhoto, "products")
-          : null;
-      }
-      await db
-        .update(schema.products)
-        .set(set)
-        .where(eq(schema.products.id, id));
+      await deleteUploadedBlobs(ctx, oldKeys);
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -1515,6 +1625,13 @@ export const Actions = {
             .set({ productId: null })
             .where(eq(schema.recipeIngredients.productId, args.id)),
         (tx) => tx.delete(schema.products).where(eq(schema.products.id, args.id)),
+      ]);
+      // Solo tras borrar la fila: sus fotos ya no las referencia nadie.
+      // (Antes quedaban huérfanas y públicas en Storage.)
+      await deleteUploadedBlobs(ctx, [
+        product.photoBlobKey,
+        product.nutritionPhotoBlobKey,
+        product.ingredientsPhotoBlobKey,
       ]);
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -1760,59 +1877,94 @@ export const Actions = {
       let productId: number | null =
         item.productId ?? args.linkProductId ?? null;
 
-      // Producto nuevo: se registra primero con la cantidad comprada.
+      // Fotos del producto nuevo: se suben antes (no se pueden subir
+      // dentro de una transacción de base de datos); si la transacción
+      // falla después, se borran para no dejar blobs huérfanos.
+      const uploadedKeys: Array<string | null> = [];
+      let newPhotoKeys: {
+        photoBlobKey: string | null;
+        nutritionPhotoBlobKey: string | null;
+        ingredientsPhotoBlobKey: string | null;
+      } | null = null;
       if (productId == null && args.createProduct) {
         const cp = args.createProduct;
-        const photoBlobKey = cp.photo
-          ? await storeImage(ctx, cp.photo, "products")
-          : null;
-        const nutritionPhotoBlobKey = cp.nutritionPhoto
-          ? await storeImage(ctx, cp.nutritionPhoto, "products")
-          : null;
-        const ingredientsPhotoBlobKey = cp.ingredientsPhoto
-          ? await storeImage(ctx, cp.ingredientsPhoto, "products")
-          : null;
-        const rows = await db
-          .insert(schema.products)
-          .values({
-            name: cp.name,
-            brand: cp.brand ?? null,
-            category: cp.category,
-            section: cp.section,
-            packageQuantity: cp.packageQuantity,
-            currentQuantity: qty,
-            unit: cp.unit,
-            lowThreshold: cp.lowThreshold,
-            ingredients: cp.ingredients ?? null,
-            nutrition: cp.nutrition ? JSON.stringify(cp.nutrition) : null,
-            notes: cp.notes ?? null,
-            typicalDurationDays: cp.typicalDurationDays ?? null,
-            photoBlobKey,
-            nutritionPhotoBlobKey,
-            ingredientsPhotoBlobKey,
-            householdId: purchaseHouseholdId,
-          })
-          .returning({ id: schema.products.id });
-        const inserted = rows[0];
-        if (!inserted) throw new Error("No se pudo registrar el producto.");
-        productId = inserted.id;
-        await db.insert(schema.stockMovements).values({
-          productId,
-          delta: qty,
-          reason: "initial",
-          note: "Registro al comprarlo por primera vez",
-          memberId: args.boughtBy,
-          householdId: purchaseHouseholdId,
-        });
+        newPhotoKeys = {
+          photoBlobKey: cp.photo
+            ? await storeImage(ctx, cp.photo, "products")
+            : null,
+          nutritionPhotoBlobKey: cp.nutritionPhoto
+            ? await storeImage(ctx, cp.nutritionPhoto, "products")
+            : null,
+          ingredientsPhotoBlobKey: cp.ingredientsPhoto
+            ? await storeImage(ctx, cp.ingredientsPhoto, "products")
+            : null,
+        };
+        uploadedKeys.push(
+          newPhotoKeys.photoBlobKey,
+          newPhotoKeys.nutritionPhotoBlobKey,
+          newPhotoKeys.ingredientsPhotoBlobKey,
+        );
       }
 
       let displayName = item.freeName ?? "Producto";
       const steps: Array<(tx: Tx) => Promise<unknown>> = [];
+
+      // Producto nuevo: se registra dentro de la misma transacción que
+      // la compra (antes se insertaba fuera: si la compra fallaba, el
+      // producto quedaba creado con existencias pero sin compra).
+      if (productId == null && args.createProduct) {
+        const cp = args.createProduct;
+        const photoKeys = newPhotoKeys ?? {
+          photoBlobKey: null,
+          nutritionPhotoBlobKey: null,
+          ingredientsPhotoBlobKey: null,
+        };
+        displayName = cp.name;
+        steps.push(async (tx) => {
+          const rows = await tx
+            .insert(schema.products)
+            .values({
+              name: cp.name,
+              brand: cp.brand ?? null,
+              category: cp.category,
+              section: cp.section,
+              packageQuantity: cp.packageQuantity,
+              currentQuantity: qty,
+              unit: cp.unit,
+              lowThreshold: cp.lowThreshold,
+              ingredients: cp.ingredients ?? null,
+              nutrition: cp.nutrition ? JSON.stringify(cp.nutrition) : null,
+              notes: cp.notes ?? null,
+              typicalDurationDays: cp.typicalDurationDays ?? null,
+              photoBlobKey: photoKeys.photoBlobKey,
+              nutritionPhotoBlobKey: photoKeys.nutritionPhotoBlobKey,
+              ingredientsPhotoBlobKey: photoKeys.ingredientsPhotoBlobKey,
+              householdId: purchaseHouseholdId,
+            })
+            .returning({ id: schema.products.id });
+          const inserted = rows[0];
+          if (!inserted) throw new Error("No se pudo registrar el producto.");
+          productId = inserted.id;
+          await tx.insert(schema.stockMovements).values({
+            productId: inserted.id,
+            delta: qty,
+            reason: "initial",
+            note: "Registro al comprarlo por primera vez",
+            memberId: args.boughtBy,
+            householdId: purchaseHouseholdId,
+          });
+        });
+      }
+
       if (productId != null) {
+        // Copia a const: `productId` se reasigna dentro de la transacción
+        // (creación del producto) y TS no estrecha un `let` capturado en
+        // closures posteriores.
+        const linkedProductId = productId;
         const prods = await db
           .select()
           .from(schema.products)
-          .where(eq(schema.products.id, productId))
+          .where(eq(schema.products.id, linkedProductId))
           .limit(1);
         const product = prods[0];
         if (!product) throw new Error("El producto vinculado no existe.");
@@ -1832,10 +1984,10 @@ export const Actions = {
                   currentQuantity: sql`${schema.products.currentQuantity} + ${qty}`,
                   updatedAt: new Date(),
                 })
-                .where(eq(schema.products.id, productId)),
+                .where(eq(schema.products.id, linkedProductId)),
             (tx) =>
               tx.insert(schema.stockMovements).values({
-                productId,
+                productId: linkedProductId,
                 delta: qty,
                 reason: "purchase",
                 note: "Compra desde la lista de la compra",
@@ -1862,7 +2014,12 @@ export const Actions = {
             .delete(schema.shoppingItems)
             .where(eq(schema.shoppingItems.id, args.shoppingItemId)),
       );
-      await inTransaction(db, steps);
+      try {
+        await inTransaction(db, steps);
+      } catch (err) {
+        await deleteUploadedBlobs(ctx, uploadedKeys);
+        throw err;
+      }
       const who = await memberName(db, args.boughtBy);
       await logActivity(
         db,
@@ -1921,37 +2078,52 @@ export const Actions = {
       const photoBlobKey = args.photo
         ? await storeImage(ctx, args.photo, "recipes")
         : null;
-      const rows = await db
-        .insert(schema.recipes)
-        .values({
-          householdId: recipeHouseholdId,
-          name: args.name,
-          description: args.description ?? null,
-          instructions: args.instructions ?? null,
-          prepMinutes: args.prepMinutes ?? null,
-          difficulty: args.difficulty ?? null,
-          mealCategories: JSON.stringify(args.mealCategories),
-          tags: JSON.stringify(args.tags),
-          externalUrl: args.externalUrl ?? null,
-          videoUrl: args.videoUrl ?? null,
-          notes: args.notes ?? null,
-          photoBlobKey,
-          createdBy: args.createdBy ?? null,
-        })
-        .returning({ id: schema.recipes.id });
-      const inserted = rows[0];
-      if (!inserted) throw new Error("No se pudo crear la receta.");
-      if (args.ingredients.length > 0) {
-        await db.insert(schema.recipeIngredients).values(
-          args.ingredients.map((i) => ({
-            recipeId: inserted.id,
-            productId: i.productId ?? null,
-            ingredientName: i.name,
-            baseQuantity: i.quantity,
-            unit: i.unit,
-          })),
-        );
+      // La receta y sus ingredientes van en una única transacción (todo
+      // o nada). Si algo falla después de subir la foto, se borra para
+      // no dejar un blob huérfano.
+      let insertedId: number | null = null;
+      try {
+        await inTransaction(db, [
+          async (tx) => {
+            const rows = await tx
+              .insert(schema.recipes)
+              .values({
+                householdId: recipeHouseholdId,
+                name: args.name,
+                description: args.description ?? null,
+                instructions: args.instructions ?? null,
+                prepMinutes: args.prepMinutes ?? null,
+                difficulty: args.difficulty ?? null,
+                mealCategories: JSON.stringify(args.mealCategories),
+                tags: JSON.stringify(args.tags),
+                externalUrl: args.externalUrl ?? null,
+                videoUrl: args.videoUrl ?? null,
+                notes: args.notes ?? null,
+                photoBlobKey,
+                createdBy: args.createdBy ?? null,
+              })
+              .returning({ id: schema.recipes.id });
+            const inserted = rows[0];
+            if (!inserted) throw new Error("No se pudo crear la receta.");
+            insertedId = inserted.id;
+            if (args.ingredients.length > 0) {
+              await tx.insert(schema.recipeIngredients).values(
+                args.ingredients.map((i) => ({
+                  recipeId: inserted.id,
+                  productId: i.productId ?? null,
+                  ingredientName: i.name,
+                  baseQuantity: i.quantity,
+                  unit: i.unit,
+                })),
+              );
+            }
+          },
+        ]);
+      } catch (err) {
+        await deleteUploadedBlobs(ctx, [photoBlobKey]);
+        throw err;
       }
+      if (insertedId == null) throw new Error("No se pudo crear la receta.");
       const who = await memberName(db, args.createdBy ?? null);
       await logActivity(
         db,
@@ -1960,7 +2132,7 @@ export const Actions = {
         `${who} ha creado la receta «${args.name}»`,
       );
       ctx.invalidateQueries();
-      return { id: inserted.id };
+      return { id: insertedId };
     },
   }),
 
@@ -1998,7 +2170,7 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
-      await assertRecipeAccess(db, account, args.id);
+      const recipe = await assertRecipeAccess(db, account, args.id);
       const { id, photo, ingredients, sessionToken: _st, ...fields } = args;
       const set: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(fields)) {
@@ -2006,16 +2178,31 @@ export const Actions = {
         set[k] =
           k === "mealCategories" || k === "tags" ? JSON.stringify(v) : v;
       }
-      if (photo !== undefined) {
-        set.photoBlobKey = photo
-          ? await storeImage(ctx, photo, "recipes")
-          : null;
+      // Foto sustituida (o quitada con null): la vieja queda huérfana si
+      // no se borra tras guardar bien. Si la actualización falla después
+      // de subir la nueva, se borra la nueva. La vieja se borra justo
+      // después de actualizar la fila, antes de tocar los ingredientes,
+      // para que foto y fila nunca queden desincronizadas.
+      let newPhotoKey: string | null = null;
+      try {
+        if (photo !== undefined) {
+          set.photoBlobKey = photo
+            ? await storeImage(ctx, photo, "recipes")
+            : null;
+          newPhotoKey = set.photoBlobKey as string | null;
+        }
+        if (Object.keys(set).length > 0) {
+          await db
+            .update(schema.recipes)
+            .set(set)
+            .where(eq(schema.recipes.id, id));
+        }
+      } catch (err) {
+        await deleteUploadedBlobs(ctx, [newPhotoKey]);
+        throw err;
       }
-      if (Object.keys(set).length > 0) {
-        await db
-          .update(schema.recipes)
-          .set(set)
-          .where(eq(schema.recipes.id, id));
+      if (photo !== undefined) {
+        await deleteBlobBestEffort(ctx, recipe.photoBlobKey);
       }
       if (ingredients) {
         const existing = await db
@@ -2083,7 +2270,7 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
-      await assertRecipeAccess(db, account, args.id);
+      const recipe = await assertRecipeAccess(db, account, args.id);
       await inTransaction(db, [
         (tx) =>
           tx
@@ -2105,6 +2292,8 @@ export const Actions = {
             .where(eq(schema.mealProposals.recipeId, args.id)),
         (tx) => tx.delete(schema.recipes).where(eq(schema.recipes.id, args.id)),
       ]);
+      // Solo tras borrar la fila: su foto ya no la referencia nadie.
+      await deleteBlobBestEffort(ctx, recipe.photoBlobKey);
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -2212,32 +2401,47 @@ export const Actions = {
       const photoBlobKey = args.photo
         ? await storeImage(ctx, args.photo, "meals")
         : null;
-      const rows = await db
-        .insert(schema.mealPlans)
-        .values({
-          householdId: planHouseholdId,
-          date: args.date,
-          mealSlot: args.mealSlot,
-          recipeId: args.recipeId ?? null,
-          dishName: args.dishName,
-          note: args.note ?? null,
-          externalUrl: args.externalUrl ?? null,
-          videoUrl: args.videoUrl ?? null,
-          photoBlobKey,
-          createdBy: args.createdBy ?? null,
-        })
-        .returning({ id: schema.mealPlans.id });
-      const inserted = rows[0];
-      if (!inserted) throw new Error("No se pudo planificar la comida.");
-      const uniqueParticipants = [...new Set(args.participantIds)];
-      if (uniqueParticipants.length > 0) {
-        await db.insert(schema.mealParticipants).values(
-          uniqueParticipants.map((memberId) => ({
-            mealPlanId: inserted.id,
-            memberId,
-          })),
-        );
+      // La comida y sus participantes van en una única transacción (todo
+      // o nada). Si algo falla después de subir la foto, se borra para
+      // no dejar un blob huérfano.
+      let insertedId: number | null = null;
+      try {
+        await inTransaction(db, [
+          async (tx) => {
+            const rows = await tx
+              .insert(schema.mealPlans)
+              .values({
+                householdId: planHouseholdId,
+                date: args.date,
+                mealSlot: args.mealSlot,
+                recipeId: args.recipeId ?? null,
+                dishName: args.dishName,
+                note: args.note ?? null,
+                externalUrl: args.externalUrl ?? null,
+                videoUrl: args.videoUrl ?? null,
+                photoBlobKey,
+                createdBy: args.createdBy ?? null,
+              })
+              .returning({ id: schema.mealPlans.id });
+            const inserted = rows[0];
+            if (!inserted) throw new Error("No se pudo planificar la comida.");
+            insertedId = inserted.id;
+            const uniqueParticipants = [...new Set(args.participantIds)];
+            if (uniqueParticipants.length > 0) {
+              await tx.insert(schema.mealParticipants).values(
+                uniqueParticipants.map((memberId) => ({
+                  mealPlanId: inserted.id,
+                  memberId,
+                })),
+              );
+            }
+          },
+        ]);
+      } catch (err) {
+        await deleteUploadedBlobs(ctx, [photoBlobKey]);
+        throw err;
       }
+      if (insertedId == null) throw new Error("No se pudo planificar la comida.");
       const who = await memberName(db, args.createdBy ?? null);
       await logActivity(
         db,
@@ -2246,7 +2450,7 @@ export const Actions = {
         `${who} ha planificado «${args.dishName}» para el ${args.date}`,
       );
       ctx.invalidateQueries();
-      return { id: inserted.id };
+      return { id: insertedId };
     },
   }),
 
@@ -2273,6 +2477,8 @@ export const Actions = {
             .where(eq(schema.mealParticipants.mealPlanId, args.id)),
         (tx) => tx.delete(schema.mealPlans).where(eq(schema.mealPlans.id, args.id)),
       ]);
+      // Solo tras borrar la fila: su foto ya no la referencia nadie.
+      await deleteBlobBestEffort(ctx, planRow.photoBlobKey);
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -2360,7 +2566,97 @@ export const Actions = {
         await assertHouseholdAccess(db, account, plan.householdId);
       if (args.memberId != null)
         await assertMemberAccess(db, account, args.memberId);
+      // --- Las deducciones las recalcula el servidor ---
+      // El cliente envía `deductions` como propuesta editable (la
+      // pantalla "Preparar" deja corregir las cantidades antes de
+      // confirmar), pero el servidor NO se fía de esas cantidades: las
+      // recalcula desde los ingredientes de la receta y los participantes
+      // de la comida, con la misma regla que el cliente (suma de las
+      // cantidades personales de cada participante, nunca una
+      // multiplicación por comensales; la cantidad personal es la porción
+      // fijada para ese miembro o, si no tiene, la cantidad base del
+      // ingrediente). Un mismo producto se agrega en una sola deducción
+      // aunque aparezca en varios ingredientes o el cliente lo repita.
+      // Las cantidades del cliente solo se aceptan como corrección dentro
+      // de lo razonable (entre 0 y el doble de lo calculado: el usuario
+      // puede decir "he usado un poco más/menos"); fuera de ese margen
+      // se usa lo calculado. Si la comida no tiene receta (plato libre),
+      // no hay nada que recalcular y se aceptan las deducciones del
+      // cliente tal cual, validadas contra el grupo.
+      const computed = new Map<number, number>(); // productId -> cantidad calculada
+      if (plan.recipeId != null) {
+        const recipe = await recipeRow(db, plan.recipeId);
+        if (plan.householdId != null && recipe.householdId !== plan.householdId)
+          throw new Error("La receta no pertenece a ese grupo.");
+        const ingredients = await db
+          .select()
+          .from(schema.recipeIngredients)
+          .where(eq(schema.recipeIngredients.recipeId, plan.recipeId));
+        const participantRows = await db
+          .select()
+          .from(schema.mealParticipants)
+          .where(eq(schema.mealParticipants.mealPlanId, plan.id));
+        const participantIds = participantRows.map((p) => p.memberId);
+        const portionRows =
+          participantIds.length > 0 && ingredients.length > 0
+            ? await db
+                .select()
+                .from(schema.memberPortions)
+                .where(
+                  and(
+                    eq(schema.memberPortions.recipeId, plan.recipeId),
+                    inArray(schema.memberPortions.memberId, participantIds),
+                  ),
+                )
+            : [];
+        const portionByKey = new Map<string, number>();
+        for (const p of portionRows) {
+          portionByKey.set(`${p.recipeIngredientId}:${p.memberId}`, p.quantity);
+        }
+        for (const ing of ingredients) {
+          if (ing.productId == null) continue; // ingrediente sin producto: no se puede descontar
+          let total = 0;
+          for (const memberId of participantIds) {
+            total +=
+              portionByKey.get(`${ing.id}:${memberId}`) ?? ing.baseQuantity;
+          }
+          if (total > 0) {
+            computed.set(
+              ing.productId,
+              (computed.get(ing.productId) ?? 0) + total,
+            );
+          }
+        }
+      }
+      // Deducciones del cliente agregadas por producto (incluidos los 0
+      // explícitos: el usuario puede poner 0 para no descontar un
+      // producto; eso se distingue de no mencionarlo, que usa lo
+      // calculado).
+      const clientQty = new Map<number, number>();
       for (const d of args.deductions) {
+        clientQty.set(d.productId, (clientQty.get(d.productId) ?? 0) + d.quantity);
+      }
+      const finalDeductions: { productId: number; quantity: number }[] = [];
+      if (plan.recipeId != null) {
+        for (const [productId, qty] of computed) {
+          if (clientQty.has(productId)) {
+            const asked = clientQty.get(productId) ?? 0;
+            // Corrección aceptada solo dentro de lo razonable.
+            finalDeductions.push({
+              productId,
+              quantity: asked >= 0 && asked <= 2 * qty ? asked : qty,
+            });
+          } else {
+            finalDeductions.push({ productId, quantity: qty });
+          }
+        }
+        // El cliente no puede inventar productos que no están en la receta.
+      } else {
+        for (const [productId, qty] of clientQty) {
+          finalDeductions.push({ productId, quantity: qty });
+        }
+      }
+      for (const d of finalDeductions) {
         if (d.quantity <= 0) continue;
         const prod = await productRow(db, d.productId);
         if (plan.householdId != null && prod.householdId !== plan.householdId)
@@ -2395,7 +2691,7 @@ export const Actions = {
         },
       ];
       const deductedLabels: string[] = [];
-      for (const d of args.deductions) {
+      for (const d of finalDeductions) {
         if (d.quantity <= 0) continue;
         const prods = await db
           .select()
@@ -2652,7 +2948,7 @@ export const Actions = {
   }),
 
   joinHousehold: defineAction({
-    description: "Se une a un grupo existente mediante su código o enlace de invitación, creando el perfil del nuevo miembro solo en ese grupo.",
+    description: "Se une a un grupo existente mediante su código o enlace de invitación, creando el perfil del nuevo miembro solo en ese grupo. Idempotente por cuenta+grupo: si la cuenta ya pertenece al grupo, devuelve su membresía existente sin crear otra fila.",
     request: z.object({
       inviteCode: z.string().trim().min(1).max(500),
       memberName: nameField,
@@ -2680,12 +2976,51 @@ export const Actions = {
         throw new Error("Ese código o enlace de invitación no corresponde a ningún grupo. Revisa el código e inténtalo de nuevo.");
       }
       await rateLimitClear(db, joinKey);
-      const mrows = await db.insert(schema.members).values({ name: args.memberName, color: args.memberColor, role: "member", householdId: target.id, accountId: account.id }).returning({ id: schema.members.id });
-      const inserted = mrows[0];
-      if (!inserted) throw new Error("No se pudo crear tu perfil en el grupo.");
-      await logActivity(db, inserted.id, "member", `${args.memberName} se ha unido al grupo «${target.name}» mediante invitación`, target.id);
+      // Idempotente por cuenta+grupo: si la cuenta ya tiene un miembro en
+      // este grupo, se devuelve esa membresía sin crear otra fila (antes,
+      // unirse 3 veces creaba 3 miembros duplicados). La transacción
+      // bloquea la fila del grupo (FOR UPDATE) para que dos uniones
+      // simultáneas al mismo grupo no creen duplicados: la segunda espera,
+      // relee y encuentra la fila ya creada. Solo se registra la actividad
+      // cuando se crea el miembro por primera vez.
+      let memberId: number | undefined;
+      let created = false;
+      await db.transaction(async (tx) => {
+        await tx
+          .select()
+          .from(schema.households)
+          .where(eq(schema.households.id, target.id))
+          .for("update")
+          .limit(1);
+        const existing = await tx
+          .select()
+          .from(schema.members)
+          .where(
+            and(
+              eq(schema.members.householdId, target.id),
+              eq(schema.members.accountId, account.id),
+            ),
+          )
+          .limit(1);
+        if (existing[0]) {
+          memberId = existing[0].id;
+          return;
+        }
+        const mrows = await tx
+          .insert(schema.members)
+          .values({ name: args.memberName, color: args.memberColor, role: "member", householdId: target.id, accountId: account.id })
+          .returning({ id: schema.members.id });
+        const inserted = mrows[0];
+        if (!inserted) throw new Error("No se pudo crear tu perfil en el grupo.");
+        memberId = inserted.id;
+        created = true;
+      });
+      if (memberId == null) throw new Error("No se pudo crear tu perfil en el grupo.");
+      if (created) {
+        await logActivity(db, memberId, "member", `${args.memberName} se ha unido al grupo «${target.name}» mediante invitación`, target.id);
+      }
       ctx.invalidateQueries();
-      return { householdId: target.id, householdName: target.name, memberId: inserted.id };
+      return { householdId: target.id, householdName: target.name, memberId };
     },
   }),
 
@@ -2743,8 +3078,16 @@ export const Actions = {
       if (await findAccountByEmail(db, email)) throw new Error("Ya existe una cuenta con ese email. Inicia sesión o recupera tu contraseña.");
       const { hash, salt } = await hashPassword(args.password);
       const photoBlobKey = args.photo ? await storeImage(ctx, args.photo, "accounts") : null;
-      const rows = await db.insert(schema.accounts).values({ name: args.name, email, provider: "password", passwordHash: hash, passwordSalt: salt, photoBlobKey }).returning();
-      const acc = rows[0];
+      let acc: typeof schema.accounts.$inferSelect | undefined;
+      try {
+        const rows = await db.insert(schema.accounts).values({ name: args.name, email, provider: "password", passwordHash: hash, passwordSalt: salt, photoBlobKey }).returning();
+        acc = rows[0];
+      } catch (err) {
+        // Si la creación falla después de subir la foto, no dejar el
+        // blob huérfano.
+        await deleteUploadedBlobs(ctx, [photoBlobKey]);
+        throw err;
+      }
       if (!acc) throw new Error("No se pudo crear la cuenta.");
       await rateLimitClear(db, regKey);
       const sessionToken = await createSession(db, acc.id);
@@ -2802,6 +3145,70 @@ export const Actions = {
     },
   }),
 
+  deleteAccount: defineAction({
+    description:
+      "Borra la cuenta del usuario con sesión: revoca todas sus sesiones, borra sus perfiles de miembro y los datos ligados a ellos (cantidades personales, participaciones, votos, valoraciones, propuestas, peticiones y compras suyas) y su foto de perfil. Los grupos y sus datos compartidos (productos, recetas, compras de otros) se conservan; el grupo solo pierde al miembro y deja de tener a esta cuenta como creadora. Pide la contraseña actual como confirmación. No usar contra cuentas reales salvo petición expresa del usuario: sirve para limpiar cuentas de prueba.",
+    request: z.object({
+      accountId: z.number().int().positive(),
+      password: z.string().min(1).max(200).optional(),
+      ...sessionField,
+    }),
+    response: okOut,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const sessionAccount = await requireSession(db, args.sessionToken);
+      if (sessionAccount.id !== args.accountId)
+        throw new Error("No tienes acceso a esa cuenta.");
+      const rows = await db.select().from(schema.accounts).where(eq(schema.accounts.id, args.accountId)).limit(1);
+      const acc = rows[0];
+      if (!acc) throw new Error("La cuenta no existe.");
+      // Confirmación con la contraseña actual cuando la cuenta tiene una.
+      if (acc.passwordHash && acc.passwordSalt) {
+        if (!args.password || !(await verifyPassword(args.password, acc.passwordHash, acc.passwordSalt))) {
+          throw new Error("Confirma el borrado de la cuenta con tu contraseña actual.");
+        }
+      }
+      const memberRows = await db.select().from(schema.members).where(eq(schema.members.accountId, args.accountId));
+      const memberIds = memberRows.map((m) => m.id);
+      const photoBlobKey = acc.photoBlobKey;
+      await inTransaction(db, [
+        // Sesiones: revocadas todas, incluida la actual.
+        (tx) => tx.delete(schema.sessions).where(eq(schema.sessions.accountId, args.accountId)),
+        // Datos ligados a los perfiles de miembro de esta cuenta.
+        ...(memberIds.length > 0
+          ? ([
+              (tx) => tx.delete(schema.memberPortions).where(inArray(schema.memberPortions.memberId, memberIds)),
+              (tx) => tx.delete(schema.mealParticipants).where(inArray(schema.mealParticipants.memberId, memberIds)),
+              (tx) => tx.delete(schema.proposalVotes).where(inArray(schema.proposalVotes.memberId, memberIds)),
+              (tx) => tx.delete(schema.productRatings).where(inArray(schema.productRatings.memberId, memberIds)),
+              (tx) => tx.delete(schema.mealProposals).where(inArray(schema.mealProposals.proposedBy, memberIds)),
+              (tx) => tx.delete(schema.shoppingItems).where(inArray(schema.shoppingItems.requestedBy, memberIds)),
+              (tx) => tx.delete(schema.purchases).where(inArray(schema.purchases.boughtBy, memberIds)),
+              (tx) => tx.update(schema.activityLog).set({ memberId: null }).where(inArray(schema.activityLog.memberId, memberIds)),
+              (tx) => tx.update(schema.stockMovements).set({ memberId: null }).where(inArray(schema.stockMovements.memberId, memberIds)),
+              (tx) => tx.update(schema.recipes).set({ createdBy: null }).where(inArray(schema.recipes.createdBy, memberIds)),
+              (tx) => tx.update(schema.mealPlans).set({ createdBy: null }).where(inArray(schema.mealPlans.createdBy, memberIds)),
+              (tx) => tx.delete(schema.members).where(inArray(schema.members.id, memberIds)),
+            ] as Array<(tx: Tx) => Promise<unknown>>)
+          : []),
+        // El grupo deja de tener a esta cuenta como creadora (no se
+        // borra: puede tener otros miembros o reclamarse después).
+        (tx) =>
+          tx
+            .update(schema.households)
+            .set({ createdByAccountId: null })
+            .where(eq(schema.households.createdByAccountId, args.accountId)),
+        // La cuenta en sí.
+        (tx) => tx.delete(schema.accounts).where(eq(schema.accounts.id, args.accountId)),
+      ]);
+      // Solo tras borrar la cuenta: su foto de perfil ya no la
+      // referencia nadie.
+      await deleteBlobBestEffort(ctx, photoBlobKey);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
   getAccount: defineAction({
     description: "Devuelve la cuenta indicada y los grupos a los que está vinculada (creados por ella o con un perfil suyo).",
     request: z.object({ accountId: z.number().int().positive(), ...sessionField }),
@@ -2830,10 +3237,28 @@ export const Actions = {
       const sessionAccount = await requireSession(db, args.sessionToken);
       if (sessionAccount.id !== args.accountId)
         throw new Error("No tienes acceso a esa cuenta.");
+      const currentRows = await db.select().from(schema.accounts).where(eq(schema.accounts.id, args.accountId)).limit(1);
+      const current = currentRows[0];
+      if (!current) throw new Error("La cuenta no existe.");
       const set: Record<string, unknown> = {};
       if (args.name !== undefined) set.name = args.name;
-      if (args.photo !== undefined) set.photoBlobKey = args.photo ? await storeImage(ctx, args.photo, "accounts") : null;
-      if (Object.keys(set).length > 0) await db.update(schema.accounts).set(set).where(eq(schema.accounts.id, args.accountId));
+      // Foto sustituida (o quitada con null): la vieja queda huérfana
+      // si no se borra tras guardar bien. Si la actualización falla
+      // después de subir la nueva, se borra la nueva.
+      let newPhotoKey: string | null = null;
+      try {
+        if (args.photo !== undefined) {
+          set.photoBlobKey = args.photo ? await storeImage(ctx, args.photo, "accounts") : null;
+          newPhotoKey = set.photoBlobKey as string | null;
+        }
+        if (Object.keys(set).length > 0) await db.update(schema.accounts).set(set).where(eq(schema.accounts.id, args.accountId));
+      } catch (err) {
+        await deleteUploadedBlobs(ctx, [newPhotoKey]);
+        throw err;
+      }
+      if (args.photo !== undefined) {
+        await deleteBlobBestEffort(ctx, current.photoBlobKey);
+      }
       const rows = await db.select().from(schema.accounts).where(eq(schema.accounts.id, args.accountId)).limit(1);
       const acc = rows[0];
       if (!acc) throw new Error("La cuenta no existe.");
@@ -2965,7 +3390,14 @@ export const Actions = {
       await rateLimitClear(db, tfKey);
       const backupCodes: string[] = [];
       for (let i = 0; i < 8; i++) backupCodes.push(generateInviteCode());
-      await db.update(schema.accounts).set({ twoFactorEnabled: 1, twoFactorSecret: acc.twoFactorPendingSecret, twoFactorPendingSecret: null, backupCodes: JSON.stringify(backupCodes) }).where(eq(schema.accounts.id, args.accountId));
+      // Solo se guardan los hashes (ver hashBackupCode): los códigos en
+      // claro se muestran esta única vez y no quedan en la base. Un
+      // volcado de la base no permite iniciar sesión con ellos.
+      const backupHashes: string[] = [];
+      for (const c of backupCodes) {
+        backupHashes.push(await hashBackupCode(args.accountId, c));
+      }
+      await db.update(schema.accounts).set({ twoFactorEnabled: 1, twoFactorSecret: acc.twoFactorPendingSecret, twoFactorPendingSecret: null, backupCodes: JSON.stringify(backupHashes) }).where(eq(schema.accounts.id, args.accountId));
       ctx.invalidateQueries();
       return { backupCodes };
     },
