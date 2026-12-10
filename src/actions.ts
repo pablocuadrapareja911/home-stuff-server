@@ -53,6 +53,19 @@
 // acción `deleteAccount` (44 acciones en total). Unirse a un grupo es
 // idempotente por cuenta+grupo (ver `joinHousehold`): no crea miembros
 // duplicados si la cuenta ya pertenece al grupo.
+//
+// Revisión 2026-12-10 (PATCH-4, seguridad): solo un admin puede asignar el
+// rol admin, cambiar roles o borrar miembros (ver `assertHouseholdAdmin`);
+// `updateRecipe`/`createRecipe`/`setPortion` comprueban que cada
+// ingrediente/producto pertenezca al grupo y a la receta editada (anti-IDOR);
+// solo se reclama un grupo semilla VACÍO y `deleteAccount` borra los grupos
+// que quedan sin miembros con todos sus datos; el secreto TOTP se cifra con
+// AES-GCM (`TOTP_ENCRYPTION_KEY`) y cada código solo vale una vez (contador
+// anti-replay); `changePassword` revoca todas las sesiones; `registerAccount`
+// no enumera emails (respuesta genérica); las fotos se validan por magic
+// bytes (JPEG/PNG/WebP, máx. 8 MB); el miembro con el que se actúa se valida
+// (propio o admin actuando como otro); `adjustStock` es atómico con bloqueo
+// de fila y `markMealPrepared` limita cada deducción al stock actual.
 
 import {
   defineAction,
@@ -368,14 +381,104 @@ async function totpCode(secretBase32: string, atMs: number): Promise<string> {
   const code = (((sig[offset] ?? 0) & 0x7f) << 24) | (((sig[offset + 1] ?? 0) & 0xff) << 16) | (((sig[offset + 2] ?? 0) & 0xff) << 8) | ((sig[offset + 3] ?? 0) & 0xff);
   return String(code % 1000000).padStart(6, "0");
 }
-async function verifyTotp(secret: string, code: string): Promise<boolean> {
+// Contador (ventana de 30 s) del código TOTP, o null si no coincide.
+// Se devuelve el contador —y no solo un booleano— para el anti-replay:
+// un código solo vale una vez (ver checkTwoFactor).
+async function totpCounterForCode(
+  secret: string,
+  code: string,
+): Promise<number | null> {
   const clean = code.trim().replace(/\s/g, "");
-  if (!/^\d{6}$/.test(clean)) return false;
+  if (!/^\d{6}$/.test(clean)) return null;
   const now = Date.now();
   for (const drift of [-30000, 0, 30000]) {
-    if ((await totpCode(secret, now + drift)) === clean) return true;
+    const at = now + drift;
+    if ((await totpCode(secret, at)) === clean) return Math.floor(at / 30000);
   }
-  return false;
+  return null;
+}
+async function verifyTotp(secret: string, code: string): Promise<boolean> {
+  return (await totpCounterForCode(secret, code)) != null;
+}
+
+// --- Cifrado del secreto TOTP (AES-GCM, revisión 2026-12-10) ---
+// El secreto TOTP NO se puede hashear (hay que recalcular códigos con él),
+// pero sí cifrar: la clave sale de TOTP_ENCRYPTION_KEY (variable de
+// entorno; se deriva una clave AES-256 con SHA-256 de su valor, así vale
+// cualquier frase larga). Formato guardado: "enc:v1:<base64(iv+cifrado)>".
+// Sin clave configurada se guarda en claro como hasta ahora y se deja un
+// aviso en el log (no se rompe el login). Un secreto antiguo en claro se
+// sigue aceptando (se descifra como tal cual) para no bloquear cuentas.
+let totpKeyWarningLogged = false;
+async function totpEncryptionKey(): Promise<CryptoKey | null> {
+  const raw = (process.env.TOTP_ENCRYPTION_KEY ?? "").trim();
+  if (!raw) {
+    if (!totpKeyWarningLogged) {
+      totpKeyWarningLogged = true;
+      console.warn(
+        "[home-stuff] AVISO: TOTP_ENCRYPTION_KEY no configurada: los secretos TOTP se guardan sin cifrar (como antes). Pon una clave larga y aleatoria en el despliegue.",
+      );
+    }
+    return null;
+  }
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(raw),
+  );
+  return crypto.subtle.importKey("raw", digest, { name: "AES-GCM" }, false, [
+    "encrypt",
+    "decrypt",
+  ]);
+}
+async function encryptTotpSecret(secret: string): Promise<string> {
+  const key = await totpEncryptionKey();
+  if (!key) return secret;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipher = new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv },
+      key,
+      new TextEncoder().encode(secret),
+    ),
+  );
+  const combined = new Uint8Array(iv.length + cipher.length);
+  combined.set(iv, 0);
+  combined.set(cipher, iv.length);
+  return `enc:v1:${bytesToBase64(combined)}`;
+}
+async function decryptTotpSecret(stored: string | null): Promise<string | null> {
+  if (!stored) return null;
+  if (!stored.startsWith("enc:v1:")) return stored;
+  const key = await totpEncryptionKey();
+  if (!key)
+    throw new Error(
+      "El secreto de verificación está cifrado pero falta TOTP_ENCRYPTION_KEY en el servidor.",
+    );
+  const combined = base64ToBytes(stored.slice("enc:v1:".length));
+  const iv = combined.slice(0, 12);
+  const cipher = combined.slice(12);
+  const plain = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv },
+    key,
+    cipher,
+  );
+  return new TextDecoder().decode(plain);
+}
+
+/** Exige la contraseña actual cuando la cuenta tiene una (2FA, borrado…).
+ * Las cuentas sin contraseña (sin passwordHash) no tienen nada que
+ * verificar y pasan. */
+async function requireCurrentPassword(
+  acc: typeof schema.accounts.$inferSelect,
+  supplied: string | undefined,
+): Promise<void> {
+  if (!acc.passwordHash || !acc.passwordSalt) return;
+  if (
+    !supplied ||
+    !(await verifyPassword(supplied, acc.passwordHash, acc.passwordSalt))
+  ) {
+    throw new Error("Confirma con tu contraseña actual.");
+  }
 }
 async function toAccountOut(ctx: Ctx, a: typeof schema.accounts.$inferSelect) {
   return { id: a.id, name: a.name, email: a.email, provider: a.provider, photoUrl: await blobUrl(ctx, a.photoBlobKey), twoFactorEnabled: a.twoFactorEnabled === 1 };
@@ -402,7 +505,43 @@ async function checkTwoFactor(db: Db, account: typeof schema.accounts.$inferSele
   if (account.twoFactorEnabled !== 1) return true;
   if (!code) return false;
   const clean = code.trim();
-  if (account.twoFactorSecret && (await verifyTotp(account.twoFactorSecret, clean))) return true;
+  if (account.twoFactorSecret) {
+    const secret = await decryptTotpSecret(account.twoFactorSecret);
+    if (secret) {
+      const counter = await totpCounterForCode(secret, clean);
+      if (counter != null) {
+        // Anti-replay atómico: dentro de una transacción se bloquea la
+        // fila de la cuenta (FOR UPDATE), se relee el último contador
+        // aceptado y solo se acepta (y se guarda) si el contador es
+        // mayor. Reutilizar el mismo código en la misma ventana —o un
+        // código de una ventana anterior— se rechaza. Dos inicios de
+        // sesión simultáneos con el mismo código: el segundo espera al
+        // bloqueo, relee y ya no pasa.
+        let accepted = false;
+        await db.transaction(async (tx) => {
+          const rows = await tx
+            .select()
+            .from(schema.accounts)
+            .where(eq(schema.accounts.id, account.id))
+            .for("update")
+            .limit(1);
+          const fresh = rows[0];
+          if (!fresh) return;
+          if (
+            fresh.twoFactorLastCounter != null &&
+            counter <= fresh.twoFactorLastCounter
+          )
+            return;
+          await tx
+            .update(schema.accounts)
+            .set({ twoFactorLastCounter: counter })
+            .where(eq(schema.accounts.id, account.id));
+          accepted = true;
+        });
+        return accepted;
+      }
+    }
+  }
   // Códigos de respaldo: solo se guardan sus hashes (ver hashBackupCode).
   // El consumo es atómico: dentro de una transacción se bloquea la fila
   // de la cuenta (FOR UPDATE), se comprueba que el hash sigue presente y
@@ -523,33 +662,115 @@ async function accessibleHouseholdIds(
   for (const m of mem) if (m.hid != null) ids.add(m.hid);
   for (const h of created) ids.add(h.id);
   if (ids.size === 0) {
-    // Reclama el grupo inicial de instalaciones anteriores si sigue sin
-    // dueño ni miembros vinculados a ninguna cuenta.
-    const unclaimed = await db
-      .select()
-      .from(schema.households)
-      .where(isNull(schema.households.createdByAccountId));
-    for (const h of unclaimed) {
-      const linked = await db
-        .select({ id: schema.members.id })
-        .from(schema.members)
-        .where(
-          and(
-            eq(schema.members.householdId, h.id),
-            isNotNull(schema.members.accountId),
-          ),
-        )
-        .limit(1);
-      if (linked.length === 0) {
-        await db
+    // Solo se reclama un grupo semilla VACÍO (sin miembros, productos,
+    // recetas, planes, compras ni actividad): un grupo huérfano CON datos
+    // nunca se entrega a otra cuenta (sus datos no son de quien llega).
+    // Las categorías no cuentan: el grupo semilla las trae (13) y sigue
+    // vacío. La reclamación va en transacción con FOR UPDATE para que
+    // dos cuentas nuevas no reclamen el mismo grupo a la vez.
+    await db.transaction(async (tx) => {
+      const unclaimed = await tx
+        .select()
+        .from(schema.households)
+        .where(isNull(schema.households.createdByAccountId))
+        .for("update");
+      for (const h of unclaimed) {
+        if (await householdHasData(tx, h.id)) continue;
+        await tx
           .update(schema.households)
           .set({ createdByAccountId: account.id })
           .where(eq(schema.households.id, h.id));
         ids.add(h.id);
       }
-    }
+    });
   }
   return [...ids];
+}
+
+/** ¿Tiene un grupo algún dato (miembros, productos, recetas, planes,
+ * compras, movimientos o actividad)? Las categorías no cuentan (ver
+ * accessibleHouseholdIds). Acepta `db` o una transacción `tx`. */
+async function householdHasData(
+  dbOrTx: Db | Tx,
+  hid: number,
+): Promise<boolean> {
+  const checks = [
+    dbOrTx
+      .select({ id: schema.members.id })
+      .from(schema.members)
+      .where(eq(schema.members.householdId, hid))
+      .limit(1),
+    dbOrTx
+      .select({ id: schema.products.id })
+      .from(schema.products)
+      .where(eq(schema.products.householdId, hid))
+      .limit(1),
+    dbOrTx
+      .select({ id: schema.recipes.id })
+      .from(schema.recipes)
+      .where(eq(schema.recipes.householdId, hid))
+      .limit(1),
+    dbOrTx
+      .select({ id: schema.mealPlans.id })
+      .from(schema.mealPlans)
+      .where(eq(schema.mealPlans.householdId, hid))
+      .limit(1),
+    dbOrTx
+      .select({ id: schema.shoppingItems.id })
+      .from(schema.shoppingItems)
+      .where(eq(schema.shoppingItems.householdId, hid))
+      .limit(1),
+    dbOrTx
+      .select({ id: schema.purchases.id })
+      .from(schema.purchases)
+      .where(eq(schema.purchases.householdId, hid))
+      .limit(1),
+    dbOrTx
+      .select({ id: schema.stockMovements.id })
+      .from(schema.stockMovements)
+      .where(eq(schema.stockMovements.householdId, hid))
+      .limit(1),
+    dbOrTx
+      .select({ id: schema.activityLog.id })
+      .from(schema.activityLog)
+      .where(eq(schema.activityLog.householdId, hid))
+      .limit(1),
+  ];
+  const results = await Promise.all(checks);
+  return results.some((rows) => rows.length > 0);
+}
+
+/** Borra un grupo entero con todos sus datos (para grupos huérfanos al
+ * borrar una cuenta, ver deleteAccount). Orden a prueba de claves
+ * foráneas: primero las filas que apuntan a planes/propuestas/recetas/
+ * productos del grupo, luego esas filas, y por último el grupo. */
+async function deleteHouseholdContents(tx: Tx, hid: number): Promise<void> {
+  await tx.execute(
+    sql`DELETE FROM "meal_participants" WHERE "meal_plan_id" IN (SELECT "id" FROM "meal_plans" WHERE "household_id" = ${hid})`,
+  );
+  await tx.execute(
+    sql`DELETE FROM "proposal_votes" WHERE "proposal_id" IN (SELECT "id" FROM "meal_proposals" WHERE "household_id" = ${hid})`,
+  );
+  await tx.execute(
+    sql`DELETE FROM "member_portions" WHERE "recipe_id" IN (SELECT "id" FROM "recipes" WHERE "household_id" = ${hid})`,
+  );
+  await tx.execute(sql`DELETE FROM "meal_proposals" WHERE "household_id" = ${hid}`);
+  await tx.execute(sql`DELETE FROM "meal_plans" WHERE "household_id" = ${hid}`);
+  await tx.execute(
+    sql`DELETE FROM "recipe_ingredients" WHERE "recipe_id" IN (SELECT "id" FROM "recipes" WHERE "household_id" = ${hid})`,
+  );
+  await tx.execute(sql`DELETE FROM "recipes" WHERE "household_id" = ${hid}`);
+  await tx.execute(
+    sql`DELETE FROM "product_ratings" WHERE "product_id" IN (SELECT "id" FROM "products" WHERE "household_id" = ${hid})`,
+  );
+  await tx.execute(sql`DELETE FROM "stock_movements" WHERE "household_id" = ${hid}`);
+  await tx.execute(sql`DELETE FROM "purchases" WHERE "household_id" = ${hid}`);
+  await tx.execute(sql`DELETE FROM "shopping_items" WHERE "household_id" = ${hid}`);
+  await tx.execute(sql`DELETE FROM "activity_log" WHERE "household_id" = ${hid}`);
+  await tx.execute(sql`DELETE FROM "products" WHERE "household_id" = ${hid}`);
+  await tx.execute(sql`DELETE FROM "categories" WHERE "household_id" = ${hid}`);
+  await tx.execute(sql`DELETE FROM "members" WHERE "household_id" = ${hid}`);
+  await tx.execute(sql`DELETE FROM "households" WHERE "id" = ${hid}`);
 }
 
 async function assertHouseholdAccess(
@@ -597,6 +818,50 @@ async function assertHouseholdAdmin(
   throw new Error(
     "Solo el propietario o un administrador del grupo puede hacer eso.",
   );
+}
+
+// ---------- "Actuar como" (revisión 2026-12-10) ----------
+// El cliente pasa el miembro activo en casi todas las acciones
+// (`memberId`, `requestedBy`, `boughtBy`, `createdBy`, `proposedBy`…).
+// El servidor lo valida: un miembro normal solo actúa como su propio
+// miembro vinculado a su cuenta; solo un admin (o el propietario) puede
+// actuar como otro miembro del grupo. Así la actividad queda atribuida a
+// quien actúa de verdad y nadie suplanta a otro miembro.
+// Cuando no se pasa miembro (campos opcionales), no hay actor que
+// validar y se deja en null como hasta ahora: el flujo normal (una
+// cuenta actúa como su propio miembro) no cambia.
+/** Valida que `memberId` sea el miembro con el que puede actuar la
+ * cuenta en el grupo `hid`: propio, o de otro si la cuenta es admin. */
+async function assertActingMember(
+  db: Db,
+  account: AccountRow,
+  hid: number,
+  memberId: number,
+): Promise<typeof schema.members.$inferSelect> {
+  const rows = await db
+    .select()
+    .from(schema.members)
+    .where(eq(schema.members.id, memberId))
+    .limit(1);
+  const member = rows[0];
+  if (!member) throw new Error("El miembro no existe.");
+  if (member.householdId !== hid)
+    throw new Error("El miembro no pertenece a ese grupo.");
+  if (member.accountId === account.id) return member;
+  await assertHouseholdAdmin(db, account, hid);
+  return member;
+}
+
+/** Como assertActingMember, cuando el grupo se deriva del propio miembro
+ * (p. ej. `requestedBy`/`boughtBy`). Devuelve el householdId. */
+async function actingMemberHousehold(
+  db: Db,
+  account: AccountRow,
+  memberId: number,
+): Promise<number> {
+  const hid = await memberHouseholdId(db, memberId);
+  await assertActingMember(db, account, hid, memberId);
+  return hid;
 }
 
 async function memberHouseholdId(db: Db, memberId: number): Promise<number> {
@@ -786,6 +1051,60 @@ async function memberName(db: Db, memberId: number | null): Promise<string> {
   return rows[0]?.name ?? "Alguien";
 }
 
+// ---------- Fotos: lista blanca por contenido real (revisión 2026-12-10) ----------
+// No basta el `mimeType` declarado por el cliente: se valida el tipo real
+// por magic bytes y se guarda ESE tipo. Solo JPEG/PNG/WebP. Límite de
+// 8 MB por foto (el cuerpo total ya estaba limitado a 20 MB en server.ts).
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const ALLOWED_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"] as const;
+function detectImageMime(bytes: Uint8Array): string | null {
+  if (
+    bytes.length >= 3 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[2] === 0xff
+  )
+    return "image/jpeg";
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  )
+    return "image/png";
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 && // R
+    bytes[1] === 0x49 && // I
+    bytes[2] === 0x46 && // F
+    bytes[3] === 0x46 && // F
+    bytes[8] === 0x57 && // W
+    bytes[9] === 0x45 && // E
+    bytes[10] === 0x42 && // B
+    bytes[11] === 0x50 // P
+  )
+    return "image/webp";
+  return null;
+}
+/** Valida tamaño y tipo real de una foto; devuelve su tipo MIME real. */
+function validateImageBytes(
+  bytes: Uint8Array,
+  allowed: readonly string[],
+): string {
+  if (bytes.byteLength === 0) throw new Error("La foto está vacía.");
+  if (bytes.byteLength > MAX_IMAGE_BYTES)
+    throw new Error("La foto es demasiado grande (máximo 8 MB).");
+  const real = detectImageMime(bytes);
+  if (!real || !allowed.includes(real))
+    throw new Error("La foto debe ser JPEG, PNG o WebP.");
+  return real;
+}
+
 async function storeImage(
   ctx: Ctx,
   image: { dataBase64: string; mimeType: string },
@@ -796,7 +1115,9 @@ async function storeImage(
     .slice(0, 12);
   const key = `${prefix}/${Date.now()}-${suffix}`;
   const bytes = Buffer.from(image.dataBase64, "base64");
-  await ctx.blobs.put(key, bytes, { contentType: image.mimeType });
+  // Se guarda el tipo REAL (magic bytes), no el declarado por el cliente.
+  const realMime = validateImageBytes(bytes, ALLOWED_IMAGE_TYPES);
+  await ctx.blobs.put(key, bytes, { contentType: realMime });
   return key;
 }
 
@@ -1239,6 +1560,11 @@ export const Actions = {
       const account = await requireSession(db, args.sessionToken);
       if (args.householdId == null) throw new Error("Falta indicar el grupo.");
       await assertHouseholdAccess(db, account, args.householdId);
+      // Asignar el rol admin solo lo puede hacer un admin del grupo (o el
+      // propietario): un miembro normal no puede auto-promocionarse.
+      if (args.role === "admin") {
+        await assertHouseholdAdmin(db, account, args.householdId);
+      }
       const hid = args.householdId;
       const rows = await db
         .insert(schema.members)
@@ -1274,7 +1600,24 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
+      const targetRows = await db
+        .select()
+        .from(schema.members)
+        .where(eq(schema.members.id, args.id))
+        .limit(1);
+      const target = targetRows[0];
+      if (!target) throw new Error("El miembro no existe.");
       await assertMemberAccess(db, account, args.id);
+      const hid = target.householdId ?? (await memberHouseholdId(db, args.id));
+      // Cambiar el rol solo lo puede hacer un admin (o el propietario).
+      if (args.role !== undefined && args.role !== target.role) {
+        await assertHouseholdAdmin(db, account, hid);
+      }
+      // Editar el perfil de otro miembro solo lo puede hacer su propia
+      // cuenta o un admin (un miembro normal sí edita su propio perfil).
+      if (target.accountId !== account.id) {
+        await assertHouseholdAdmin(db, account, hid);
+      }
       const { id, sessionToken: _st, ...fields } = args;
       const set: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(fields)) {
@@ -1299,6 +1642,11 @@ export const Actions = {
       await assertMemberAccess(db, account, args.id);
       const targetRows = await db.select().from(schema.members).where(eq(schema.members.id, args.id)).limit(1);
       const target = targetRows[0];
+      if (!target || target.householdId == null)
+        throw new Error("El miembro no existe.");
+      // Borrar miembros solo lo puede hacer un admin (o el propietario):
+      // un miembro normal no puede borrar a otros (ni al admin).
+      await assertHouseholdAdmin(db, account, target.householdId);
       const all = target?.householdId != null
         ? await db.select().from(schema.members).where(eq(schema.members.householdId, target.householdId))
         : await db.select().from(schema.members);
@@ -1432,9 +1780,7 @@ export const Actions = {
       if (args.householdId == null) throw new Error("Falta indicar el grupo.");
       await assertHouseholdAccess(db, account, args.householdId);
       if (args.memberId != null) {
-        const memberHid = await assertMemberAccess(db, account, args.memberId);
-        if (memberHid !== args.householdId)
-          throw new Error("El miembro no pertenece a ese grupo.");
+        await assertActingMember(db, account, args.householdId, args.memberId);
       }
       const hid = args.householdId;
       const photoBlobKey = args.photo
@@ -1652,34 +1998,48 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
-      await assertProductAccess(db, account, args.productId);
-      if (args.memberId != null)
-        await assertMemberAccess(db, account, args.memberId);
-      const rows = await db
-        .select()
-        .from(schema.products)
-        .where(eq(schema.products.id, args.productId))
-        .limit(1);
-      const product = rows[0];
-      if (!product) throw new Error("El producto no existe.");
-      const delta = args.newQuantity - product.currentQuantity;
-      if (delta === 0) return { ok: true as const };
-      await inTransaction(db, [
-        (tx) =>
-          tx
-            .update(schema.products)
-            .set({ currentQuantity: args.newQuantity, updatedAt: new Date() })
-            .where(eq(schema.products.id, args.productId)),
-        (tx) =>
-          tx.insert(schema.stockMovements).values({
-            productId: args.productId,
-            delta,
-            reason: "manual",
-            note: args.note ?? "Ajuste manual de existencias",
-            memberId: args.memberId ?? null,
-            householdId: product.householdId ?? null,
-          }),
-      ]);
+      const product = await assertProductAccess(db, account, args.productId);
+      if (args.memberId != null) {
+        if (product.householdId != null) {
+          await assertActingMember(
+            db,
+            account,
+            product.householdId,
+            args.memberId,
+          );
+        } else {
+          await actingMemberHousehold(db, account, args.memberId);
+        }
+      }
+      // Atómico con bloqueo de fila: se bloquea el producto (FOR UPDATE),
+      // se lee su cantidad actual dentro de la transacción y se escribe
+      // el ajuste con su movimiento. Dos ajustes simultáneos ya no
+      // pierden uno (antes se leía la cantidad fuera de la transacción y
+      // se escribía el valor absoluto, como la compra antes de PATCH-2).
+      await db.transaction(async (tx) => {
+        const locked = await tx
+          .select()
+          .from(schema.products)
+          .where(eq(schema.products.id, args.productId))
+          .for("update")
+          .limit(1);
+        const current = locked[0];
+        if (!current) throw new Error("El producto no existe.");
+        const delta = args.newQuantity - current.currentQuantity;
+        if (delta === 0) return;
+        await tx
+          .update(schema.products)
+          .set({ currentQuantity: args.newQuantity, updatedAt: new Date() })
+          .where(eq(schema.products.id, args.productId));
+        await tx.insert(schema.stockMovements).values({
+          productId: args.productId,
+          delta,
+          reason: "manual",
+          note: args.note ?? "Ajuste manual de existencias",
+          memberId: args.memberId ?? null,
+          householdId: current.householdId ?? null,
+        });
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -1702,9 +2062,9 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
       const product = await assertProductAccess(db, account, args.productId);
-      const memberHid = await assertMemberAccess(db, account, args.memberId);
-      if (memberHid !== product.householdId)
-        throw new Error("El miembro no pertenece al grupo del producto.");
+      if (product.householdId == null)
+        throw new Error("El producto no existe.");
+      await assertActingMember(db, account, product.householdId, args.memberId);
       const existing = await db
         .select()
         .from(schema.productRatings)
@@ -1759,7 +2119,7 @@ export const Actions = {
       if (args.productId == null && !args.freeName) {
         throw new Error("Indica qué producto hay que comprar.");
       }
-      const hid = await assertMemberAccess(db, account, args.requestedBy);
+      const hid = await actingMemberHousehold(db, account, args.requestedBy);
       if (args.productId != null) {
         const product = await productRow(db, args.productId);
         if (product.householdId !== hid)
@@ -1860,7 +2220,7 @@ export const Actions = {
       }
       if (item.householdId != null)
         await assertHouseholdAccess(db, account, item.householdId);
-      const buyerHid = await assertMemberAccess(db, account, args.boughtBy);
+      const buyerHid = await actingMemberHousehold(db, account, args.boughtBy);
       if (item.householdId != null && buyerHid !== item.householdId)
         throw new Error("El comprador no pertenece a ese grupo.");
       const already = await db
@@ -2070,9 +2430,16 @@ export const Actions = {
       if (args.householdId == null) throw new Error("Falta indicar el grupo.");
       await assertHouseholdAccess(db, account, args.householdId);
       if (args.createdBy != null) {
-        const memberHid = await assertMemberAccess(db, account, args.createdBy);
-        if (memberHid !== args.householdId)
-          throw new Error("El miembro no pertenece a ese grupo.");
+        await assertActingMember(db, account, args.householdId, args.createdBy);
+      }
+      // Anti-IDOR: cada ingrediente con producto debe usar un producto
+      // del mismo grupo (antes se aceptaba cualquier productId).
+      for (const ing of args.ingredients) {
+        if (ing.productId != null) {
+          const prod = await productRow(db, ing.productId);
+          if (prod.householdId !== args.householdId)
+            throw new Error("Un ingrediente usa un producto de otro grupo.");
+        }
       }
       const recipeHouseholdId = args.householdId;
       const photoBlobKey = args.photo
@@ -2171,6 +2538,25 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
       const recipe = await assertRecipeAccess(db, account, args.id);
+      // Anti-IDOR: cada ingrediente con id debe pertenecer a esta receta
+      // (antes se podía modificar un ingrediente de cualquier receta) y
+      // cada productId debe ser un producto del mismo grupo.
+      if (args.ingredients) {
+        const existingForCheck = await db
+          .select()
+          .from(schema.recipeIngredients)
+          .where(eq(schema.recipeIngredients.recipeId, args.id));
+        const existingIds = new Set(existingForCheck.map((i) => i.id));
+        for (const ing of args.ingredients) {
+          if (ing.id != null && !existingIds.has(ing.id))
+            throw new Error("Un ingrediente no pertenece a esa receta.");
+          if (ing.productId != null) {
+            const prod = await productRow(db, ing.productId);
+            if (prod.householdId !== recipe.householdId)
+              throw new Error("Un ingrediente usa un producto de otro grupo.");
+          }
+        }
+      }
       const { id, photo, ingredients, sessionToken: _st, ...fields } = args;
       const set: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(fields)) {
@@ -2314,9 +2700,18 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
       const recipe = await assertRecipeAccess(db, account, args.recipeId);
-      const memberHid = await assertMemberAccess(db, account, args.memberId);
-      if (memberHid !== recipe.householdId)
-        throw new Error("El miembro no pertenece al grupo de la receta.");
+      if (recipe.householdId == null)
+        throw new Error("La receta no existe.");
+      await assertActingMember(db, account, recipe.householdId, args.memberId);
+      // Anti-IDOR: el ingrediente debe pertenecer a esta receta.
+      const ingRows = await db
+        .select()
+        .from(schema.recipeIngredients)
+        .where(eq(schema.recipeIngredients.id, args.recipeIngredientId))
+        .limit(1);
+      const ing = ingRows[0];
+      if (!ing || ing.recipeId !== args.recipeId)
+        throw new Error("Ese ingrediente no pertenece a esa receta.");
       const existing = await db
         .select()
         .from(schema.memberPortions)
@@ -2379,7 +2774,7 @@ export const Actions = {
         await assertHouseholdAccess(db, account, args.householdId);
         planHouseholdId = args.householdId;
       } else if (args.createdBy != null) {
-        planHouseholdId = await assertMemberAccess(db, account, args.createdBy);
+        planHouseholdId = await actingMemberHousehold(db, account, args.createdBy);
       } else if (args.participantIds[0] != null) {
         planHouseholdId = await assertMemberAccess(db, account, args.participantIds[0]);
       } else if (args.recipeId != null) {
@@ -2388,6 +2783,9 @@ export const Actions = {
       }
       if (planHouseholdId == null)
         throw new Error("Falta indicar el grupo de la comida.");
+      if (args.createdBy != null) {
+        await assertActingMember(db, account, planHouseholdId, args.createdBy);
+      }
       if (args.recipeId != null) {
         const recipe = await assertRecipeAccess(db, account, args.recipeId);
         if (recipe.householdId !== planHouseholdId)
@@ -2506,9 +2904,11 @@ export const Actions = {
       if (!planRow2) throw new Error("La comida planificada no existe.");
       if (planRow2.householdId != null)
         await assertHouseholdAccess(db, account, planRow2.householdId);
-      const memberHid2 = await assertMemberAccess(db, account, args.memberId);
-      if (planRow2.householdId != null && memberHid2 !== planRow2.householdId)
-        throw new Error("El miembro no pertenece a ese grupo.");
+      if (planRow2.householdId != null) {
+        await assertActingMember(db, account, planRow2.householdId, args.memberId);
+      } else {
+        await actingMemberHousehold(db, account, args.memberId);
+      }
       const existing = await db
         .select()
         .from(schema.mealParticipants)
@@ -2549,6 +2949,10 @@ export const Actions = {
           }),
         )
         .max(60),
+      // Confirmación explícita del usuario (la pantalla "Preparar" la
+      // pide antes de llamar): obligatoria en plato libre cuando la
+      // deducción agotaría todo el stock de un producto.
+      confirmed: z.boolean().optional(),
       ...sessionField,
     }),
     response: okOut,
@@ -2564,8 +2968,13 @@ export const Actions = {
       if (!plan) throw new Error("La comida planificada no existe.");
       if (plan.householdId != null)
         await assertHouseholdAccess(db, account, plan.householdId);
-      if (args.memberId != null)
-        await assertMemberAccess(db, account, args.memberId);
+      if (args.memberId != null) {
+        if (plan.householdId != null) {
+          await assertActingMember(db, account, plan.householdId, args.memberId);
+        } else {
+          await actingMemberHousehold(db, account, args.memberId);
+        }
+      }
       // --- Las deducciones las recalcula el servidor ---
       // El cliente envía `deductions` como propuesta editable (la
       // pantalla "Preparar" deja corregir las cantidades antes de
@@ -2662,6 +3071,40 @@ export const Actions = {
         if (plan.householdId != null && prod.householdId !== plan.householdId)
           throw new Error("Un producto a descontar no pertenece a ese grupo.");
       }
+      // Limitar cada deducción al stock actual (revisión 2026-12-10):
+      // nunca se descuenta más de lo que hay, y el movimiento registra
+      // lo descontado de verdad. Antes, con stock insuficiente, el
+      // producto quedaba a 0 pero el movimiento decía −cantidad pedida.
+      // En plato libre, agotar del todo un producto exige confirmación
+      // explícita (confirmed: true): una sola comida libre no vacía un
+      // producto sin que el usuario lo confirme.
+      const cappedDeductions: { productId: number; quantity: number }[] = [];
+      let emptiesProduct = false;
+      for (const d of finalDeductions) {
+        if (d.quantity <= 0) continue;
+        const prods = await db
+          .select()
+          .from(schema.products)
+          .where(eq(schema.products.id, d.productId))
+          .limit(1);
+        const product = prods[0];
+        if (!product) continue;
+        const qty = Math.min(d.quantity, product.currentQuantity);
+        if (qty <= 0) continue;
+        if (
+          plan.recipeId == null &&
+          product.currentQuantity > 0 &&
+          qty >= product.currentQuantity
+        ) {
+          emptiesProduct = true;
+        }
+        cappedDeductions.push({ productId: d.productId, quantity: qty });
+      }
+      if (plan.recipeId == null && emptiesProduct && args.confirmed !== true) {
+        throw new Error(
+          "Esa comida agotaría todo lo que queda de un producto. Confirma que quieres usarlo todo.",
+        );
+      }
       if (plan.preparedAt) {
         throw new Error(
           "Esta comida ya se marcó como preparada y su consumo ya se descontó.",
@@ -2691,7 +3134,7 @@ export const Actions = {
         },
       ];
       const deductedLabels: string[] = [];
-      for (const d of finalDeductions) {
+      for (const d of cappedDeductions) {
         if (d.quantity <= 0) continue;
         const prods = await db
           .select()
@@ -2756,7 +3199,7 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
-      const proposalHouseholdId = await assertMemberAccess(db, account, args.proposedBy);
+      const proposalHouseholdId = await actingMemberHousehold(db, account, args.proposedBy);
       if (args.recipeId != null) {
         const recipe = await assertRecipeAccess(db, account, args.recipeId);
         if (recipe.householdId !== proposalHouseholdId)
@@ -2836,9 +3279,11 @@ export const Actions = {
       if (!propRow2) throw new Error("La propuesta no existe.");
       if (propRow2.householdId != null)
         await assertHouseholdAccess(db, account, propRow2.householdId);
-      const voterHid = await assertMemberAccess(db, account, args.memberId);
-      if (propRow2.householdId != null && voterHid !== propRow2.householdId)
-        throw new Error("El miembro no pertenece a ese grupo.");
+      if (propRow2.householdId != null) {
+        await assertActingMember(db, account, propRow2.householdId, args.memberId);
+      } else {
+        await actingMemberHousehold(db, account, args.memberId);
+      }
       const existing = await db
         .select()
         .from(schema.proposalVotes)
@@ -3067,7 +3512,14 @@ export const Actions = {
       password: z.string().min(8, "La contraseña debe tener al menos 8 caracteres").max(200),
       photo: imageInput.nullable().optional(),
     }),
-    response: z.object({ account: accountOut, sessionToken: z.string() }),
+    // Respuesta genérica sin enumeración (revisión 2026-12-10): si el
+    // email ya existe, NO se crea nada y se devuelve la misma respuesta
+    // 200 con account/sessionToken en null, sin decir que ya existe. El
+    // cliente debe mostrar un mensaje genérico ("revisa tu email o
+    // inicia sesión") y no distinguir ambos casos. Antes se devolvía el
+    // error "Ya existe una cuenta con ese email", que permitía enumerar
+    // qué emails están registrados.
+    response: z.object({ account: accountOut.nullable(), sessionToken: z.string().nullable() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const email = args.email.trim().toLowerCase();
@@ -3075,7 +3527,9 @@ export const Actions = {
       if (await rateLimitBlocked(db, regKey))
         throw new Error("Demasiados intentos de registro. Espera un rato e inténtalo de nuevo.");
       await rateLimitHit(db, regKey, 5, 3600_000, 3600_000);
-      if (await findAccountByEmail(db, email)) throw new Error("Ya existe una cuenta con ese email. Inicia sesión o recupera tu contraseña.");
+      if (await findAccountByEmail(db, email)) {
+        return { account: null, sessionToken: null };
+      }
       const { hash, salt } = await hashPassword(args.password);
       const photoBlobKey = args.photo ? await storeImage(ctx, args.photo, "accounts") : null;
       let acc: typeof schema.accounts.$inferSelect | undefined;
@@ -3147,7 +3601,7 @@ export const Actions = {
 
   deleteAccount: defineAction({
     description:
-      "Borra la cuenta del usuario con sesión: revoca todas sus sesiones, borra sus perfiles de miembro y los datos ligados a ellos (cantidades personales, participaciones, votos, valoraciones, propuestas, peticiones y compras suyas) y su foto de perfil. Los grupos y sus datos compartidos (productos, recetas, compras de otros) se conservan; el grupo solo pierde al miembro y deja de tener a esta cuenta como creadora. Pide la contraseña actual como confirmación. No usar contra cuentas reales salvo petición expresa del usuario: sirve para limpiar cuentas de prueba.",
+      "Borra la cuenta del usuario con sesión: revoca todas sus sesiones, borra sus perfiles de miembro y los datos ligados a ellos (cantidades personales, participaciones, votos, valoraciones, propuestas, peticiones y compras suyas) y su foto de perfil. Los grupos con otros miembros se conservan (el grupo solo pierde al miembro y deja de tener a esta cuenta como creadora); los grupos que quedan SIN miembros se borran enteros con todos sus datos, para que ningún grupo huérfano con datos pueda reclamarlo otra cuenta. Pide la contraseña actual como confirmación. No usar contra cuentas reales salvo petición expresa del usuario: sirve para limpiar cuentas de prueba.",
     request: z.object({
       accountId: z.number().int().positive(),
       password: z.string().min(1).max(200).optional(),
@@ -3171,6 +3625,54 @@ export const Actions = {
       const memberRows = await db.select().from(schema.members).where(eq(schema.members.accountId, args.accountId));
       const memberIds = memberRows.map((m) => m.id);
       const photoBlobKey = acc.photoBlobKey;
+      // Grupos que quedarían huérfanos (sin ningún miembro de otra
+      // cuenta) al borrar esta: se borran enteros con todos sus datos
+      // (ver deleteHouseholdContents). Un grupo con miembros sin cuenta
+      // vinculada no es huérfano: se conserva.
+      const ownedHouseholds = await db
+        .select()
+        .from(schema.households)
+        .where(eq(schema.households.createdByAccountId, args.accountId));
+      const candidateHouseholdIds = [
+        ...new Set([
+          ...memberRows
+            .map((m) => m.householdId)
+            .filter((v): v is number => v != null),
+          ...ownedHouseholds.map((h) => h.id),
+        ]),
+      ];
+      const orphanIds: number[] = [];
+      for (const hid of candidateHouseholdIds) {
+        const ms = await db
+          .select()
+          .from(schema.members)
+          .where(eq(schema.members.householdId, hid));
+        if (ms.every((m) => m.accountId === args.accountId)) orphanIds.push(hid);
+      }
+      // Fotos de los grupos huérfanos, para borrar los blobs después de
+      // borrar las filas (los productos/recetas desaparecen con el grupo).
+      const orphanPhotoKeys: Array<string | null> = [];
+      if (orphanIds.length > 0) {
+        const orphanProducts = await db
+          .select({
+            photoBlobKey: schema.products.photoBlobKey,
+            nutritionPhotoBlobKey: schema.products.nutritionPhotoBlobKey,
+            ingredientsPhotoBlobKey: schema.products.ingredientsPhotoBlobKey,
+          })
+          .from(schema.products)
+          .where(inArray(schema.products.householdId, orphanIds));
+        for (const p of orphanProducts)
+          orphanPhotoKeys.push(
+            p.photoBlobKey,
+            p.nutritionPhotoBlobKey,
+            p.ingredientsPhotoBlobKey,
+          );
+        const orphanRecipes = await db
+          .select({ photoBlobKey: schema.recipes.photoBlobKey })
+          .from(schema.recipes)
+          .where(inArray(schema.recipes.householdId, orphanIds));
+        for (const r of orphanRecipes) orphanPhotoKeys.push(r.photoBlobKey);
+      }
       await inTransaction(db, [
         // Sesiones: revocadas todas, incluida la actual.
         (tx) => tx.delete(schema.sessions).where(eq(schema.sessions.accountId, args.accountId)),
@@ -3191,8 +3693,14 @@ export const Actions = {
               (tx) => tx.delete(schema.members).where(inArray(schema.members.id, memberIds)),
             ] as Array<(tx: Tx) => Promise<unknown>>)
           : []),
-        // El grupo deja de tener a esta cuenta como creadora (no se
-        // borra: puede tener otros miembros o reclamarse después).
+        // Grupos huérfanos: se borran con todos sus datos (antes
+        // quedaban con createdBy NULL y cualquier cuenta nueva podía
+        // reclamarlos con sus datos; ver accessibleHouseholdIds).
+        ...orphanIds.map(
+          (hid) => (tx: Tx) => deleteHouseholdContents(tx, hid),
+        ),
+        // Los grupos con otros miembros dejan de tener a esta cuenta
+        // como creadora, pero se conservan con sus datos.
         (tx) =>
           tx
             .update(schema.households)
@@ -3204,6 +3712,7 @@ export const Actions = {
       // Solo tras borrar la cuenta: su foto de perfil ya no la
       // referencia nadie.
       await deleteBlobBestEffort(ctx, photoBlobKey);
+      await deleteUploadedBlobs(ctx, orphanPhotoKeys);
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -3284,6 +3793,11 @@ export const Actions = {
       }
       const { hash, salt } = await hashPassword(args.newPassword);
       await db.update(schema.accounts).set({ passwordHash: hash, passwordSalt: salt, provider: acc.provider === "google" && !acc.passwordHash ? "google+password" : acc.provider }).where(eq(schema.accounts.id, args.accountId));
+      // Cambiar la contraseña revoca TODAS las sesiones de la cuenta
+      // (incluida la actual, como ya hacía resetPassword): si alguien
+      // tenía la sesión abierta en otro dispositivo, tiene que volver a
+      // entrar con la contraseña nueva.
+      await db.delete(schema.sessions).where(eq(schema.sessions.accountId, args.accountId));
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -3337,7 +3851,12 @@ export const Actions = {
       }
       const candidate = await sha256Hex(`${acc.id}:${args.code.trim()}`);
       if (candidate !== acc.resetCodeHash) {
-        await db.update(schema.accounts).set({ resetAttempts: acc.resetAttempts + 1 }).where(eq(schema.accounts.id, acc.id));
+        // Incremento atómico en SQL (resetAttempts + 1): dos intentos
+        // simultáneos ya no leen el mismo contador y pierden uno.
+        await db
+          .update(schema.accounts)
+          .set({ resetAttempts: sql`${schema.accounts.resetAttempts} + 1` })
+          .where(eq(schema.accounts.id, acc.id));
         throw new Error("Código de recuperación incorrecto.");
       }
       const { hash, salt } = await hashPassword(args.newPassword);
@@ -3351,7 +3870,7 @@ export const Actions = {
 
   beginTwoFactorSetup: defineAction({
     description: "Inicia la activación de la verificación en dos pasos: genera el secreto TOTP para añadirlo a una app de autenticación.",
-    request: z.object({ accountId: z.number().int().positive(), ...sessionField }),
+    request: z.object({ accountId: z.number().int().positive(), currentPassword: z.string().min(1).max(200).optional(), ...sessionField }),
     response: z.object({ secret: z.string(), otpauthUrl: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -3361,8 +3880,18 @@ export const Actions = {
       const rows = await db.select().from(schema.accounts).where(eq(schema.accounts.id, args.accountId)).limit(1);
       const acc = rows[0];
       if (!acc) throw new Error("La cuenta no existe.");
+      // Iniciar (o cambiar) la 2FA exige la contraseña actual.
+      await requireCurrentPassword(acc, args.currentPassword);
       const secret = base32Encode(crypto.getRandomValues(new Uint8Array(20)));
-      await db.update(schema.accounts).set({ twoFactorPendingSecret: secret }).where(eq(schema.accounts.id, args.accountId));
+      // El secreto pendiente se guarda cifrado si hay clave (ver
+      // encryptTotpSecret) y caduca a los 15 minutos.
+      await db
+        .update(schema.accounts)
+        .set({
+          twoFactorPendingSecret: await encryptTotpSecret(secret),
+          twoFactorPendingExpiresAt: new Date(Date.now() + 15 * 60000),
+        })
+        .where(eq(schema.accounts.id, args.accountId));
       const otpauthUrl = `otpauth://totp/HomeStuff:${encodeURIComponent(acc.email)}?secret=${secret}&issuer=HomeStuff`;
       return { secret, otpauthUrl };
     },
@@ -3370,7 +3899,7 @@ export const Actions = {
 
   confirmTwoFactor: defineAction({
     description: "Confirma la verificación en dos pasos con un código del autenticador y genera códigos de respaldo de un solo uso.",
-    request: z.object({ accountId: z.number().int().positive(), code: z.string().trim().min(1).max(20), ...sessionField }),
+    request: z.object({ accountId: z.number().int().positive(), code: z.string().trim().min(1).max(20), currentPassword: z.string().min(1).max(200).optional(), ...sessionField }),
     response: z.object({ backupCodes: z.array(z.string()) }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -3383,7 +3912,18 @@ export const Actions = {
       const rows = await db.select().from(schema.accounts).where(eq(schema.accounts.id, args.accountId)).limit(1);
       const acc = rows[0];
       if (!acc || !acc.twoFactorPendingSecret) throw new Error("Primero inicia la configuración de la verificación en dos pasos.");
-      if (!(await verifyTotp(acc.twoFactorPendingSecret, args.code))) {
+      // Confirmar (activar/cambiar) la 2FA exige la contraseña actual.
+      await requireCurrentPassword(acc, args.currentPassword);
+      const pendingSecret = await decryptTotpSecret(acc.twoFactorPendingSecret);
+      if (!pendingSecret) throw new Error("Primero inicia la configuración de la verificación en dos pasos.");
+      if (
+        acc.twoFactorPendingExpiresAt &&
+        acc.twoFactorPendingExpiresAt.getTime() < Date.now()
+      ) {
+        throw new Error("La configuración ha caducado (15 minutos). Iníciala de nuevo.");
+      }
+      const counter = await totpCounterForCode(pendingSecret, args.code);
+      if (counter == null) {
         await rateLimitHit(db, tfKey, 5, 900_000, 900_000);
         throw new Error("Ese código no coincide. Revisa la hora de tu móvil y el código del autenticador.");
       }
@@ -3397,7 +3937,19 @@ export const Actions = {
       for (const c of backupCodes) {
         backupHashes.push(await hashBackupCode(args.accountId, c));
       }
-      await db.update(schema.accounts).set({ twoFactorEnabled: 1, twoFactorSecret: acc.twoFactorPendingSecret, twoFactorPendingSecret: null, backupCodes: JSON.stringify(backupHashes) }).where(eq(schema.accounts.id, args.accountId));
+      await db
+        .update(schema.accounts)
+        .set({
+          twoFactorEnabled: 1,
+          twoFactorSecret: await encryptTotpSecret(pendingSecret),
+          twoFactorPendingSecret: null,
+          twoFactorPendingExpiresAt: null,
+          // El código usado para confirmar ya queda "gastado": un login
+          // posterior con ese mismo código se rechaza (anti-replay).
+          twoFactorLastCounter: counter,
+          backupCodes: JSON.stringify(backupHashes),
+        })
+        .where(eq(schema.accounts.id, args.accountId));
       ctx.invalidateQueries();
       return { backupCodes };
     },
@@ -3424,7 +3976,7 @@ export const Actions = {
         throw new Error("Código incorrecto; no se ha desactivado.");
       }
       await rateLimitClear(db, tfKey);
-      await db.update(schema.accounts).set({ twoFactorEnabled: 0, twoFactorSecret: null, twoFactorPendingSecret: null, backupCodes: null }).where(eq(schema.accounts.id, args.accountId));
+      await db.update(schema.accounts).set({ twoFactorEnabled: 0, twoFactorSecret: null, twoFactorPendingSecret: null, twoFactorPendingExpiresAt: null, twoFactorLastCounter: null, backupCodes: null }).where(eq(schema.accounts.id, args.accountId));
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -3512,12 +4064,11 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await requireSession(db, args.sessionToken);
-      if (
-        args.image.mimeType !== "image/jpeg" &&
-        args.image.mimeType !== "image/png"
-      ) {
-        throw new Error("La foto debe ser JPEG o PNG.");
-      }
+      // Se valida el tipo real por magic bytes, no solo el declarado.
+      const realMime = validateImageBytes(
+        Buffer.from(args.image.dataBase64, "base64"),
+        ["image/jpeg", "image/png"],
+      );
       const focus =
         args.kind === "nutrition"
           ? "Es la etiqueta de información nutricional de un producto: extrae los valores por 100 g o 100 ml."
@@ -3540,7 +4091,7 @@ export const Actions = {
           images: [
             {
               dataBase64: args.image.dataBase64,
-              mimeType: args.image.mimeType as "image/jpeg" | "image/png",
+              mimeType: realMime as "image/jpeg" | "image/png",
             },
           ],
           timeout_secs: 120,

@@ -65,6 +65,12 @@ export const accounts = pgTable("accounts", {
   // Los códigos de respaldo sí se guardan solo como hash SHA-256.
   twoFactorSecret: text("two_factor_secret"),
   twoFactorPendingSecret: text("two_factor_pending_secret"),
+  // Último contador TOTP aceptado (anti-replay, revisión 2026-12-10):
+  // un código solo vale una vez; un contador menor o igual se rechaza.
+  // bigint porque el contador crece con el tiempo (ventanas de 30 s).
+  twoFactorLastCounter: bigint("two_factor_last_counter", { mode: "number" }),
+  // Caducidad del secreto pendiente de 2FA (15 min desde beginTwoFactorSetup).
+  twoFactorPendingExpiresAt: ts("two_factor_pending_expires_at"),
   backupCodes: text("backup_codes"),
   resetCode: text("reset_code"),
   resetCodeHash: text("reset_code_hash"),

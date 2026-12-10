@@ -21,23 +21,37 @@
 //   GET  /join?code=XXXX → página sencilla con el código de invitación
 //   GET  /            → información del servidor
 //
-// Seguridad: CORS restringido (ver ALLOWED_ORIGINS), cuerpo limitado a
+// Seguridad: CORS restringido (ALLOWED_ORIGINS solo viene de la variable
+// de entorno, cuyo único sitio canónico es render.yaml), cuerpo limitado a
 // 20 MB (las fotos en base64 llegan a ~14 MB), sin logs de cuerpos,
 // tokens ni códigos.
 
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { lt, sql } from "drizzle-orm";
 import { isAction } from "@hatch/space-sdk";
 import { Actions } from "./actions";
-import { createBlobStore } from "./blobs";
+import { createBlobStore, storageConfigFromEnv } from "./blobs";
 import { createCtx } from "./ctx";
 import { createAppDb, runMigrations } from "./db";
 import { isEmailConfigured } from "./email";
 import * as schema from "./schema";
 
-const VERSION = "1.0.0";
+// Versión real del servidor, desde package.json (antes estaba congelada
+// en "1.0.0" y /health mentía). Debe ir al unísono con la app/web.
+const VERSION: string = (() => {
+  try {
+    const pkg = JSON.parse(
+      readFileSync(new URL("../package.json", import.meta.url), "utf-8"),
+    ) as { version?: unknown };
+    return typeof pkg.version === "string" && pkg.version.length > 0
+      ? pkg.version
+      : "1.0.0";
+  } catch {
+    return "1.0.0";
+  }
+})();
 const MAX_BODY_BYTES = 20 * 1024 * 1024;
 const ACTION_NAMES = Object.keys(Actions);
 
@@ -90,12 +104,69 @@ function corsHeaders(req: Request): Record<string, string> {
 function json(body: unknown, status = 200, req?: Request): Response {
   const headers: Record<string, string> = {
     "Content-Type": "application/json; charset=utf-8",
+    ...securityHeaders(),
   };
   if (req) Object.assign(headers, corsHeaders(req));
   return new Response(JSON.stringify(body), { status, headers });
 }
 
+// ---------- Cabeceras de seguridad (revisión 2026-12-10) ----------
+// Se aplican a TODAS las respuestas (JSON, blobs y página /join).
+// HSTS: solo tiene efecto por HTTPS (Render/Fly lo dan); en local no
+// hace daño. La CSP es estricta para la API; la página /join la relaja
+// solo para sus estilos en línea (ver joinPage).
+function securityHeaders(): Record<string, string> {
+  return {
+    "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+  };
+}
+
+// Solo se sirven como imagen los tipos de la lista blanca (JPEG/PNG/
+// WebP, validados por magic bytes al subir). Cualquier otro tipo guardado
+// (p. ej. de antes de la validación) se sirve como descarga genérica,
+// nunca como HTML/SVG ejecutable.
+const SAFE_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+function safeBlobHeaders(contentType: string): Record<string, string> {
+  if (SAFE_IMAGE_TYPES.has(contentType)) {
+    return {
+      "Content-Type": contentType,
+      "Content-Disposition": "inline",
+      "X-Content-Type-Options": "nosniff",
+      // Aunque el tipo sea imagen, que nunca se ejecute como documento.
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+    };
+  }
+  return {
+    "Content-Type": "application/octet-stream",
+    "Content-Disposition": "attachment",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+  };
+}
+
 // ---------- Arranque ----------
+// Validación del entorno (revisión 2026-12-10): sin SUPABASE_URL ni
+// SUPABASE_SERVICE_ROLE_KEY el servidor NO arranca en modo "disco local
+// silencioso" (antes caía a disco y a una base local sin avisar, con
+// riesgo de perder datos al reiniciar Render). El modo local es opt-in
+// explícito con LOCAL_DEV=1 (solo para desarrollo y pruebas en local).
+if (!storageConfigFromEnv() && process.env.LOCAL_DEV !== "1") {
+  console.error(
+    "[home-stuff] FATAL: faltan SUPABASE_URL y/o SUPABASE_SERVICE_ROLE_KEY. " +
+      "El servidor no arranca sin Supabase (nada de disco local en silencio). " +
+      "Pon las credenciales en el despliegue o arranca en local con LOCAL_DEV=1.",
+  );
+  process.exit(1);
+}
+if (!process.env.TOTP_ENCRYPTION_KEY) {
+  console.warn(
+    "[home-stuff] AVISO: TOTP_ENCRYPTION_KEY no configurada: los secretos TOTP se guardan sin cifrar (como antes). Pon una clave larga y aleatoria en el despliegue.",
+  );
+}
 mkdirSync(BLOBS_DIR, { recursive: true });
 const db = createAppDb();
 await runMigrations(db);
@@ -120,7 +191,7 @@ const {
 console.log(`[home-stuff] servidor v${VERSION}`);
 console.log(`[home-stuff] base de datos: Postgres (Supabase, DATABASE_URL)`);
 console.log(
-  `[home-stuff] fotos: ${blobsKind === "supabase" ? `Supabase Storage (bucket "${blobsBucket}")` : `disco local (${BLOBS_DIR}) — sin credenciales de Supabase`}`,
+  `[home-stuff] fotos: ${blobsKind === "supabase" ? `Supabase Storage (bucket "${blobsBucket}")` : `disco local (${BLOBS_DIR}) — modo local LOCAL_DEV=1, sin credenciales de Supabase`}`,
 );
 console.log(`[home-stuff] URL pública: ${PUBLIC_URL}`);
 console.log(`[home-stuff] acciones: ${ACTION_NAMES.length}`);
@@ -241,7 +312,18 @@ function joinPage(code: string | null): Response {
     : `<h1>Invitación a Home Stuff</h1><p>Falta el código de invitación en el enlace.</p>`;
   return new Response(
     `<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Invitación a Home Stuff</title></head><body style="font-family:system-ui,sans-serif;max-width:560px;margin:2rem auto;padding:0 1rem">${body}</body></html>`,
-    { headers: { "Content-Type": "text/html; charset=utf-8" } },
+    {
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+        // La página solo usa estilos en línea: se permiten solo esos.
+        "Content-Security-Policy":
+          "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+      },
+    },
   );
 }
 
@@ -255,7 +337,10 @@ const server = Bun.serve({
     let res: Response;
     try {
       if (req.method === "OPTIONS") {
-        res = new Response(null, { status: 204, headers: corsHeaders(req) });
+        res = new Response(null, {
+          status: 204,
+          headers: { ...securityHeaders(), ...corsHeaders(req) },
+        });
       } else if (url.pathname === "/health" && req.method === "GET") {
         let dbOk = false;
         try {
@@ -291,7 +376,7 @@ const server = Bun.serve({
           res = new Response(found.bytes, {
             status: 200,
             headers: {
-              "Content-Type": found.contentType,
+              ...safeBlobHeaders(found.contentType),
               "Cache-Control": "public, max-age=86400",
               ...corsHeaders(req),
             },

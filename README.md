@@ -2,8 +2,9 @@
 
 Servidor propio de la app completa de Home Stuff (grupos familiares,
 cuentas con foto, recuperación de contraseña y verificación en dos pasos),
-adaptado a **Supabase (Postgres gratis, sin tarjeta)**. **No desplegado
-todavía.**
+adaptado a **Supabase (Postgres gratis, sin tarjeta)**. **Desplegado en
+Render:** https://home-stuff-server.onrender.com (plan Free, región
+Frankfurt, servicio `home-stuff-server`).
 
 Es la misma lógica del artefacto de Muse "Home Stuff": las 43 acciones de
 `server/src/actions.ts` (3.029 líneas) más `deleteAccount` (44 en total) y el mismo esquema lógico de
@@ -35,7 +36,9 @@ y servidor gratis en **Render** (recomendado, sin tarjeta) o Fly.io
 | `src/ctx.ts` | Construye el `Ctx` de las acciones: DB, blobs, IA desactivada, email. |
 | `src/email.ts` | Envío del código de recuperación vía Resend. |
 | `vendor/space-sdk/` | Shim mínimo del contrato de acciones de Muse (solo `defineAction`, `z` y tipos). Evita depender del runtime de Muse. |
-| `scripts/test-local.mjs` | Pruebas funcionales contra el servidor en local (55 comprobaciones). |
+| `scripts/test-local.mjs` | Pruebas funcionales contra el servidor en local (100 comprobaciones). |
+| `scripts/test-totp-encrypted.mjs` | Verificación de la 2FA con el secreto TOTP cifrado (5 comprobaciones; servidor aparte con `TOTP_ENCRYPTION_KEY`). |
+| `drizzle/0004_totp_hardening.sql` | Columnas anti-replay y caducidad del secreto pendiente de 2FA. |
 | `Dockerfile` | Imagen `oven/bun:1`; Bun ejecuta el TypeScript directamente. Sin volumen. |
 | `render.yaml` | **Vía recomendada:** Render gratis, sin tarjeta. |
 | `fly.toml` | Alternativa: Fly.io gratis (pide tarjeta). |
@@ -128,7 +131,9 @@ El token de sesión viaja en `args.sessionToken`, como ya hace el cliente
 | `SUPABASE_SERVICE_ROLE_KEY` | Sí en producción | — | Clave `service_role` de Supabase. **Solo en el servidor**, nunca en el cliente ni en la APK. |
 | `SUPABASE_STORAGE_BUCKET` | No | `photos` | Bucket público de fotos en Supabase Storage. |
 | `BLOBS_DIR` | No | `./data/blobs` | Carpeta de fotos en disco (solo desarrollo local sin Supabase). |
-| `ALLOWED_ORIGINS` | Sí en producción | `capacitor://localhost` y `localhost` | Orígenes CORS permitidos, separados por comas. La APK usa `capacitor://localhost`; la web, su dominio. Ej.: `capacitor://localhost,https://home-stuff-server.onrender.com` |
+| `ALLOWED_ORIGINS` | Sí en producción | `capacitor://localhost` y `localhost` | Orígenes CORS permitidos, separados por comas. **Su único sitio canónico es `render.yaml`** (la web pública en GitHub Pages ya está incluida). La APK usa `capacitor://localhost`; la web, su dominio. Ej.: `capacitor://localhost,https://home-stuff-server.onrender.com,https://pablocuadrapareja911.github.io` |
+| `TOTP_ENCRYPTION_KEY` | No (muy recomendado) | — | Frase larga y aleatoria para cifrar los secretos TOTP con AES-GCM. Sin ella, los secretos se guardan sin cifrar como antes (con aviso en el log) y el login sigue funcionando. Secreto del servidor, nunca en GitHub ni en chat. |
+| `LOCAL_DEV` | Solo en local | — | `LOCAL_DEV=1` permite arrancar sin credenciales de Supabase (fotos en disco, base local). Opt-in explícito: sin ella y sin `SUPABASE_URL`/`SUPABASE_SERVICE_ROLE_KEY` el servidor **no arranca** (nada de caer a disco local en silencio). |
 | `RESEND_API_KEY` | No (ver email) | — | Clave de Resend para enviar el código de recuperación. Sin ella, el código se genera pero no llega. |
 | `RESEND_FROM` | No | `Home Stuff <onboarding@resend.dev>` | Remitente del email de recuperación. |
 
@@ -189,16 +194,25 @@ base y las fotos están en Supabase).
 
 ## Despliegue (cuando Pablo lo apruebe)
 
+### Estado del despliegue (2026-12-10)
+
+El servidor **ya está desplegado en Render** (`home-stuff-server`,
+https://home-stuff-server.onrender.com) con el proyecto Supabase creado
+el 2026-12-09 (ref `khfqkemagacqvugtygqd`, bucket público `photos`).
+Las credenciales (`DATABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`) ya están
+como secretos en Render; no se guardan en este repo ni en chat.
+
 ### Lo que falta de Pablo (por el canal seguro, nunca por chat)
 
-1. Crear un **proyecto gratis en Supabase** (sin tarjeta).
-2. En Supabase → Storage, crear el bucket público **`photos`**.
-3. Pasar la **cadena de conexión del pooler de transacción**
-   (`DATABASE_URL`, puerto 6543) y la **clave `service_role`**
-   (`SUPABASE_SERVICE_ROLE_KEY`).
-4. Opcional: cuenta Resend gratis + `RESEND_API_KEY` (y dominio
-   verificado para `RESEND_FROM` si la recuperación debe llegar a
-   cualquier usuario).
+1. Opcional: cuenta Resend gratis + `RESEND_API_KEY` (y dominio
+   verificado para `RESEND_FROM` si la recuperación debe llegar a cualquier
+   usuario).
+2. Recomendado: una `TOTP_ENCRYPTION_KEY` larga y aleatoria (Render →
+   Environment Variables, `sync: false` en `render.yaml`) para que los
+   secretos TOTP se guarden cifrados con AES-GCM. Sin ella, el login
+   sigue funcionando pero los secretos quedan sin cifrar (con aviso en
+   el log). Los secretos antiguos en claro se siguen aceptando si luego
+   se pone la clave.
 
 ### Render (recomendado)
 
@@ -273,6 +287,58 @@ siempre.
 La misma base sirve para la web pública con guardado: la web apunta al
 mismo `/actions` y comparte cuentas y grupos con la APK.
 
+## Copias de seguridad (manual, gratis)
+
+Supabase gratis **no hace copias automáticas** ni punto de restauración.
+La copia la hace Pablo (o el agente principal) a mano, cada semana y
+siempre antes de un cambio grande (migración, limpieza de cuentas). No
+hay nada automatizado: automatizarlo exigiría guardar la contraseña de
+la base en algún sitio, y no se guarda.
+
+```bash
+# 1. Cadena DIRECTA (puerto 5432, no el pooler 6543: pg_dump no funciona
+#    bien con el pooler en modo transacción). Está en Supabase →
+#    Settings → Database → Connection string → URI (puerto 5432).
+#    La contraseña es la de la base (la misma del pooler); no se escribe
+#    en ningún archivo del repo ni se pasa por chat.
+export PGURL="postgres://postgres.<ref>:<contraseña>@db.<ref>.supabase.co:5432/postgres"
+
+# 2. Copia completa (esquema + datos) en formato personalizado:
+pg_dump "$PGURL" --format=custom --no-owner --no-privileges \
+  --file="home-stuff-$(date +%F).dump"
+
+#    Alternativa en SQL plano (se restaura con psql):
+#    pg_dump "$PGURL" --no-owner --no-privileges \
+#      --file="home-stuff-$(date +%F).sql"
+
+# 3. Comprobar que la copia no está vacía y se puede listar:
+pg_restore --list "home-stuff-$(date +%F).dump" | head
+
+# 4. Guardarla FUERA de Render y de Supabase: en el ordenador de Pablo
+#    (y una segunda copia en un USB o en su Drive personal, cifrada si
+#    puede ser). No subirla a GitHub: contiene todos los datos del hogar.
+
+# 5. Borrar la variable al terminar la sesión de terminal:
+unset PGURL
+```
+
+Restaurar (solo si hay que recuperar la base; se borra lo actual):
+
+```bash
+# Base vacía nueva o existente (¡cuidado: esto sustituye los datos!):
+pg_restore --clean --if-exists --no-owner --no-privileges \
+  -d "$PGURL" "home-stuff-AAAA-MM-DD.dump"
+# O con el .sql: psql "$PGURL" < "home-stuff-AAAA-MM-DD.sql"
+```
+
+Cada cuánto: **una vez por semana** como mínimo (la base es pequeña:
+500 MB gratis) y **antes de cada despliegue con migración nueva**.
+Qué se guarda: la base entera (cuentas, grupos, inventario, recetas,
+planes). Las fotos NO van en el dump: viven en Supabase Storage
+(bucket `photos`); si se borra el proyecto de Supabase, las fotos se
+pierden con él, así que de vez en cuando conviene descargar también el
+bucket entero desde el panel de Supabase (Storage → photos → descargar).
+
 ## Desarrollo y pruebas en local
 
 ```bash
@@ -281,7 +347,7 @@ bun run typecheck   # tsc --noEmit
 bun run start       # escucha en http://localhost:3000
 ```
 
-### Pruebas contra Postgres local (2026-12-09, 55/55 en verde)
+### Pruebas contra Postgres local (2026-12-10, 100/100 en verde)
 
 PostgreSQL 16 en la VM, base `homestuff_test`, sin Supabase real:
 
@@ -289,32 +355,52 @@ PostgreSQL 16 en la VM, base `homestuff_test`, sin Supabase real:
 # Crear la base de pruebas (una vez)
 su postgres -c "psql -c \"CREATE USER homestuff WITH PASSWORD 'test-local-only';\" -c 'CREATE DATABASE homestuff_test OWNER homestuff;'"
 
-# Arrancar el servidor contra Postgres local
+# Arrancar el servidor contra Postgres local (LOCAL_DEV=1 es obligatorio
+# sin credenciales de Supabase; sin él, el servidor no arranca)
 DATABASE_URL="postgres://homestuff:test-local-only@localhost:5432/homestuff_test" \
   PUBLIC_URL="http://localhost:3101" PORT=3101 BLOBS_DIR=/tmp/homestuff-test-blobs \
-  bun run src/server.ts
+  LOCAL_DEV=1 bun run src/server.ts
 
 # Ejecutar las pruebas (en otra terminal)
 bun run scripts/test-local.mjs http://localhost:3101
+
+# 2FA con secreto cifrado (servidor aparte, base aparte, con clave):
+#   TOTP_ENCRYPTION_KEY="clave-larga-solo-local" \
+#   DATABASE_URL="postgres://homestuff:test-local-only@localhost:5432/homestuff_test2" \
+#   PUBLIC_URL="http://localhost:3102" PORT=3102 BLOBS_DIR=/tmp/homestuff-test-blobs2 \
+#   LOCAL_DEV=1 bun run src/server.ts
+#   bun run scripts/test-totp-encrypted.mjs http://localhost:3102
+# Verificado 2026-12-10: 5/5 (secreto guardado como enc:v1:…, login con
+# secreto cifrado, anti-replay, código de ventana posterior).
 ```
 
-Cubren: salud (`db: postgres`, `storage: disk`, 44 acciones),
-`getState` sin sesión rechazado, registro con foto de perfil (servida
-en `/blobs/`), email duplicado, login correcto/incorrecto, 13
-categorías, grupo "Casa de la suegra", unión por código, `inviteCode`
-oculto a no-admin, aislamiento entre grupos, 2FA TOTP + 8 códigos de
-respaldo (segundo uso rechazado, también en simultáneo), ciclo compra (500 + 500 = 1000 g) con
-segunda compra rechazada, receta → plan → descuento (1000 − 150 = 850 g,
-suma por persona) con segunda preparación rechazada, deducciones
-recalculadas por el servidor (sin `deductions`, cantidad absurda
-limitada a lo calculado, producto duplicado en una sola deducción),
-recuperación sin fuga de código y sin enumerar emails, `updateRecipe`, `adjustStock`,
-borrados (`deleteMealPlan`, `deleteRecipe`, `deleteProduct` con su foto
-borrada del almacén), `deleteAccount` (contraseña incorrecta, cuenta
-ajena, borrado y token revocado), bloqueo
-de login tras 5 fallos y revocación del token al cerrar sesión.
-Reinicio del servidor verificado: login con 2FA y datos intactos
-(migraciones idempotentes).
+Cubren: salud (`db: postgres`, `storage: disk`, 44 acciones, versión
+`1.0.25`, cabeceras de seguridad), `getState` sin sesión rechazado,
+registro con foto de perfil (servida en `/blobs/`), registro con email
+existente genérico (sin enumerar, no crea nada), foto con magic bytes
+falsos rechazada, login correcto/incorrecto, 13 categorías, grupo "Casa
+de la suegra", unión por código, `inviteCode` oculto a no-admin,
+aislamiento entre grupos, roles (miembro normal no puede crear miembros
+admin, ni hacerse admin, ni borrar al admin; el admin sí puede gestionar
+miembros y actuar como otro miembro), 2FA TOTP + 8 códigos de respaldo
+(segundo uso rechazado, también en simultáneo; TOTP reutilizado
+rechazado por anti-replay; iniciar/confirmar la 2FA exige la contraseña
+actual), ciclo compra (500 + 500 = 1000 g) con segunda compra rechazada,
+receta → plan → descuento (1000 − 150 = 850 g, suma por persona) con
+segunda preparación rechazada, deducciones recalculadas por el servidor
+(sin `deductions`, cantidad absurda limitada a lo calculado, producto
+duplicado en una sola deducción), IDOR en recetas (ingrediente/producto
+de otro grupo rechazado en `createRecipe`/`updateRecipe`/`setPortion`),
+plato libre (deducción limitada al stock y agotar un producto exige
+`confirmed: true`), recuperación sin fuga de código y sin enumerar
+emails, `updateRecipe`, `adjustStock` atómico, borrados
+(`deleteMealPlan`, `deleteRecipe`, `deleteProduct` con su foto borrada
+del almacén), `deleteAccount` (contraseña incorrecta, cuenta ajena,
+borrado y token revocado; el grupo huérfano con datos se borra y no lo
+hereda ninguna cuenta nueva), `changePassword` (revoca todas las
+sesiones), bloqueo de login tras 5 fallos y revocación del token al
+cerrar sesión. Reinicio del servidor verificado: login con 2FA y datos
+intactos (migraciones idempotentes, 100/100 tras reiniciar).
 
 ### Qué quedó SIN probar
 
@@ -323,8 +409,10 @@ Reinicio del servidor verificado: login con 2FA y datos intactos
   `prepare: false`) y **Supabase Storage** (`SupabaseBlobStore`: subir,
   leer, borrar fotos con la clave `service_role`). En local solo se
   probó el fallback de disco.
-- **Render/Fly.io**: no desplegado; falta el despliegue real y la
-  comprobación de `/health` y de las fotos desde internet.
+- **Render**: desplegado y verificado (`/health` en verde, 44 acciones)
+  el 2026-12-09; falta una comprobación de `/health` y de las fotos
+  desde internet tras este despliegue (v1.0.25).
+- **Fly.io**: no desplegado (alternativa no usada).
 - **Resend real**: sin `RESEND_API_KEY`, el código de recuperación no
   se envía (se genera y queda guardado con hash, sin canal de entrega).
 - **APK/web contra este servidor**: el cambio de endpoint del cliente
@@ -377,6 +465,51 @@ Es el coste permanente de la vía alojada.
 - Sesiones reales con hash SHA-256 del token, rate-limit en
   login/registro/recuperación/2FA/uniones, y comprobación de pertenencia
   al grupo en cada acción: todo heredado del artefacto, sin cambios.
+
+### Revisión de seguridad 2026-12-10 (PATCH-4, v1.0.25)
+
+- **Roles:** solo un admin (o el propietario) puede asignar el rol
+  admin, cambiar roles o borrar miembros. Un miembro normal edita su
+  propio perfil pero no se auto-promociona ni borra a otros.
+- **Anti-IDOR en recetas:** `createRecipe`/`updateRecipe` exigen que
+  cada `productId` sea del mismo grupo, y `updateRecipe`/`setPortion`
+  que cada ingrediente pertenezca a la receta editada.
+- **Grupos huérfanos:** solo se reclama un grupo semilla vacío (sin
+  miembros, productos, recetas, planes, compras ni actividad), con
+  `FOR UPDATE` en transacción; `deleteAccount` borra los grupos que
+  quedan sin miembros con todos sus datos (y sus fotos).
+- **2FA:** secreto TOTP cifrado con AES-GCM (`TOTP_ENCRYPTION_KEY`;
+  sin clave, en claro como antes, con aviso en el log). Cada código
+  TOTP solo vale una vez (último contador aceptado por cuenta,
+  anti-replay atómico). Iniciar/confirmar la 2FA exige la contraseña
+  actual; el secreto pendiente caduca a los 15 min.
+- **Sesiones y reseteo:** `changePassword` revoca todas las sesiones;
+  `resetPassword` incrementa los intentos con `resetAttempts + 1` en SQL.
+- **Registro:** respuesta genérica si el email ya existe
+  (`account: null, sessionToken: null`, HTTP 200, no crea nada). El
+  cliente debe mostrar un mensaje genérico y no distinguir ambos casos.
+- **Fotos:** solo JPEG/PNG/WebP por magic bytes (no por el MIME
+  declarado), máximo 8 MB por foto; al servirlas, `Content-Disposition:
+  inline` con tipo validado, `nosniff` y CSP `sandbox` (un SVG/HTML
+  guardado antes de la validación se sirve como descarga, nunca como
+  documento ejecutable).
+- **"Actuar como":** el miembro que pasa el cliente se valida: propio
+  o, si es de otro, solo con admin. Los participantes de una comida no
+  son "actuar como" (cualquiera apunta a otros miembros del grupo).
+- **Endurecimiento:** sin `SUPABASE_URL`/`SUPABASE_SERVICE_ROLE_KEY` el
+  servidor no arranca salvo `LOCAL_DEV=1`; cabeceras HSTS,
+  `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` y CSP
+  en todas las respuestas; `/health` dice la versión real de
+  `package.json` (1.0.25).
+- **Orígenes:** `ALLOWED_ORIGINS` vive solo en `render.yaml` (con
+  `https://pablocuadrapareja911.github.io`); `server.ts` lo lee de la
+  variable de entorno.
+- **Atomicidad:** `adjustStock` con bloqueo de fila (`FOR UPDATE`) en
+  transacción; `markMealPrepared` limita cada deducción al stock actual
+  (el movimiento registra lo descontado de verdad) y en plato libre
+  agotar un producto exige `confirmed: true`.
+- **Copias de seguridad:** procedimiento manual con `pg_dump` (ver
+  arriba); Supabase gratis no hace copias automáticas.
 - El código de recuperación nunca se devuelve al cliente ni se registra
   en logs; solo viaja por email al usuario.
 - HTTPS lo da el alojamiento (Render/Fly); CORS restringido a los
