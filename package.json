@@ -19,5 +19,5 @@
     "typecheck": "bun x tsc --noEmit"
   },
   "type": "module",
-  "version": "1.0.33"
+  "version": "1.0.34"
 }
