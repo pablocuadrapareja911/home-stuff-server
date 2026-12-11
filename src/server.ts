@@ -8,7 +8,8 @@
 //     → 400 { "error": "<mensaje>", "issues"?: [...] }   (args no válidos o
 //       error propio de la acción, p. ej. "Email o contraseña incorrectos.")
 //     → 404 { "error": "Acción desconocida: <nombre>" }
-//     → 500 { "error": "response validation failed" }    (no debería pasar)
+//     → 500 { "error": "La respuesta del servidor no es válida." }
+//       (no debería pasar)
 //
 // El token de sesión viaja dentro de `args.sessionToken`, como ya hace el
 // cliente (lo inyecta desde localStorage). Las sesiones, el rate-limit y el
@@ -164,7 +165,7 @@ if (!storageConfigFromEnv() && process.env.LOCAL_DEV !== "1") {
 }
 if (!process.env.TOTP_ENCRYPTION_KEY) {
   console.warn(
-    "[home-stuff] AVISO: TOTP_ENCRYPTION_KEY no configurada: los secretos TOTP se guardan sin cifrar (como antes). Pon una clave larga y aleatoria en el despliegue.",
+    "[home-stuff] AVISO: TOTP_ENCRYPTION_KEY no configurada: la verificación en dos pasos no se puede activar hasta poner una clave larga y aleatoria en el despliegue (las cuentas que ya la tengan siguen funcionando).",
   );
 }
 mkdirSync(BLOBS_DIR, { recursive: true });
@@ -203,8 +204,54 @@ console.log(
   `[home-stuff] CORS: ${ALLOWED_ORIGINS.length > 0 ? ALLOWED_ORIGINS.join(", ") : "solo capacitor://localhost y localhost"} (+ orígenes de ALLOWED_ORIGINS)`,
 );
 
+// ---------- IP del cliente y límite global (S-3/S-B6) ----------
+// En Render la IP real viene en `x-forwarded-for` (el primer valor;
+// el resto son proxies). En local, la de la conexión. Solo se usa
+// para límites de velocidad; nunca se registra ni se devuelve.
+function clientIp(
+  req: Request,
+  server: { requestIP: (req: Request) => { address: string } | null },
+): string | null {
+  const forwarded = req.headers.get("x-forwarded-for");
+  if (forwarded) {
+    const first = forwarded.split(",")[0]?.trim();
+    if (first) return first;
+  }
+  try {
+    return server.requestIP(req)?.address ?? null;
+  } catch {
+    return null;
+  }
+}
+
+// Límite global por IP en memoria (S-B6): 600 llamadas a /actions por
+// minuto y IP. Es un cortafuegos contra inundación, no un límite por
+// usuario: el plan gratuito corre una sola instancia, así que un mapa
+// en memoria basta; al reiniciar se vacía. Los límites finos (por
+// email y por IP en login/registro/recuperación) viven en actions.ts
+// y sí son persistentes.
+const GLOBAL_IP_WINDOW_MS = 60_000;
+const GLOBAL_IP_MAX = 600;
+const globalIpBuckets = new Map<string, { count: number; windowStart: number }>();
+function globalIpExceeded(ip: string | null): boolean {
+  if (!ip) return false;
+  const now = Date.now();
+  const bucket = globalIpBuckets.get(ip);
+  if (!bucket || now - bucket.windowStart > GLOBAL_IP_WINDOW_MS) {
+    globalIpBuckets.set(ip, { count: 1, windowStart: now });
+    if (globalIpBuckets.size > 10_000) {
+      for (const [k, v] of globalIpBuckets) {
+        if (now - v.windowStart > GLOBAL_IP_WINDOW_MS) globalIpBuckets.delete(k);
+      }
+    }
+    return false;
+  }
+  bucket.count += 1;
+  return bucket.count > GLOBAL_IP_MAX;
+}
+
 // ---------- Dispatch de acciones ----------
-async function handleActions(req: Request): Promise<Response> {
+async function handleActions(req: Request, ip: string | null): Promise<Response> {
   const contentLength = Number(req.headers.get("content-length") ?? "0");
   if (contentLength > MAX_BODY_BYTES) {
     return json({ error: "La petición es demasiado grande." }, 413, req);
@@ -248,7 +295,9 @@ async function handleActions(req: Request): Promise<Response> {
       message: issue.message,
     }));
     return json(
-      { error: `invalid args: ${JSON.stringify(issues)}`, issues },
+      // C-B1: mensaje genérico en español (el detalle queda en
+      // `issues` para el registro, no se enseña al usuario).
+      { error: "Los datos enviados no son válidos.", issues },
       400,
       req,
     );
@@ -258,6 +307,7 @@ async function handleActions(req: Request): Promise<Response> {
     blobs,
     spaceDir: SPACE_DIR,
     invocationId: randomUUID(),
+    clientIp: ip,
   });
   let result: unknown;
   try {
@@ -295,7 +345,7 @@ async function handleActions(req: Request): Promise<Response> {
       `[actions:${actionName}] la respuesta no pasó la validación:`,
       resParsed.error.issues,
     );
-    return json({ error: "response validation failed" }, 500, req);
+    return json({ error: "La respuesta del servidor no es válida." }, 500, req);
   }
   return json({ data: resParsed.data }, 200, req);
 }
@@ -306,9 +356,9 @@ function joinPage(code: string | null): Response {
     s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   const body = code
     ? `<h1>Invitación a Home Stuff</h1>
-       <p>Abre la app de Home Stuff en tu móvil, ve a <strong>Usuarios → Unirse a un grupo</strong> y pega este código:</p>
+       <p>Abre la app de Home Stuff en tu móvil, ve a <strong>Grupos familiares → Unirse con invitación</strong> y pega este código:</p>
        <p style="font-size:2rem;font-weight:bold;letter-spacing:.2rem">${esc(code)}</p>
-       <p>Si aún no tienes la app, instálala primero y luego usa el código.</p>`
+       <p>Si aún no tienes la app, <a href="https://pablocuadrapareja911.github.io/home-stuff/?code=${esc(code)}">abre Home Stuff en la web</a> y el código ya vendrá puesto.</p>`
     : `<h1>Invitación a Home Stuff</h1><p>Falta el código de invitación en el enlace.</p>`;
   return new Response(
     `<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Invitación a Home Stuff</title></head><body style="font-family:system-ui,sans-serif;max-width:560px;margin:2rem auto;padding:0 1rem">${body}</body></html>`,
@@ -331,7 +381,7 @@ function joinPage(code: string | null): Response {
 const server = Bun.serve({
   port: PORT,
   hostname: HOST,
-  async fetch(req) {
+  async fetch(req, server) {
     const started = Date.now();
     const url = new URL(req.url);
     let res: Response;
@@ -364,7 +414,16 @@ const server = Bun.serve({
           req,
         );
       } else if (url.pathname === "/actions" && req.method === "POST") {
-        res = await handleActions(req);
+        const ip = clientIp(req, server);
+        if (globalIpExceeded(ip)) {
+          res = json(
+            { error: "Demasiadas peticiones desde esta conexión. Espera un minuto." },
+            429,
+            req,
+          );
+        } else {
+          res = await handleActions(req, ip);
+        }
       } else if (url.pathname === "/join" && req.method === "GET") {
         res = joinPage(url.searchParams.get("code"));
       } else if (url.pathname.startsWith("/blobs/") && req.method === "GET") {

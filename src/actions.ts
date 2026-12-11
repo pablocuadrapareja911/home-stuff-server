@@ -245,6 +245,9 @@ const householdOut = z.object({
   inviteCode: z.string(),
   memberCount: z.number(),
   productCount: z.number(),
+  // Si la cuenta es administradora de este grupo (lo creó o su perfil
+  // ahí es admin): el cliente enseña «Borrar hogar» (v1.0.42).
+  isAdmin: z.boolean(),
 });
 
 const accountOut = z.object({
@@ -2002,6 +2005,11 @@ export const Actions = {
             : "",
         memberCount: memberCountByHousehold.get(h.id) ?? 0,
         productCount: productCountByHousehold.get(h.id) ?? 0,
+        // Si la cuenta es administradora de este grupo (lo creó o su
+        // perfil ahí es admin): el cliente enseña «Borrar hogar».
+        isAdmin:
+          h.createdByAccountId === account.id ||
+          myRoleByHousehold.get(h.id) === "admin",
       }));
       const household = households.find((h) => h.id === hid);
       if (!household) throw new Error("No hay ningún grupo creado.");
@@ -5229,6 +5237,14 @@ export const Actions = {
               : "",
           memberCount: mem.filter((m) => m.householdId === h.id).length,
           productCount: prod.filter((pr) => pr.householdId === h.id).length,
+          isAdmin:
+            h.createdByAccountId === account.id ||
+            mem.some(
+              (m) =>
+                m.householdId === h.id &&
+                m.accountId === account.id &&
+                m.role === "admin",
+            ),
         })),
       };
     },
@@ -5420,6 +5436,39 @@ export const Actions = {
       await db.update(schema.households).set({ inviteCode }).where(eq(schema.households.id, args.id));
       ctx.invalidateQueries();
       return { inviteCode };
+    },
+  }),
+
+  deleteHousehold: defineAction({
+    description:
+      "Borra un grupo familiar entero con todos sus datos (miembros, categorías, productos, lista de la compra, recetas, planes, propuestas, chat y actividad). Solo el administrador del grupo puede borrarlo, y solo si la cuenta tiene acceso a otro grupo: no se puede borrar el único grupo que tienes.",
+    request: z.object({ id: z.number().int().positive(), ...sessionField }),
+    response: z.object({
+      ok: z.literal(true),
+      // Otro grupo de la cuenta al que cambiar tras el borrado (el
+      // primero accesible): el cliente cambia a él si el borrado era
+      // el grupo activo. Nunca es null aquí: borrar exige otro grupo.
+      switchedToHouseholdId: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const account = await requireSession(db, args.sessionToken);
+      // Solo el propietario o un administrador (assertHouseholdAdmin
+      // también rechaza si el grupo no existe).
+      await assertHouseholdAdmin(db, account, args.id);
+      const ids = await accessibleHouseholdIds(db, account);
+      const others = ids.filter((x) => x !== args.id);
+      if (others.length === 0) {
+        throw new Error(
+          "No puedes borrar tu único grupo. Crea otro grupo antes, o únete a uno, para poder borrar este.",
+        );
+      }
+      // Todo o nada en una transacción: las mismas sentencias que al
+      // borrar una cuenta (ver deleteHouseholdContents), incluido el
+      // grupo en sí.
+      await inTransaction(db, [(tx) => deleteHouseholdContents(tx, args.id)]);
+      ctx.invalidateQueries();
+      return { ok: true as const, switchedToHouseholdId: others[0] as number };
     },
   }),
 
