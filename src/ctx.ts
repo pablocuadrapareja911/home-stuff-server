@@ -26,6 +26,8 @@ export function createCtx(opts: {
   blobs: BlobClient;
   spaceDir: string;
   invocationId: string;
+  /** IP del cliente (S-3): la pone server.ts desde x-forwarded-for. */
+  clientIp?: string | null;
 }): Ctx {
   const emailConfig = emailConfigFromEnv();
   const ctx: Ctx = {
@@ -84,5 +86,10 @@ export function createCtx(opts: {
         }
       : {}),
   };
+  // La IP no forma parte del `Ctx` del SDK: se cuelga como campo extra
+  // (S-3) y la lee `clientIpOf` en actions.ts. En el artefacto no
+  // existe y vale null.
+  (ctx as unknown as { clientIp?: string | null }).clientIp =
+    opts.clientIp ?? null;
   return ctx;
 }

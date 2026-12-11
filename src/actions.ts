@@ -281,6 +281,7 @@ const productOut = z.object({
   packageQuantity: z.number(),
   currentQuantity: z.number(),
   unit: z.string(),
+  packageUnit: z.string(),
   lowThreshold: z.number(),
   ingredients: z.string().nullable(),
   nutrition: nutritionSchema.nullable(),
@@ -485,12 +486,13 @@ function parseAlternatives(raw: string | null): RecipeAlternative[] {
 
 /**
  * Conversión entre unidades de peso/volumen (C-A2, red de seguridad
- * para datos viejos): gramos <-> kilos y mililitros <-> litros. Las
- * demás unidades ("ud", "cucharadas"…) no se pueden convertir: se
- * devuelve null y quien llama usa la cantidad tal cual (comportamiento
- * de antes). Desde la v1.0.36, al guardar un ingrediente vinculado la
- * unidad se fuerza a la del producto, así que los datos nuevos no
- * llegan con unidades distintas; esto solo protege recetas viejas.
+ * para datos viejos): peso mg/g/kg y volumen ml/cl/l (cl = 10 ml).
+ * Las demás unidades ("ud", "cucharadas"…) no se pueden convertir:
+ * se devuelve null y quien llama decide qué hacer (rechazar con
+ * mensaje claro o tratarlo como no comparable). Desde la v1.0.36, al
+ * guardar un ingrediente vinculado la unidad se fuerza a la del
+ * producto, así que los datos nuevos no llegan con unidades
+ * distintas; esto solo protege recetas viejas.
  */
 function convertQty(
   qty: number,
@@ -668,6 +670,16 @@ const DEFAULT_CATEGORIES: { name: string; section: "food" | "home" }[] = [
 // ninguna cuenta existente.
 const PASSWORD_ITERATIONS = 600_000;
 const LEGACY_PASSWORD_ITERATIONS = 120_000;
+
+// S2-H1 (security review 1.0.44): hash falso fijo para igualar el trabajo
+// cuando el email no existe. El login y el registro devuelven la misma
+// respuesta exista o no el email, pero sin esto el inexistente respondía
+// ~140 ms antes (sin PBKDF2) y se podía enumerar qué emails están
+// registrados midiendo tiempos. Verificar contra este hash cuesta lo
+// mismo que contra uno real (600.000 iteraciones); el resultado se
+// ignora. No es un secreto: no corresponde a ninguna cuenta.
+const FAKE_PASSWORD_HASH = "6xlHpxP2FHSYLTIZuHCZc5IxRfW0QvDuxz7PJcY9V0w=";
+const FAKE_PASSWORD_SALT = "61Q1I0chviuG4nvCIndYLw==";
 
 /** Comparación en tiempo constante (S-4): `===` sobre hashes filtra
  * por tiempo cuánto coincide el principio. Los hashes válidos miden
@@ -1069,11 +1081,14 @@ async function accessibleHouseholdIds(
   const mem = await db
     .select({ hid: schema.members.householdId })
     .from(schema.members)
-    .where(eq(schema.members.accountId, account.id));
+    .where(eq(schema.members.accountId, account.id))
+    .orderBy(schema.members.householdId);
   const created = await db
     .select({ id: schema.households.id })
     .from(schema.households)
-    .where(eq(schema.households.createdByAccountId, account.id));
+    .where(eq(schema.households.createdByAccountId, account.id))
+    .orderBy(schema.households.id);
+  const createdIds = new Set(created.map((h) => h.id));
   const ids = new Set<number>();
   for (const m of mem) if (m.hid != null) ids.add(m.hid);
   for (const h of created) ids.add(h.id);
@@ -1086,7 +1101,16 @@ async function accessibleHouseholdIds(
   // miembro cuando `accessibleIds` está vacío, así que una cuenta nueva
   // siempre queda con UN grupo y SU miembro. El grupo semilla vacío de
   // `ensureHouseholds` queda sin reclamar: no lo ve ninguna cuenta.
-  return [...ids];
+  // v1.0.44 fase 2 (M4): orden determinista — los grupos creados por
+  // la cuenta primero, luego por id ascendente. Antes el orden era el
+  // que devolviera Postgres y el grupo que abría la app al entrar era
+  // arbitrario (a Rocío le podía abrir su grupo vacío 6 en vez del
+  // compartido 5).
+  return [...ids].sort((a, b) => {
+    const ac = createdIds.has(a) ? 0 : 1;
+    const bc = createdIds.has(b) ? 0 : 1;
+    return ac - bc || a - b;
+  });
 }
 
 /** Borra un grupo entero con todos sus datos (para grupos huérfanos al
@@ -1176,18 +1200,19 @@ async function assertHouseholdAdmin(
   );
 }
 
-// ---------- "Actuar como" (revisión 2026-12-10) ----------
+// ---------- "Actuar como" (revisión 2026-12-10, endurecido 1.0.34) ----------
 // El cliente pasa el miembro activo en casi todas las acciones
 // (`memberId`, `requestedBy`, `boughtBy`, `createdBy`, `proposedBy`…).
-// El servidor lo valida: un miembro normal solo actúa como su propio
-// miembro vinculado a su cuenta; solo un admin (o el propietario) puede
-// actuar como otro miembro del grupo. Así la actividad queda atribuida a
-// quien actúa de verdad y nadie suplanta a otro miembro.
+// El servidor lo valida: una cuenta solo actúa como su propio miembro
+// vinculado a su cuenta, o como un miembro sin cuenta (un niño) si es
+// admin del grupo y lo gestiona. Ni un admin puede actuar como otro
+// adulto con cuenta propia: así la actividad queda atribuida a quien
+// actúa de verdad y nadie suplanta a otro miembro.
 // Cuando no se pasa miembro (campos opcionales), no hay actor que
 // validar y se deja en null como hasta ahora: el flujo normal (una
 // cuenta actúa como su propio miembro) no cambia.
 /** Valida que `memberId` sea el miembro con el que puede actuar la
- * cuenta en el grupo `hid`: propio, o de otro si la cuenta es admin. */
+ * cuenta en el grupo `hid`: propio, o sin cuenta si la cuenta es admin. */
 async function assertActingMember(
   db: Db,
   account: AccountRow,
@@ -1204,8 +1229,16 @@ async function assertActingMember(
   if (member.householdId !== hid)
     throw new Error("El miembro no pertenece a ese grupo.");
   if (member.accountId === account.id) return member;
-  await assertHouseholdAdmin(db, account, hid);
-  return member;
+  // v1.0.44: actuar como otro adulto con cuenta propia ya no vale ni
+  // para un admin; solo se actúa como un miembro sin cuenta (niño)
+  // y solo si quien llama es admin del grupo.
+  if (member.accountId == null) {
+    await assertHouseholdAdmin(db, account, hid);
+    return member;
+  }
+  throw new Error(
+    "Solo puedes actuar con tu propio miembro, o con un miembro sin cuenta si eres administrador del grupo.",
+  );
 }
 
 /** Como assertActingMember, cuando el grupo se deriva del propio miembro
@@ -1387,7 +1420,10 @@ function clientIpOf(ctx: Ctx): string | null {
  * que un atacante pruebe muchas cuentas desde la misma conexión, y el
  * de email impide bloquear una cuenta concreta probando desde muchas
  * IPs (antes, solo había límite por email: 5 fallos bloqueaban la
- * cuenta 15 minutos para su dueño). */
+ * cuenta 15 minutos para su dueño). Los límites por IP son solo una
+ * capa secundaria: el límite por email es el que protege de verdad
+ * (una IP puede ser compartida por muchas personas detrás de un CGNAT;
+ * ver `clientIp` en server.ts, S2-H2). */
 async function rateLimitIpExceeded(
   db: Db,
   ctx: Ctx,
@@ -1850,6 +1886,8 @@ const productFields = {
   packageQuantity: z.number().positive().max(1_000_000),
   currentQuantity: z.number().min(0).max(1_000_000),
   unit: unitField,
+  // Unidad del envase (v1.0.44): si no viene, es la misma que `unit`.
+  packageUnit: unitField.optional(),
   lowThreshold: z.number().int().min(1).max(100).default(20),
   ingredients: optText(4000),
   nutrition: nutritionSchema.nullable().optional(),
@@ -1984,6 +2022,15 @@ export const Actions = {
               ),
             ),
         ]);
+      // M4 (v1.0.44 fase 2): la lista de hogares en el mismo orden
+      // determinista que accessibleHouseholdIds (creados por la cuenta
+      // primero, luego por id ascendente), para que el selector no
+      // cambie de orden entre cargas.
+      const householdOrder = new Map(accessibleIds.map((id, i) => [id, i]));
+      householdRows.sort(
+        (a, b) =>
+          (householdOrder.get(a.id) ?? 0) - (householdOrder.get(b.id) ?? 0),
+      );
       const memberCountByHousehold = new Map(
         memberCounts.map((r) => [r.householdId, r.count]),
       );
@@ -2190,6 +2237,7 @@ export const Actions = {
           packageQuantity: p.packageQuantity,
           currentQuantity: p.currentQuantity,
           unit: p.unit,
+          packageUnit: p.packageUnit ?? p.unit,
           lowThreshold: p.lowThreshold,
           ingredients: p.ingredients,
           nutrition: parseJson<z.infer<typeof nutritionSchema>>(p.nutrition),
@@ -2531,10 +2579,23 @@ export const Actions = {
       if (args.role !== undefined && args.role !== target.role) {
         await assertHouseholdAdmin(db, account, hid);
       }
-      // Editar el perfil de otro miembro solo lo puede hacer su propia
-      // cuenta o un admin (un miembro normal sí edita su propio perfil).
-      if (target.accountId !== account.id) {
-        await assertHouseholdAdmin(db, account, hid);
+      // Campos personales (nombre, color, preferencias, notas, v1.0.44):
+      // solo la propia cuenta vinculada al miembro; un admin solo los
+      // toca en perfiles SIN cuenta (niños) que gestiona. Ni un admin
+      // edita los datos personales de otro adulto con cuenta propia.
+      const personalTouched =
+        args.name !== undefined ||
+        args.color !== undefined ||
+        args.preferences !== undefined ||
+        args.notes !== undefined;
+      if (personalTouched) {
+        if (target.accountId === account.id) {
+          // Propio: permitido.
+        } else if (target.accountId == null) {
+          await assertHouseholdAdmin(db, account, hid);
+        } else {
+          throw new Error("Solo puedes editar tu propio perfil.");
+        }
       }
       const { id, sessionToken: _st, ...fields } = args;
       const set: Record<string, unknown> = {};
@@ -2565,6 +2626,25 @@ export const Actions = {
       // Borrar miembros solo lo puede hacer un admin (o el propietario):
       // un miembro normal no puede borrar a otros (ni al admin).
       await assertHouseholdAdmin(db, account, target.householdId);
+      // S1-H1 (security review 1.0.44): no se puede borrar el perfil del
+      // creador del grupo. Borrar solo la fila del perfil no le quitaba
+      // el acceso: por `createdByAccountId` seguía viendo el grupo,
+      // renombrando y podía recrearse su perfil admin (la expulsión era
+      // ilusoria). Para salir, el creador debe borrar el hogar, que ya
+      // existe como acción. El bypass de creador en
+      // `assertHouseholdAdmin` se mantiene: hace falta para el caso
+      // legítimo «creador sin perfil todavía».
+      const houseRows = await db
+        .select()
+        .from(schema.households)
+        .where(eq(schema.households.id, target.householdId))
+        .limit(1);
+      if (
+        target.accountId != null &&
+        houseRows[0]?.createdByAccountId === target.accountId
+      ) {
+        throw new Error("No se puede borrar el perfil del creador del grupo.");
+      }
       const all = target?.householdId != null
         ? await db.select().from(schema.members).where(eq(schema.members.householdId, target.householdId))
         : await db.select().from(schema.members);
@@ -3031,6 +3111,7 @@ export const Actions = {
                 packageQuantity: args.packageQuantity,
                 currentQuantity: args.currentQuantity,
                 unit: args.unit,
+                packageUnit: args.packageUnit ?? args.unit,
                 lowThreshold: args.lowThreshold,
                 ingredients: args.ingredients ?? null,
                 nutrition: args.nutrition ? JSON.stringify(args.nutrition) : null,
@@ -3089,6 +3170,7 @@ export const Actions = {
       section: z.enum(["food", "home"]).optional(),
       packageQuantity: z.number().positive().max(1_000_000).optional(),
       unit: unitField.optional(),
+      packageUnit: unitField.optional(),
       lowThreshold: z.number().int().min(1).max(100).optional(),
       ingredients: optText(4000),
       nutrition: nutritionSchema.nullable().optional(),
@@ -3116,13 +3198,29 @@ export const Actions = {
       // la ficha diría "Quedan 1000 g de 800 g" y Reponer sobreestima).
       // C-M7: el recorte se registra como movimiento (antes, el stock
       // bajaba sin rastro y el historial no cuadraba).
+      // v1.0.44: el envase y la cantidad actual pueden tener unidades
+      // distintas (1 kg / 200 g), así que la comparación convierte la
+      // cantidad actual a la unidad del envase nuevo. Si no se pueden
+      // convertir (familias distintas, p. ej. kg frente a unidades), no
+      // se recorta nada.
+      const newPackageUnit =
+        args.packageUnit ?? product.packageUnit ?? product.unit;
+      const currentInPackageUnit =
+        args.packageQuantity != null
+          ? convertQty(product.currentQuantity, product.unit, newPackageUnit)
+          : null;
       const trimmed =
         args.packageQuantity != null &&
-        args.packageQuantity < product.currentQuantity
-          ? product.currentQuantity - args.packageQuantity
+        currentInPackageUnit != null &&
+        args.packageQuantity < currentInPackageUnit
+          ? currentInPackageUnit - args.packageQuantity
           : 0;
-      if (trimmed > 0) {
-        set.currentQuantity = args.packageQuantity;
+      if (trimmed > 0 && args.packageQuantity != null) {
+        // La cantidad actual se guarda en `product.unit`: el envase
+        // nuevo se convierte a esa unidad.
+        set.currentQuantity =
+          convertQty(args.packageQuantity, newPackageUnit, product.unit) ??
+          product.currentQuantity;
       }
       // Fotos sustituidas (o quitadas con null): la foto vieja queda
       // huérfana si no se borra tras guardar bien. Si la actualización
@@ -3160,11 +3258,19 @@ export const Actions = {
         throw err;
       }
       if (trimmed > 0) {
+        // B2 (v1.0.44 fase 2): el recorte se calcula en la unidad del
+        // envase nuevo, pero el historial enseña los deltas en la
+        // unidad actual del producto: se convierte antes de guardarlo
+        // (antes: envase 1 kg → 0,15 kg con 200 g enseñaba «−0,05 g»
+        // en vez de «−50 g»; el stock quedaba bien, solo mentía el
+        // historial).
+        const trimmedInProductUnit =
+          convertQty(trimmed, newPackageUnit, product.unit) ?? trimmed;
         await db.insert(schema.stockMovements).values({
           productId: id,
-          delta: -trimmed,
+          delta: -trimmedInProductUnit,
           reason: "manual",
-          note: `Envase cambiado a ${args.packageQuantity} ${product.unit}`,
+          note: `Envase cambiado a ${args.packageQuantity} ${newPackageUnit}`,
           memberId: null,
           householdId: product.householdId ?? null,
         });
@@ -3390,7 +3496,26 @@ export const Actions = {
           // en "g"), se ignora. Antes se guardaba tal cual y al comprar se
           // sumaban 2 g a un stock de 1600 g, corrompiendo el inventario
           // en silencio (v1.0.32).
+          // v1.0.44 (Alcance C): la cantidad se convierte a la unidad del
+          // producto (1 kg de un producto en g son 1000 g, no 1 g). Si las
+          // unidades son de familias distintas y no se pueden convertir,
+          // se rechaza con un mensaje claro en vez de guardar un número
+          // que significa otra cosa.
           const unit = product?.unit ?? args.unit;
+          let quantity = args.quantity;
+          if (product != null && args.unit !== product.unit) {
+            const converted = convertQty(
+              args.quantity,
+              args.unit,
+              product.unit,
+            );
+            if (converted == null) {
+              throw new Error(
+                `La cantidad viene en «${args.unit}» y el producto se mide en «${product.unit}»: no se pueden convertir. Cambia la unidad.`,
+              );
+            }
+            quantity = converted;
+          }
           const freeName =
             product != null ? null : (args.freeName?.trim() ?? null);
           // Fusionar duplicados: si el mismo producto (o el mismo nombre
@@ -3424,8 +3549,9 @@ export const Actions = {
               await tx
                 .update(schema.shoppingItems)
                 .set({
-                  // Incremento en SQL, no lectura+escritura.
-                  quantity: sql`${schema.shoppingItems.quantity} + ${args.quantity}`,
+                  // Incremento en SQL, no lectura+escritura. La cantidad
+                  // ya viene convertida a la unidad del producto (v1.0.44).
+                  quantity: sql`${schema.shoppingItems.quantity} + ${quantity}`,
                   // Normaliza la unidad de filas viejas creadas antes
                   // de que la unidad quedara fijada al producto.
                   unit,
@@ -3442,7 +3568,7 @@ export const Actions = {
               .values({
                 productId: product?.id ?? null,
                 freeName,
-                quantity: args.quantity,
+                quantity,
                 unit,
                 note: args.note ?? null,
                 requestedBy: args.requestedBy,
@@ -3543,6 +3669,12 @@ export const Actions = {
         throw new Error("Este producto ya se marcó como comprado.");
       }
       const qty = args.quantity ?? item.quantity;
+      // Cantidad en la unidad actual del producto (v1.0.44, Alcance C):
+      // al comprar se suma al inventario y se registra en esa unidad.
+      // `qty` viene en la unidad del ítem de la lista; la unidad del
+      // producto (vinculado o recién registrado) puede ser otra, así
+      // que se convierte antes de sumar (v1.0.44 fase 2, A1/M2).
+      let purchaseQty = qty;
       const purchaseHouseholdId: number = item.householdId ?? buyerHid;
       // La unidad de la compra es la del producto vinculado (o la del
       // producto que se registra ahora): nunca la del ítem de la lista,
@@ -3552,6 +3684,29 @@ export const Actions = {
 
       let productId: number | null =
         item.productId ?? args.linkProductId ?? null;
+
+      // A1 (v1.0.44 fase 2): si el producto se registra ahora, la
+      // cantidad comprada viene en la unidad del ítem de la lista y la
+      // unidad del producto nuevo la elige el usuario en el formulario
+      // de registro: se convierte ANTES de subir las fotos y de
+      // insertar, para no dejar blobs huérfanos si se rechaza. Si no
+      // se puede convertir entre familias, se rechaza con el mismo
+      // mensaje claro que addShoppingItem (antes se guardaba el número
+      // tal cual: 1 l quedaba como 1 g).
+      let createdQty: number | null = null;
+      if (productId == null && args.createProduct) {
+        const cpUnit = args.createProduct.unit;
+        createdQty =
+          item.unit === cpUnit
+            ? qty
+            : convertQty(qty, item.unit, cpUnit);
+        if (createdQty == null) {
+          throw new Error(
+            `La cantidad viene en «${item.unit}» y el producto se mide en «${cpUnit}»: no se pueden convertir. Cambia la unidad.`,
+          );
+        }
+        purchaseQty = createdQty;
+      }
 
       // Fotos del producto nuevo: se suben antes (no se pueden subir
       // dentro de una transacción de base de datos); si la transacción
@@ -3606,8 +3761,12 @@ export const Actions = {
               category: cp.category,
               section: cp.section,
               packageQuantity: cp.packageQuantity,
-              currentQuantity: qty,
+              // A1: la cantidad registrada es la convertida a la
+              // unidad del producto nuevo (`createdQty`), no `qty`
+              // (que viene en la unidad del ítem de la lista).
+              currentQuantity: createdQty ?? qty,
               unit: cp.unit,
+              packageUnit: cp.packageUnit ?? cp.unit,
               lowThreshold: cp.lowThreshold,
               ingredients: cp.ingredients ?? null,
               nutrition: cp.nutrition ? JSON.stringify(cp.nutrition) : null,
@@ -3624,7 +3783,7 @@ export const Actions = {
           productId = inserted.id;
           await tx.insert(schema.stockMovements).values({
             productId: inserted.id,
-            delta: qty,
+            delta: createdQty ?? qty,
             reason: "initial",
             note: "Registro al comprarlo por primera vez",
             memberId: args.boughtBy,
@@ -3652,6 +3811,21 @@ export const Actions = {
         const createdByThisPurchase =
           args.createProduct != null && item.productId == null;
         if (!createdByThisPurchase) {
+          // La cantidad comprada viene en la unidad del ítem de la
+          // lista (o en la del producto si ya estaba vinculado); al
+          // sumarla se convierte a la unidad actual del producto.
+          // Sin conversión posible (familias distintas), se rechaza
+          // con el mismo mensaje claro que addShoppingItem (v1.0.44
+          // fase 2, M2): antes se sumaba el número tal cual.
+          const fromUnit =
+            item.productId != null ? product.unit : item.unit;
+          const converted = convertQty(qty, fromUnit, product.unit);
+          if (converted == null) {
+            throw new Error(
+              `La cantidad viene en «${fromUnit}» y el producto se mide en «${product.unit}»: no se pueden convertir. Cambia la unidad.`,
+            );
+          }
+          purchaseQty = converted;
           steps.push(
             (tx) =>
               tx
@@ -3659,14 +3833,14 @@ export const Actions = {
                 .set({
                   // Incremento en SQL, no lectura+escritura: dos compras
                   // simultáneas del mismo producto ya no pierden una suma.
-                  currentQuantity: sql`${schema.products.currentQuantity} + ${qty}`,
+                  currentQuantity: sql`${schema.products.currentQuantity} + ${purchaseQty}`,
                   updatedAt: new Date(),
                 })
                 .where(eq(schema.products.id, linkedProductId)),
             (tx) =>
               tx.insert(schema.stockMovements).values({
                 productId: linkedProductId,
-                delta: qty,
+                delta: purchaseQty,
                 reason: "purchase",
                 note: "Compra desde la lista de la compra",
                 memberId: args.boughtBy,
@@ -3680,7 +3854,7 @@ export const Actions = {
           tx.insert(schema.purchases).values({
             productId,
             name: displayName,
-            quantity: qty,
+            quantity: purchaseQty,
             unit: purchaseUnit,
             price: args.price ?? null,
             boughtBy: args.boughtBy,
@@ -3710,7 +3884,7 @@ export const Actions = {
         db,
         args.boughtBy,
         "purchase",
-        `${await memberNameBestEffort(db, args.boughtBy)} ha comprado «${displayName}» (${qty} ${purchaseUnit})`,
+        `${await memberNameBestEffort(db, args.boughtBy)} ha comprado «${displayName}» (${purchaseQty} ${purchaseUnit})`,
       );
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -4174,14 +4348,36 @@ export const Actions = {
       const matchedProduct = productRows.find(
         (p) => normName(p.name) === normName(chosen.name),
       );
+      // C-A2 (v1.0.44 fase 2, M1): la unidad guardada es siempre la
+      // del producto re-vinculado. Si la alternativa viene en otra
+      // unidad convertible, la cantidad se convierte; si no se puede
+      // convertir entre familias, no se vincula (la alternativa queda
+      // sin registrar en vez de guardar un número con la unidad
+      // equivocada, que luego se descontaría mal).
+      let altQuantity = chosen.quantity;
+      let altUnit = chosen.unit;
+      let altProductId = matchedProduct?.id ?? null;
+      if (matchedProduct && chosen.unit !== matchedProduct.unit) {
+        const converted = convertQty(
+          chosen.quantity,
+          chosen.unit,
+          matchedProduct.unit,
+        );
+        if (converted == null) {
+          altProductId = null;
+        } else {
+          altQuantity = converted;
+          altUnit = matchedProduct.unit;
+        }
+      }
       await inTransaction(db, [
         (tx) =>
           tx
             .update(schema.recipeIngredients)
             .set({
               ingredientName: chosen.name,
-              baseQuantity: chosen.quantity,
-              unit: chosen.unit,
+              baseQuantity: altQuantity,
+              unit: altUnit,
               selectedAlternative: args.alternativeIndex,
               // En recetas viejas, guardar las alternativas partidas
               // al vuelo para que la elección persista en las próximas
@@ -4192,7 +4388,7 @@ export const Actions = {
               // El producto vinculado era de la opción anterior: se
               // vincula el de la opción elegida, si existe en el
               // grupo; si no, queda sin registrar.
-              productId: matchedProduct?.id ?? null,
+              productId: altProductId,
             })
             .where(eq(schema.recipeIngredients.id, ing.id)),
         // Las cantidades personales eran de la opción anterior.
@@ -4664,6 +4860,10 @@ export const Actions = {
           z.object({
             productId: z.number().int().positive(),
             quantity: z.number().min(0).max(1_000_000),
+            // Unidad en la que viene `quantity` (v1.0.44 fase 2, M13):
+            // el cliente la manda siempre (la unidad del producto);
+            // sin ella se asume la del producto (clientes viejos).
+            unit: unitField.optional(),
           }),
         )
         .max(60),
@@ -4779,10 +4979,18 @@ export const Actions = {
             const perPerson =
               portionByKey.get(`${ing.id}:${memberId}`) ?? ing.baseQuantity;
             const productUnit = ingProductUnit.get(ing.productId);
-            total +=
-              productUnit && productUnit !== ing.unit
-                ? (convertQty(perPerson, ing.unit, productUnit) ?? perPerson)
-                : perPerson;
+            if (productUnit && productUnit !== ing.unit) {
+              // Regla única (v1.0.44 fase 2, M1): entre familias
+              // distintas no se inventa conversión ni se resta el
+              // número tal cual (antes: 2 unidades de tomate
+              // descontaban 2 g). No comparable: no se descuenta nada
+              // de este ingrediente.
+              const converted = convertQty(perPerson, ing.unit, productUnit);
+              if (converted == null) continue;
+              total += converted;
+            } else {
+              total += perPerson;
+            }
           }
           if (total > 0) {
             computed.set(
@@ -4796,9 +5004,53 @@ export const Actions = {
       // explícitos: el usuario puede poner 0 para no descontar un
       // producto; eso se distingue de no mencionarlo, que usa lo
       // calculado).
+      // P-H3: los productos de las deducciones se piden UNA vez con
+      // `inArray` (antes, tres bucles secuenciales con una SELECT por
+      // producto, hasta 180 consultas para preparar una comida). Se
+      // piden aquí, antes del clamp, para convertir cada corrección
+      // del cliente a la unidad del producto (M13, abajo). Son los de
+      // las deducciones del cliente MÁS los calculados de la receta:
+      // `finalDeductions` incluye productos calculados que el cliente
+      // no manda (usa lo calculado), y la validación de abajo los
+      // busca en este mapa.
+      const deductionProductIds = [
+        ...new Set([
+          ...args.deductions.map((d) => d.productId),
+          ...computed.keys(),
+        ]),
+      ];
+      const deductionProducts =
+        deductionProductIds.length > 0
+          ? await db
+              .select()
+              .from(schema.products)
+              .where(inArray(schema.products.id, deductionProductIds))
+          : [];
+      const productById = new Map(
+        deductionProducts.map((p) => [p.id, p]),
+      );
       const clientQty = new Map<number, number>();
       for (const d of args.deductions) {
-        clientQty.set(d.productId, (clientQty.get(d.productId) ?? 0) + d.quantity);
+        // M13 (v1.0.44 fase 2): la corrección del cliente se
+        // interpreta en la unidad que trae (`d.unit`) y se convierte
+        // a la unidad del producto ANTES del clamp. Antes, una
+        // corrección en la unidad del ingrediente (0,2 kg) se
+        // comparaba con lo calculado en la del producto (200 g) y se
+        // descontaban 0,2 g en vez de 200 g. Sin unidad, se asume la
+        // del producto. Si no se puede convertir entre familias, se
+        // rechaza con mensaje claro.
+        let qty = d.quantity;
+        const prod = productById.get(d.productId);
+        if (prod && d.unit != null && d.unit !== prod.unit) {
+          const converted = convertQty(d.quantity, d.unit, prod.unit);
+          if (converted == null) {
+            throw new Error(
+              `La cantidad viene en «${d.unit}» y el producto se mide en «${prod.unit}»: no se pueden convertir. Cambia la unidad.`,
+            );
+          }
+          qty = converted;
+        }
+        clientQty.set(d.productId, (clientQty.get(d.productId) ?? 0) + qty);
       }
       const finalDeductions: { productId: number; quantity: number }[] = [];
       if (plan.recipeId != null) {
@@ -4820,22 +5072,9 @@ export const Actions = {
           finalDeductions.push({ productId, quantity: qty });
         }
       }
-      // P-H3: los productos de las deducciones se piden UNA vez con
-      // `inArray` (antes, tres bucles secuenciales con una SELECT por
-      // producto, hasta 180 consultas para preparar una comida).
-      const deductionProductIds = [
-        ...new Set(finalDeductions.map((d) => d.productId)),
-      ];
-      const deductionProducts =
-        deductionProductIds.length > 0
-          ? await db
-              .select()
-              .from(schema.products)
-              .where(inArray(schema.products.id, deductionProductIds))
-          : [];
-      const productById = new Map(
-        deductionProducts.map((p) => [p.id, p]),
-      );
+      // (Los productos de las deducciones ya se pidieron arriba, antes
+      // del clamp, para convertir las correcciones del cliente a la
+      // unidad del producto — M13.)
       for (const d of finalDeductions) {
         if (d.quantity <= 0) continue;
         const prod = productById.get(d.productId);
@@ -5213,6 +5452,12 @@ export const Actions = {
         .select()
         .from(schema.households)
         .where(inArray(schema.households.id, ids));
+      // M4 (v1.0.44 fase 2): en el mismo orden determinista que
+      // accessibleHouseholdIds (creados por la cuenta primero, luego
+      // por id ascendente). Sin esto, Postgres devuelve las filas en
+      // orden de id y el selector cambia de orden entre cargas.
+      const order = new Map(ids.map((id, i) => [id, i]));
+      rows.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
       const mem = await db
         .select()
         .from(schema.members)
@@ -5501,6 +5746,10 @@ export const Actions = {
       if (await rateLimitIpExceeded(db, ctx, "register", 10, 3600_000, 3600_000))
         throw new Error("Demasiados registros desde esta conexión. Espera un rato e inténtalo de nuevo.");
       if (await findAccountByEmail(db, email)) {
+        // S2-H1: hacer el mismo trabajo que al crear una cuenta nueva
+        // (hashear la contraseña) antes de devolver la respuesta
+        // genérica, para no filtrar por tiempos si el email ya existe.
+        await hashPassword(args.password);
         return { account: null, sessionToken: null };
       }
       const { hash, salt } = await hashPassword(args.password);
@@ -5544,6 +5793,11 @@ export const Actions = {
         throw new Error("Demasiados intentos de inicio de sesión desde esta conexión. Espera unos minutos e inténtalo de nuevo.");
       const acc = await findAccountByEmail(db, email);
       if (!acc || !acc.passwordHash || !acc.passwordSalt) {
+        // S2-H1: hacer el mismo trabajo que con un email existente
+        // (verificar la contraseña contra un hash falso) antes de
+        // devolver el error genérico, para no filtrar por tiempos si
+        // el email está registrado.
+        await verifyPassword(args.password, FAKE_PASSWORD_HASH, FAKE_PASSWORD_SALT, PASSWORD_ITERATIONS);
         await rateLimitHit(db, loginKey, 5, 900_000, 900_000);
         throw new Error("Email o contraseña incorrectos.");
       }
