@@ -101,8 +101,8 @@ const health = await fetch(`${BASE}/health`).then((r) => r.json());
 eq(health.ok, true, "health.ok");
 eq(health.db, "postgres", "health.db = postgres");
 eq(health.storage, "disk", "health.storage = disk (sin credenciales Supabase)");
-eq(health.actions, 55, "health.actions = 55");
-eq(health.version, "1.0.32", "health.version = 1.0.32 (desde package.json)");
+eq(health.actions, 56, "health.actions = 56");
+eq(health.version, "1.0.33", "health.version = 1.0.33 (desde package.json)");
 const healthRes = await fetch(`${BASE}/health`);
 check("cabecera Strict-Transport-Security", (healthRes.headers.get("strict-transport-security") ?? "").startsWith("max-age=31536000"));
 eq(healthRes.headers.get("x-content-type-options"), "nosniff", "cabecera X-Content-Type-Options: nosniff");
@@ -1900,6 +1900,70 @@ const stateCambio2 = await call("getState", {}, loginCambio2.sessionToken);
 eq(stateCambio2.members.length, 1, "otra cuenta nueva también tiene 1 miembro suyo");
 eq(stateCambio2.members[0].name, "Cambio", "el miembro de la otra cuenta es el suyo");
 check("dos cuentas nuevas quedan en grupos distintos", stateCambio2.household.id !== stateNuevo2.household.id);
+
+console.log("== Borrar hogar (deleteHousehold, v1.0.42) ==");
+// Lucía crea un grupo solo para borrarlo (la suite ya hace 10 registros
+// y el tope por IP es 10/h: no se registra otra cuenta). El grupo de la
+// suegra no se puede borrar aquí: las secciones de después lo usan.
+const borrarHouse = await call("createHousehold", { name: "Casa para borrar", memberName: "Lucía" }, luciaToken);
+const borrarHouseId = borrarHouse.id;
+check("crear el grupo a borrar devuelve miembro admin", typeof borrarHouse.memberId === "number");
+const luciaBorrarMember = borrarHouse.memberId;
+// isAdmin en listHouseholds: la propietaria sí, un miembro normal no.
+const luciaList = await call("listHouseholds", {}, luciaToken);
+eq(luciaList.households.find((h) => h.id === borrarHouseId)?.isAdmin, true, "la propietaria es admin en listHouseholds");
+eq(luciaList.households.find((h) => h.id === suegraId)?.isAdmin, false, "un miembro normal no es admin en listHouseholds");
+const pabloList = await call("listHouseholds", {}, pabloToken);
+eq(pabloList.households.find((h) => h.id === suegraId)?.isAdmin, true, "el propietario es admin en listHouseholds");
+// Datos sembrados en el grupo a borrar: producto, receta, mensaje de
+// chat y elemento de la lista. También un producto en el grupo propio
+// de Lucía, para comprobar que el borrado no toca a los demás.
+const luciaSeedId = luciaList.households.find((h) => h.name === "Mi hogar")?.id;
+const luciaSeedState = await call("getState", { householdId: luciaSeedId }, luciaToken);
+const luciaSeedMember = luciaSeedState.members.find((m) => m.id === luciaSeedState.myMemberId) ?? luciaSeedState.members[0];
+const prodBorrar = await call("createProduct", { name: "Arroz para borrar", category: "Despensa", section: "food", packageQuantity: 1000, currentQuantity: 1000, unit: "g", householdId: borrarHouseId, memberId: luciaBorrarMember }, luciaToken);
+const prodQueda = await call("createProduct", { name: "Arroz que queda", category: "Despensa", section: "food", packageQuantity: 500, currentQuantity: 500, unit: "g", householdId: luciaSeedId, memberId: luciaSeedMember.id }, luciaToken);
+const recetaBorrar = await call("createRecipe", { name: "Tortilla para borrar", householdId: borrarHouseId, createdBy: luciaBorrarMember, ingredients: [{ name: "Huevo", quantity: 2, unit: "ud" }] }, luciaToken);
+await call("sendChatMessage", { householdId: borrarHouseId, memberId: luciaBorrarMember, text: "mensaje para borrar" }, luciaToken);
+const itemBorrar = await call("addShoppingItem", { freeName: "Leche para borrar", quantity: 1, unit: "l", requestedBy: luciaBorrarMember }, luciaToken);
+check("datos sembrados en el grupo a borrar", typeof prodBorrar.id === "number" && typeof recetaBorrar.id === "number" && typeof itemBorrar.id === "number");
+// Un miembro normal no puede borrar: Pablo se une al grupo (como
+// miembro) y lo intenta.
+await call("joinHousehold", { inviteCode: borrarHouse.inviteCode, memberName: "Pablo", memberColor: "#2563eb" }, pabloToken);
+await expectError(
+  "un miembro normal no puede borrar el grupo",
+  () => call("deleteHousehold", { id: borrarHouseId }, pabloToken),
+  "administrador",
+);
+// La administradora lo borra: devuelve el grupo al que cambiar.
+const borrado = await call("deleteHousehold", { id: borrarHouseId }, luciaToken);
+check("borrar devuelve ok", borrado.ok === true);
+check("borrar devuelve otro grupo al que cambiar", typeof borrado.switchedToHouseholdId === "number" && borrado.switchedToHouseholdId !== borrarHouseId);
+// El grupo ya no existe para nadie: ni en la lista, ni en getState,
+// ni su chat. El otro grupo de Lucía queda intacto.
+const luciaList2 = await call("listHouseholds", {}, luciaToken);
+check("el grupo borrado ya no sale en listHouseholds", !luciaList2.households.some((h) => h.id === borrarHouseId));
+check("el grupo al que cambiar sigue en la lista", luciaList2.households.some((h) => h.id === borrado.switchedToHouseholdId));
+await expectError(
+  "getState del grupo borrado se rechaza",
+  () => call("getState", { householdId: borrarHouseId }, luciaToken),
+  "No tienes acceso",
+);
+await expectError(
+  "el chat del grupo borrado ya no se puede leer",
+  () => call("getChatMessages", { householdId: borrarHouseId }, luciaToken),
+  "No tienes acceso",
+);
+const luciaSeedState2 = await call("getState", { householdId: luciaSeedId }, luciaToken);
+check("el producto del otro grupo sigue tras el borrado", luciaSeedState2.products.some((p) => p.id === prodQueda.id));
+// No se puede borrar el único grupo que tienes (cuenta «Cambio», con
+// un solo grupo; el borrado falla antes de tocar nada).
+const cambioStateFinal = await call("getState", {}, loginCambio2.sessionToken);
+await expectError(
+  "no se puede borrar el único grupo",
+  () => call("deleteHousehold", { id: cambioStateFinal.household.id }, loginCambio2.sessionToken),
+  "único",
+);
 
 console.log(`\nResultado: ${passed} OK, ${failed} fallos`);
 process.exit(failed ? 1 : 0);
