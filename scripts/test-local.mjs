@@ -102,7 +102,7 @@ eq(health.ok, true, "health.ok");
 eq(health.db, "postgres", "health.db = postgres");
 eq(health.storage, "disk", "health.storage = disk (sin credenciales Supabase)");
 eq(health.actions, 54, "health.actions = 54");
-eq(health.version, "1.0.29", "health.version = 1.0.29 (desde package.json)");
+eq(health.version, "1.0.30", "health.version = 1.0.30 (desde package.json)");
 const healthRes = await fetch(`${BASE}/health`);
 check("cabecera Strict-Transport-Security", (healthRes.headers.get("strict-transport-security") ?? "").startsWith("max-age=31536000"));
 eq(healthRes.headers.get("x-content-type-options"), "nosniff", "cabecera X-Content-Type-Options: nosniff");
@@ -539,10 +539,20 @@ eq(
 );
 
 console.log("== Compra → inventario ==");
-const member = await call(
-  "createMember",
-  { name: "Pablo", color: "#1e6b4f", role: "admin", householdId: miHogarId, accountId: pabloId },
-  pabloToken2,
+// El primer getState ya creó el perfil de Pablo en su grupo (semilla,
+// admin, con su cuenta): crear otro con la misma cuenta chocaría con
+// el único (householdId, accountId) de S-12. Se usa el perfil semilla.
+const member = state0.members[0];
+check("el perfil semilla de Pablo existe", member != null && member.name === "Pablo");
+await expectError(
+  "S-12: crear otro perfil con la misma cuenta en el mismo grupo se rechaza con mensaje claro",
+  () =>
+    call(
+      "createMember",
+      { name: "Pablo 2", role: "admin", householdId: miHogarId, accountId: pabloId },
+      pabloToken2,
+    ),
+  "Ya tienes un perfil",
 );
 const pasta = await call(
   "createProduct",
@@ -749,6 +759,68 @@ await expectError(
     ),
   "no tiene alternativas",
 );
+// Receta vieja (v1.0.36): nombre con la cadena "o" cortada y sin
+// alternativas guardadas. El cliente parte la cadena al vuelo y manda
+// las alternativas con la elección: el servidor las guarda y la
+// elección persiste y manda en "Se necesitan".
+const legacyRecipe = await call(
+  "createRecipe",
+  {
+    name: "Comida 3 - Opción 1 (vieja)",
+    householdId: miHogarId,
+    createdBy: member.id,
+    ingredients: [
+      {
+        name: "Konjac o 40 gr de frijoles o 40 gr de arroz o 40 gr de quinoa o 40 gramos de cous cous o 210 gr de patata,batata o 125",
+        quantity: 100,
+        unit: "g",
+      },
+    ],
+  },
+  pabloToken2,
+);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+const legacyRow = state.recipes.find((r) => r.id === legacyRecipe.id);
+eq(legacyRow.ingredients[0].alternatives.length, 0, "la receta vieja importada no tiene alternativas");
+const legacyAlts = [
+  { name: "Konjac", quantity: 100, unit: "g" },
+  { name: "Frijoles", quantity: 40, unit: "g" },
+  { name: "Arroz", quantity: 40, unit: "g" },
+  { name: "Quinoa", quantity: 40, unit: "g" },
+  { name: "Cous cous", quantity: 40, unit: "g" },
+  { name: "Patata, batata", quantity: 210, unit: "g" },
+];
+await call(
+  "selectIngredientAlternative",
+  {
+    recipeId: legacyRecipe.id,
+    recipeIngredientId: legacyRow.ingredients[0].id,
+    alternativeIndex: 2,
+    alternatives: legacyAlts,
+  },
+  pabloToken2,
+);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+const legacyArroz = state.recipes.find((r) => r.id === legacyRecipe.id).ingredients[0];
+eq(legacyArroz.alternatives.length, 6, "la elección en receta vieja guarda las alternativas del cliente");
+eq(legacyArroz.selectedAlternative, 2, "la elección en receta vieja queda guardada");
+eq(legacyArroz.name, "Arroz", "en receta vieja, al elegir arroz el nombre es Arroz");
+eq(legacyArroz.baseQuantity, 40, "en receta vieja, al elegir arroz «Se necesitan» es 40 g");
+// Con las alternativas ya guardadas, elegir otra no necesita mandarlas.
+await call(
+  "selectIngredientAlternative",
+  {
+    recipeId: legacyRecipe.id,
+    recipeIngredientId: legacyRow.ingredients[0].id,
+    alternativeIndex: 0,
+  },
+  pabloToken2,
+);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+const legacyKonjac = state.recipes.find((r) => r.id === legacyRecipe.id).ingredients[0];
+eq(legacyKonjac.alternatives.length, 6, "las alternativas guardadas no se pierden al elegir otra");
+eq(legacyKonjac.name, "Konjac", "en receta vieja, al elegir konjac el nombre vuelve a Konjac");
+eq(legacyKonjac.baseQuantity, 100, "en receta vieja, al elegir konjac «Se necesitan» es 100 g");
 // updateRecipe conserva las alternativas (editar solo la nota).
 await call("updateRecipe", { id: altRecipe.id, notes: "nota de prueba" }, pabloToken2);
 state = await call("getState", { householdId: miHogarId }, pabloToken2);
@@ -1248,6 +1320,374 @@ check("producto con foto: photoUrl presente", typeof photoUrl === "string" && ph
 await call("deleteProduct", { id: photoProduct.id }, pabloToken2);
 const goneRes = await fetch(photoUrl);
 eq(goneRes.status, 404, "deleteProduct: la foto ya no se sirve (404, blob borrado)");
+
+console.log("== Arreglos de las revisiones de la v1.0.36 ==");
+// S-1: enlaces `javascript:` rechazados al crear recetas y planes;
+// los https: normales siguen funcionando.
+await expectError(
+  "S-1: externalUrl javascript: se rechaza al crear receta",
+  () =>
+    call(
+      "createRecipe",
+      {
+        name: "Receta mala",
+        householdId: miHogarId,
+        createdBy: member.id,
+        externalUrl: "javascript:alert(1)",
+        ingredients: [],
+      },
+      pabloToken2,
+    ),
+  "no son válidos",
+);
+await expectError(
+  "S-1: externalUrl JaVaScRiPt: (mayúsculas mezcladas) se rechaza",
+  () =>
+    call(
+      "createRecipe",
+      {
+        name: "Receta mala 2",
+        householdId: miHogarId,
+        createdBy: member.id,
+        externalUrl: "JaVaScRiPt:alert(1)",
+        ingredients: [],
+      },
+      pabloToken2,
+    ),
+  "no son válidos",
+);
+const httpsRecipe = await call(
+  "createRecipe",
+  {
+    name: "Receta con enlace",
+    householdId: miHogarId,
+    createdBy: member.id,
+    externalUrl: "https://example.com/receta",
+    ingredients: [],
+  },
+  pabloToken2,
+);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+eq(
+  state.recipes.find((r) => r.id === httpsRecipe.id).externalUrl,
+  "https://example.com/receta",
+  "S-1: el enlace https: normal se guarda y se devuelve",
+);
+await expectError(
+  "S-1: videoUrl javascript: se rechaza al planificar",
+  () =>
+    call(
+      "planMeal",
+      {
+        date: "2026-12-22",
+        mealSlot: "desayuno",
+        recipeId: tortilla.id,
+        dishName: "Tortilla",
+        videoUrl: "javascript:alert(1)",
+        participantIds: [member.id],
+        createdBy: member.id,
+        householdId: miHogarId,
+      },
+      pabloToken2,
+    ),
+  "no son válidos",
+);
+// C-A3: idempotencia — reintentar con la misma clave no duplica.
+const idemKey = `test-${stamp}-1`;
+const item1 = await call(
+  "addShoppingItem",
+  {
+    freeName: "Test idempotencia",
+    quantity: 2,
+    unit: "ud",
+    requestedBy: member.id,
+    idempotencyKey: idemKey,
+  },
+  pabloToken2,
+);
+const item2 = await call(
+  "addShoppingItem",
+  {
+    freeName: "Test idempotencia",
+    quantity: 2,
+    unit: "ud",
+    requestedBy: member.id,
+    idempotencyKey: idemKey,
+  },
+  pabloToken2,
+);
+eq(item2.id, item1.id, "C-A3: reintentar añadir devuelve el mismo ítem");
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+const idemItems = state.shoppingItems.filter((s) => s.freeName === "Test idempotencia");
+eq(idemItems.length, 1, "C-A3: no hay dos ítems con el mismo nombre");
+eq(idemItems[0].quantity, 2, "C-A3: la cantidad no se sumó dos veces");
+const idemRecipeKey = `test-${stamp}-2`;
+const rec1 = await call(
+  "createRecipe",
+  {
+    name: "Receta idempotente",
+    householdId: miHogarId,
+    createdBy: member.id,
+    idempotencyKey: idemRecipeKey,
+    ingredients: [],
+  },
+  pabloToken2,
+);
+const rec2 = await call(
+  "createRecipe",
+  {
+    name: "Receta idempotente",
+    householdId: miHogarId,
+    createdBy: member.id,
+    idempotencyKey: idemRecipeKey,
+    ingredients: [],
+  },
+  pabloToken2,
+);
+eq(rec2.id, rec1.id, "C-A3: reintentar crear receta devuelve la misma");
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+eq(
+  state.recipes.filter((r) => r.name === "Receta idempotente").length,
+  1,
+  "C-A3: no hay dos recetas con el mismo nombre",
+);
+// C-A4: borrar una aparición de una serie con foto no borra la foto
+// de las demás apariciones.
+const sopaFoto = await call(
+  "createRecipe",
+  { name: "Sopa foto", householdId: miHogarId, createdBy: member.id, ingredients: [] },
+  pabloToken2,
+);
+await call(
+  "planMeal",
+  {
+    date: "2026-12-22",
+    mealSlot: "desayuno",
+    recipeId: sopaFoto.id,
+    dishName: "Sopa foto",
+    participantIds: [member.id],
+    createdBy: member.id,
+    householdId: miHogarId,
+    photo: { dataBase64: PNG_1X1, mimeType: "image/png" },
+    repeat: { kind: "daily", until: "2026-12-24" },
+  },
+  pabloToken2,
+);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+const serieFoto = state.mealPlans.filter((p) => p.dishName === "Sopa foto");
+eq(serieFoto.length, 3, "C-A4: la serie con foto tiene 3 apariciones");
+check(
+  "C-A4: las 3 apariciones tienen foto",
+  serieFoto.every((p) => typeof p.photoUrl === "string" && p.photoUrl.startsWith(`${BASE}/blobs/`)),
+);
+await call("deleteMealPlan", { id: serieFoto.find((p) => p.date === "2026-12-22").id }, pabloToken2);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+const serieFotoRestante = state.mealPlans.filter((p) => p.dishName === "Sopa foto");
+eq(serieFotoRestante.length, 2, "C-A4: quedan 2 apariciones tras borrar una");
+check(
+  "C-A4: las apariciones que quedan conservan la foto",
+  serieFotoRestante.every((p) => typeof p.photoUrl === "string" && p.photoUrl.startsWith(`${BASE}/blobs/`)),
+);
+// S-2: unirse con el nombre de un perfil admin pre-creado NO da admin.
+const victorAdmin = await call(
+  "createMember",
+  { name: "Víctor", color: "#7c3aed", role: "admin", householdId: miHogarId },
+  pabloToken2,
+);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+const miHogarInvite = state.household.inviteCode;
+const luciaJoinVictor = await call(
+  "joinHousehold",
+  { inviteCode: miHogarInvite, memberName: "Víctor", memberColor: "#2563eb" },
+  luciaToken,
+);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+const luciaVictor = state.members.find((m) => m.id === luciaJoinVictor.memberId);
+eq(luciaVictor.role, "member", "S-2: al unirse con el nombre de un admin se entra como miembro");
+eq(
+  state.members.filter((m) => m.name === "Víctor").length,
+  2,
+  "S-2: el perfil admin pre-creado sigue aparte, sin adoptar",
+);
+check(
+  "S-2: el perfil admin pre-creado sigue siendo admin",
+  state.members.some((m) => m.name === "Víctor" && m.role === "admin" && m.id === victorAdmin.id),
+);
+// C-M2: el primer día que choca no aborta la serie; C-B2: la respuesta
+// trae created/skipped/failed y el repeatUntil efectivo.
+await call(
+  "planMeal",
+  {
+    date: "2026-12-28",
+    mealSlot: "desayuno",
+    recipeId: tortilla.id,
+    dishName: "Tortilla",
+    participantIds: [member.id],
+    createdBy: member.id,
+    householdId: miHogarId,
+  },
+  pabloToken2,
+);
+const seriePrimerChoque = await planMealRepeat("2026-12-28", "desayuno", { kind: "daily", until: "2026-12-30" });
+eq(seriePrimerChoque.created, 2, "C-M2: la serie con choque el primer día crea 29 y 30");
+eq(seriePrimerChoque.skipped, 1, "C-M2: el 28 se salta porque ya estaba planificado");
+eq(seriePrimerChoque.failed, 0, "C-B2: ningún día falló por otro motivo");
+eq(seriePrimerChoque.repeatUntil, "2026-12-30", "C-B2: repeatUntil efectivo es 2026-12-30");
+// C-A2: 0,2 kg contra un stock de 500 g descuenta 200 g, no 0,2 g.
+const arrozTest = await call(
+  "createProduct",
+  {
+    name: "Arroz test",
+    category: "Despensa",
+    section: "food",
+    packageQuantity: 1000,
+    currentQuantity: 500,
+    unit: "g",
+    householdId: miHogarId,
+    memberId: member.id,
+  },
+  pabloToken2,
+);
+const recetaKg = await call(
+  "createRecipe",
+  {
+    name: "Arroz con kg",
+    householdId: miHogarId,
+    createdBy: member.id,
+    ingredients: [{ productId: arrozTest.id, name: "Arroz", quantity: 0.2, unit: "kg" }],
+  },
+  pabloToken2,
+);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+const ingKg = state.recipes.find((r) => r.id === recetaKg.id).ingredients[0];
+eq(ingKg.unit, "g", "C-A2: al guardar, la unidad pasa a ser la del producto (g)");
+eq(ingKg.baseQuantity, 200, "C-A2: 0,2 kg se guardan como 200 g");
+const planKg = await call(
+  "planMeal",
+  {
+    date: "2026-12-29",
+    mealSlot: "almuerzo",
+    recipeId: recetaKg.id,
+    dishName: "Arroz con kg",
+    participantIds: [member.id],
+    createdBy: member.id,
+    householdId: miHogarId,
+  },
+  pabloToken2,
+);
+await call(
+  "markMealPrepared",
+  { mealPlanId: planKg.id, memberId: member.id, deductions: [] },
+  pabloToken2,
+);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+eq(
+  state.products.find((p) => p.id === arrozTest.id).currentQuantity,
+  300,
+  "C-A2: preparar descuenta 200 g (500 − 200 = 300)",
+);
+// S-10: las alternativas inventadas para una receta vieja se rechazan.
+const legacyInventada = await call(
+  "createRecipe",
+  {
+    name: "Receta vieja inventada",
+    householdId: miHogarId,
+    createdBy: member.id,
+    ingredients: [
+      {
+        name: "Konjac o 40 gr de frijoles o 40 gr de arroz",
+        quantity: 100,
+        unit: "g",
+      },
+    ],
+  },
+  pabloToken2,
+);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+const legacyInvRow = state.recipes.find((r) => r.id === legacyInventada.id);
+await expectError(
+  "S-10: alternativas inventadas («Oro», 999999 kg) se rechazan",
+  () =>
+    call(
+      "selectIngredientAlternative",
+      {
+        recipeId: legacyInventada.id,
+        recipeIngredientId: legacyInvRow.ingredients[0].id,
+        alternativeIndex: 0,
+        alternatives: [
+          { name: "Oro", quantity: 999999, unit: "kg" },
+          { name: "Plata", quantity: 1, unit: "g" },
+        ],
+      },
+      pabloToken2,
+    ),
+  "no coinciden",
+);
+// C6 (QA v1.0.36, Fallo 1): al elegir una alternativa, se
+// auto-vincula al producto del grupo con el mismo nombre (el semáforo
+// lo refleja y preparar descuenta). Sin el arreglo, productId quedaba
+// en null y la alternativa elegida salía "Sin registrar".
+const arrozQa = await call(
+  "createProduct",
+  {
+    name: "Arroz QA",
+    category: "Despensa",
+    section: "food",
+    packageQuantity: 1000,
+    currentQuantity: 1000,
+    unit: "g",
+    householdId: miHogarId,
+    memberId: member.id,
+  },
+  pabloToken2,
+);
+const recetaAlt = await call(
+  "createRecipe",
+  {
+    name: "Konjac o arroz QA",
+    householdId: miHogarId,
+    createdBy: member.id,
+    ingredients: [
+      {
+        name: "Konjac",
+        quantity: 100,
+        unit: "g",
+        alternatives: [
+          { name: "Konjac", quantity: 100, unit: "g" },
+          { name: "Arroz QA", quantity: 40, unit: "g" },
+        ],
+        selectedAlternative: 0,
+      },
+    ],
+  },
+  pabloToken2,
+);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+const ingAlt = state.recipes.find((r) => r.id === recetaAlt.id).ingredients[0];
+await call(
+  "selectIngredientAlternative",
+  {
+    recipeId: recetaAlt.id,
+    recipeIngredientId: ingAlt.id,
+    alternativeIndex: 1,
+  },
+  pabloToken2,
+);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+const ingAltDespues = state.recipes.find((r) => r.id === recetaAlt.id).ingredients[0];
+eq(ingAltDespues.name, "Arroz QA", "C6: la alternativa elegida pasa a ser el nombre");
+eq(ingAltDespues.productId, arrozQa.id, "C6: la alternativa elegida se auto-vincula al producto Arroz QA");
+eq(ingAltDespues.baseQuantity, 40, "C6: la cantidad es la de la alternativa elegida (40 g)");
+// S-8: tope de 5 grupos por cuenta (Pablo ya tiene 2: «Mi hogar» y
+// «Casa de la suegra»).
+await call("createHousehold", { name: "Grupo extra 1" }, pabloToken2);
+await call("createHousehold", { name: "Grupo extra 2" }, pabloToken2);
+await call("createHousehold", { name: "Grupo extra 3" }, pabloToken2);
+await expectError(
+  "S-8: el sexto grupo se rechaza",
+  () => call("createHousehold", { name: "Grupo extra 4" }, pabloToken2),
+  "5 grupos",
+);
 
 console.log("== Seguridad: bloqueo por intentos y revocación de sesión ==");
 const emailCarlos = `carlos-${stamp}@test.local`;
