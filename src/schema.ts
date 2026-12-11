@@ -57,6 +57,17 @@ export const accounts = pgTable("accounts", {
   provider: text("provider").notNull().default("password"),
   passwordHash: text("password_hash"),
   passwordSalt: text("password_salt"),
+  // Iteraciones PBKDF2 con las que se calculó el hash (S-4): 120.000
+  // en cuentas viejas, 600.000 en las nuevas; al iniciar sesión con
+  // la contraseña correcta se re-hashea con 600.000.
+  passwordIterations: integer("password_iterations")
+    .notNull()
+    .default(120000),
+  // Sal por cuenta para los códigos de 6 dígitos (S-15): sin sal, el
+  // hash SHA-256 de un código de 6 dígitos se rompe por fuerza bruta
+  // con un volcado de la base. NULL en cuentas viejas (se crea al
+  // emitir el primer código nuevo; los viejos se aceptan como respaldo).
+  codeSalt: text("code_salt"),
   photoBlobKey: text("photo_blob_key"),
   twoFactorEnabled: integer("two_factor_enabled").notNull().default(0),
   // El secreto TOTP NO se puede hashear: para verificar un código hay
@@ -73,7 +84,6 @@ export const accounts = pgTable("accounts", {
   // Caducidad del secreto pendiente de 2FA (15 min desde beginTwoFactorSetup).
   twoFactorPendingExpiresAt: ts("two_factor_pending_expires_at"),
   backupCodes: text("backup_codes"),
-  resetCode: text("reset_code"),
   resetCodeHash: text("reset_code_hash"),
   resetAttempts: integer("reset_attempts").notNull().default(0),
   resetExpiresAt: ts("reset_expires_at"),
@@ -110,6 +120,33 @@ export const authRateLimits = pgTable("auth_rate_limits", {
   lockedUntil: bigint("locked_until", { mode: "number" }),
 });
 
+// Claves de idempotencia (C-A3): un reintento con la misma clave
+// devuelve el resultado original sin aplicar la acción dos veces.
+// `result` es el JSON de la respuesta, o NULL mientras el intento
+// está en curso, o `{"unknown":true}` si se aplicó pero no se pudo
+// guardar el resultado. Una clave por cuenta+acción: el mismo UUID
+// en otra cuenta u otra acción no choca.
+export const idempotencyKeys = pgTable(
+  "idempotency_keys",
+  {
+    id: serial("id").primaryKey(),
+    accountId: integer("account_id")
+      .notNull()
+      .references(() => accounts.id),
+    action: text("action").notNull(),
+    key: text("key").notNull(),
+    result: text("result"),
+    createdAt: tsNotNull("created_at"),
+  },
+  (t) => [
+    uniqueIndex("idempotency_keys_account_action_key_unique").on(
+      t.accountId,
+      t.action,
+      t.key,
+    ),
+  ],
+);
+
 export const households = pgTable("households", {
   id: serial("id").primaryKey(),
   name: text("name").notNull(),
@@ -136,6 +173,14 @@ export const members = pgTable(
   (t) => [
     index("members_household_idx").on(t.householdId),
     index("members_account_idx").on(t.accountId),
+    // Una cuenta, un perfil por grupo (S-12): `joinHousehold` ya es
+    // idempotente por transacción, pero sin el único en base dos
+    // uniones simultáneas podían crear dos perfiles. Los perfiles sin
+    // cuenta (accountId NULL) no chocan entre sí (NULL distintos).
+    uniqueIndex("members_household_account_unique").on(
+      t.householdId,
+      t.accountId,
+    ),
   ],
 );
 
@@ -326,7 +371,16 @@ export const memberPortions = pgTable(
       .references(() => members.id),
     quantity: doublePrecision("quantity").notNull(),
   },
-  (t) => [index("member_portions_recipe_idx").on(t.recipeId)],
+  (t) => [
+    index("member_portions_recipe_idx").on(t.recipeId),
+    // Una cantidad personal por miembro e ingrediente (C-M5): sin el
+    // único, un doble toque creaba dos filas y la cantidad efectiva
+    // era indeterminada.
+    uniqueIndex("member_portions_ingredient_member_unique").on(
+      t.recipeIngredientId,
+      t.memberId,
+    ),
+  ],
 );
 
 export const mealPlans = pgTable(
@@ -383,7 +437,15 @@ export const mealParticipants = pgTable(
       .notNull()
       .references(() => members.id),
   },
-  (t) => [index("meal_participants_plan_idx").on(t.mealPlanId)],
+  (t) => [
+    index("meal_participants_plan_idx").on(t.mealPlanId),
+    // Un miembro, una fila por comida (C-M5): sin el único, dos toques
+    // rápidos creaban dos filas y al desapuntarse quedaba una.
+    uniqueIndex("meal_participants_plan_member_unique").on(
+      t.mealPlanId,
+      t.memberId,
+    ),
+  ],
 );
 
 export const mealProposals = pgTable(
@@ -414,7 +476,14 @@ export const proposalVotes = pgTable(
       .notNull()
       .references(() => members.id),
   },
-  (t) => [index("proposal_votes_proposal_idx").on(t.proposalId)],
+  (t) => [
+    index("proposal_votes_proposal_idx").on(t.proposalId),
+    // Un voto por miembro y propuesta (C-M5).
+    uniqueIndex("proposal_votes_proposal_member_unique").on(
+      t.proposalId,
+      t.memberId,
+    ),
+  ],
 );
 
 // Comentarios en las propuestas del planificador (v1.0.34): cualquiera
