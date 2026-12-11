@@ -102,7 +102,7 @@ eq(health.ok, true, "health.ok");
 eq(health.db, "postgres", "health.db = postgres");
 eq(health.storage, "disk", "health.storage = disk (sin credenciales Supabase)");
 eq(health.actions, 55, "health.actions = 55");
-eq(health.version, "1.0.31", "health.version = 1.0.31 (desde package.json)");
+eq(health.version, "1.0.32", "health.version = 1.0.32 (desde package.json)");
 const healthRes = await fetch(`${BASE}/health`);
 check("cabecera Strict-Transport-Security", (healthRes.headers.get("strict-transport-security") ?? "").startsWith("max-age=31536000"));
 eq(healthRes.headers.get("x-content-type-options"), "nosniff", "cabecera X-Content-Type-Options: nosniff");
@@ -888,6 +888,25 @@ state = await call("getState", { householdId: miHogarId }, pabloToken2);
 const altRow2 = state.recipes.find((r) => r.id === altRecipe.id);
 eq(altRow2.ingredients[0].alternatives.length, 8, "updateRecipe conserva las 8 alternativas");
 eq(altRow2.ingredients[0].selectedAlternative, 5, "updateRecipe conserva la elección (patata)");
+
+// Nombre largo de ingrediente (I-4, v1.0.40): antes el servidor lo
+// cortaba a 120 caracteres y el salmorejo de Comida 3 - Opción 8 quedaba
+// a mitad de frase. Ahora el límite es 200 y se guarda entero.
+const salmorejoName = "Salmorejo (plato mediano o tazón) (con 60 gr de pan) (60 gr de arroz días de entreno,310 gr de patata o 200 gr de ñoquis)";
+check("I-4: el nombre largo supera los 120 caracteres viejos", salmorejoName.length > 120, `longitud ${salmorejoName.length}`);
+const salmorejoRecipe = await call(
+  "createRecipe",
+  {
+    name: "Comida 3 - Opción 8 (prueba I-4)",
+    householdId: miHogarId,
+    createdBy: member.id,
+    ingredients: [{ name: salmorejoName, quantity: 1, unit: "unidades" }],
+  },
+  pabloToken2,
+);
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+const salmorejoRow = state.recipes.find((r) => r.id === salmorejoRecipe.id);
+eq(salmorejoRow.ingredients[0].name, salmorejoName, "I-4: el nombre largo se guarda entero (sin cortar)");
 
 console.log("== Repetir una comida planificada (v1.0.34) ==");
 const tortilla = await call(
@@ -1862,6 +1881,25 @@ check(
   "el grupo huérfano borrado no aparece en listHouseholds",
   !nuevoHouseholds.households.some((h) => h.id === huerfanoHid),
 );
+
+console.log("== Una cuenta nueva queda con UN grupo y SU miembro (1.0.40) ==");
+// Antes, una cuenta nueva reclamaba los grupos huérfanos vacíos y se
+// quedaba sin miembro (la suite solo pasaba en base limpia con parche
+// de siembra). Ahora getState le crea UN grupo propio con SU miembro.
+// Se reutilizan dos cuentas ya registradas en la suite (el límite S-3
+// es de 10 registros por IP): "Nuevo" y "Cambio". El caso del grupo
+// semilla vacío lo cubre el primer getState de la suite en base limpia:
+// state0 ya exige members[0].
+const stateNuevo2 = await call("getState", {}, regNuevo.sessionToken);
+eq(stateNuevo2.members.length, 1, "la cuenta nueva tiene exactamente 1 miembro");
+eq(stateNuevo2.members[0].name, "Nuevo", "el miembro es el suyo");
+eq(stateNuevo2.members[0].linked, true, "el miembro está vinculado a su cuenta");
+const listNuevo2 = await call("listHouseholds", {}, regNuevo.sessionToken);
+eq(listNuevo2.households.length, 1, "la cuenta nueva ve exactamente 1 grupo");
+const stateCambio2 = await call("getState", {}, loginCambio2.sessionToken);
+eq(stateCambio2.members.length, 1, "otra cuenta nueva también tiene 1 miembro suyo");
+eq(stateCambio2.members[0].name, "Cambio", "el miembro de la otra cuenta es el suyo");
+check("dos cuentas nuevas quedan en grupos distintos", stateCambio2.household.id !== stateNuevo2.household.id);
 
 console.log(`\nResultado: ${passed} OK, ${failed} fallos`);
 process.exit(failed ? 1 : 0);
