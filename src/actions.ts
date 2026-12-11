@@ -77,7 +77,8 @@
 // rol admin, cambiar roles o borrar miembros (ver `assertHouseholdAdmin`);
 // `updateRecipe`/`createRecipe`/`setPortion` comprueban que cada
 // ingrediente/producto pertenezca al grupo y a la receta editada (anti-IDOR);
-// solo se reclama un grupo semilla VACÍO y `deleteAccount` borra los grupos
+// ningún grupo huérfano se reclama desde 1.0.32 (antes, solo uno vacío;
+// ver `accessibleHouseholdIds`) y `deleteAccount` borra los grupos
 // que quedan sin miembros con todos sus datos; el secreto TOTP se cifra con
 // AES-GCM (`TOTP_ENCRYPTION_KEY`) y cada código solo vale una vez (contador
 // anti-replay); `changePassword` revoca las sesiones de otros dispositivos
@@ -86,6 +87,18 @@
 // bytes (JPEG/PNG/WebP, máx. 8 MB); el miembro con el que se actúa se valida
 // (propio o admin actuando como otro); `adjustStock` es atómico con bloqueo
 // de fila y `markMealPrepared` limita cada deducción al stock actual.
+//
+// Revisión 2026-12-11 (servidor 1.0.32, v1.0.40): se elimina el reclamo
+// de grupos huérfanos en `accessibleHouseholdIds` (ver ahí): una cuenta
+// nueva ya no hereda grupos vacíos sin dueño, así que siempre queda con
+// UN grupo propio y SU miembro (lo crea `getState` cuando no tiene
+// ninguno); esto arregla los "Mi hogar" duplicados y que la primera
+// cuenta quedara sin miembro en base limpia (la suite pasaba solo con
+// parche de siembra). `householdHasData` se elimina (quedaba sin uso).
+// Los nombres de ingrediente y alternativa de receta pasan de max(120)
+// a max(200) (I-4: el salmorejo de Comida 3 - Opción 8 se cortaba a
+// mitad de frase); la columna es `text` sin límite, no hace falta
+// migración. Sin cambios en el número de acciones (55).
 //
 // Revisión 2026-12-10 (PATCH-6, chat abajo con aviso + planificador,
 // v1.0.33): migración 0006_chat_reads con la tabla `chat_reads` y dos
@@ -186,7 +199,7 @@ const imageInput = z.object({
 });
 
 const unitField = z.string().trim().min(1).max(20);
-const nameField = z.string().trim().min(1).max(120);
+const nameField = z.string().trim().min(1).max(200);
 const optText = (max: number) =>
   z
     .string()
@@ -322,7 +335,7 @@ const movementOut = z.object({
 });
 
 const recipeAlternativeSchema = z.object({
-  name: z.string().trim().min(1).max(120),
+  name: z.string().trim().min(1).max(200),
   quantity: z.number().positive().max(1_000_000),
   unit: unitField,
   note: z.string().trim().min(1).max(300).nullable().optional(),
@@ -332,7 +345,7 @@ type RecipeAlternative = z.infer<typeof recipeAlternativeSchema>;
 /** Ingrediente al crear o editar una receta (sin id; updateRecipe añade `id`). */
 const recipeIngredientInputBase = z.object({
   productId: z.number().int().positive().nullable().optional(),
-  name: z.string().trim().min(1).max(120),
+  name: z.string().trim().min(1).max(200),
   quantity: z.number().positive().max(1_000_000),
   unit: unitField,
   alternatives: z.array(recipeAlternativeSchema).max(12).optional(),
@@ -1061,110 +1074,16 @@ async function accessibleHouseholdIds(
   const ids = new Set<number>();
   for (const m of mem) if (m.hid != null) ids.add(m.hid);
   for (const h of created) ids.add(h.id);
-  if (ids.size === 0) {
-    // Solo se reclama un grupo semilla VACÍO (sin miembros, productos,
-    // recetas, planes, compras ni actividad): un grupo huérfano CON datos
-    // nunca se entrega a otra cuenta (sus datos no son de quien llega).
-    // Las categorías no cuentan: el grupo semilla las trae (13) y sigue
-    // vacío. La reclamación va en transacción con FOR UPDATE para que
-    // dos cuentas nuevas no reclamen el mismo grupo a la vez.
-    await db.transaction(async (tx) => {
-      const unclaimed = await tx
-        .select()
-        .from(schema.households)
-        .where(isNull(schema.households.createdByAccountId))
-        .for("update");
-      for (const h of unclaimed) {
-        if (await householdHasData(tx, h.id)) continue;
-        await tx
-          .update(schema.households)
-          .set({ createdByAccountId: account.id })
-          .where(eq(schema.households.id, h.id));
-        ids.add(h.id);
-      }
-    });
-  }
+  // 1.0.32: ningún grupo huérfano se reclama. Antes, una cuenta sin
+  // grupo heredaba TODOS los grupos huérfanos vacíos (createdByAccountId
+  // NULL sin datos): eso creaba los "Mi hogar" duplicados y dejaba a la
+  // cuenta nueva sin miembro, porque el grupo reclamado no tenía un
+  // perfil suyo (la suite solo pasaba en base limpia sembrando el
+  // perfil por SQL). Ahora `getState` crea un grupo nuevo con su
+  // miembro cuando `accessibleIds` está vacío, así que una cuenta nueva
+  // siempre queda con UN grupo y SU miembro. El grupo semilla vacío de
+  // `ensureHouseholds` queda sin reclamar: no lo ve ninguna cuenta.
   return [...ids];
-}
-
-/** ¿Tiene un grupo algún dato (miembros, productos, recetas, planes,
- * compras, movimientos o actividad)? Las categorías no cuentan (ver
- * accessibleHouseholdIds). Acepta `db` o una transacción `tx`. */
-async function householdHasData(
-  dbOrTx: Db | Tx,
-  hid: number,
-): Promise<boolean> {
-  // S-11: antes no se miraban el chat, las propuestas, los comentarios
-  // ni las valoraciones: un grupo con solo chat o propuestas se
-  // consideraba vacío (y se podía reclamar o borrar como semilla).
-  const checks = [
-    dbOrTx
-      .select({ id: schema.members.id })
-      .from(schema.members)
-      .where(eq(schema.members.householdId, hid))
-      .limit(1),
-    dbOrTx
-      .select({ id: schema.products.id })
-      .from(schema.products)
-      .where(eq(schema.products.householdId, hid))
-      .limit(1),
-    dbOrTx
-      .select({ id: schema.recipes.id })
-      .from(schema.recipes)
-      .where(eq(schema.recipes.householdId, hid))
-      .limit(1),
-    dbOrTx
-      .select({ id: schema.mealPlans.id })
-      .from(schema.mealPlans)
-      .where(eq(schema.mealPlans.householdId, hid))
-      .limit(1),
-    dbOrTx
-      .select({ id: schema.shoppingItems.id })
-      .from(schema.shoppingItems)
-      .where(eq(schema.shoppingItems.householdId, hid))
-      .limit(1),
-    dbOrTx
-      .select({ id: schema.purchases.id })
-      .from(schema.purchases)
-      .where(eq(schema.purchases.householdId, hid))
-      .limit(1),
-    dbOrTx
-      .select({ id: schema.stockMovements.id })
-      .from(schema.stockMovements)
-      .where(eq(schema.stockMovements.householdId, hid))
-      .limit(1),
-    dbOrTx
-      .select({ id: schema.activityLog.id })
-      .from(schema.activityLog)
-      .where(eq(schema.activityLog.householdId, hid))
-      .limit(1),
-    dbOrTx
-      .select({ id: schema.chatMessages.id })
-      .from(schema.chatMessages)
-      .where(eq(schema.chatMessages.householdId, hid))
-      .limit(1),
-    dbOrTx
-      .select({ id: schema.mealProposals.id })
-      .from(schema.mealProposals)
-      .where(eq(schema.mealProposals.householdId, hid))
-      .limit(1),
-    dbOrTx
-      .select({ id: schema.proposalComments.id })
-      .from(schema.proposalComments)
-      .where(
-        sql`${schema.proposalComments.proposalId} IN (SELECT ${schema.mealProposals.id} FROM ${schema.mealProposals} WHERE ${schema.mealProposals.householdId} = ${hid})`,
-      )
-      .limit(1),
-    dbOrTx
-      .select({ id: schema.productRatings.id })
-      .from(schema.productRatings)
-      .where(
-        sql`${schema.productRatings.productId} IN (SELECT ${schema.products.id} FROM ${schema.products} WHERE ${schema.products.householdId} = ${hid})`,
-      )
-      .limit(1),
-  ];
-  const results = await Promise.all(checks);
-  return results.some((rows) => rows.length > 0);
 }
 
 /** Borra un grupo entero con todos sus datos (para grupos huérfanos al
