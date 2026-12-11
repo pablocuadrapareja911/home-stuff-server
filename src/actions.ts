@@ -3,12 +3,31 @@
 // La IA solo analiza y extrae datos para revisar; nunca modifica el
 // inventario por su cuenta.
 //
-// COPIA INDEPENDIENTE (servidor alojado, 2026-12-09): este archivo es una
-// copia literal de `server/src/actions.ts` del artefacto de Muse
-// "Home Stuff", salvo DOS cambios documentados abajo (PATCH-1 y PATCH-2).
-// Toda la lógica de negocio, sesiones, rate-limit y control de pertenencia
-// al grupo está tal cual. Si el artefacto cambia, hay que portar el cambio
-// aquí a mano.
+// COPIA INDEPENDIENTE (servidor alojado, 2026-12-09): este archivo
+// empezó como copia de `server/src/actions.ts` del artefacto de Muse
+// "Home Stuff", adaptada a Postgres con los PATCH documentados abajo
+// (PATCH-1 a PATCH-7). Ya NO es una copia literal: la lógica de negocio
+// es la misma, pero el servidor alojado lleva cambios propios
+// (idempotencia, límites por IP, topes de creación, PBKDF2 a 600.000,
+// etc.) que el artefacto todavía no tiene. Si el artefacto cambia, hay
+// que portar el cambio aquí a mano, y viceversa.
+//
+// Correspondencia de migraciones (A-M3): la numeración NO coincide
+// entre artefacto (SQLite) y Supabase (Postgres); citar siempre por
+// nombre, no por número:
+//   artefacto 0001_initial + 0002_home_stuff_schema +
+//     0003_add_households_groups + 0004_add_accounts_auth +
+//     0005_server_sessions_and_security_hardening
+//       → Supabase 0001_postgres_init (+ 0002_regenerate_seed_invite_code,
+//         0003_sessions_expires_idx, 0004_totp_hardening)
+//   artefacto 0006_chat → Supabase 0005_chat
+//   artefacto 0007_chat_reads → Supabase 0006_chat_reads
+//   artefacto 0008_meal_plans_unique → Supabase 0007_meal_plans_unique
+//   artefacto 0009_recipe_alternatives_proposals_repeat
+//       → Supabase 0008_recipe_alternatives +
+//         0009_proposal_comments + 0010_meal_plans_repeat
+//   Supabase 0011_review_fixes_v1036 → artefacto 0010 (pendiente de
+//     portar al artefacto junto con el resto de PATCH-7).
 //
 // PATCH-1 — Envío del código de recuperación por email: en
 // `requestPasswordReset`, tras guardar el hash del código, se llama al hook
@@ -87,6 +106,30 @@
 // autor o un admin; un mensaje por segundo por cuenta (mismo rate-limit
 // atómico). Al borrar un miembro se borran sus mensajes y al borrar un
 // grupo, todos sus mensajes (ver deleteMember y deleteHouseholdContents).
+//
+// Revisión 2026-12-11 (PATCH-7, arreglos de las revisiones de la
+// v1.0.36, servidor 1.0.30, 54 acciones): S-1 (solo enlaces https: en
+// zod + migración 0011 que anula los no-https guardados), S-2 (al
+// unirse solo se adoptan perfiles `member`), S-3/S-B6 (límites por IP
+// en login/registro/recuperación + límite global en server.ts),
+// S-4 (PBKDF2 a 600.000 con re-hash al iniciar sesión y comparación
+// en tiempo constante), S-7 (el 2FA no se activa sin
+// TOTP_ENCRYPTION_KEY), S-8/S-B12 (topes: 5 grupos por cuenta, 20
+// miembros, 1.000 productos/recetas, 500 ítems de compra por grupo),
+// S-10 (las alternativas de recetas viejas se validan contra el nombre
+// guardado), S-11 (householdHasData mira también chat/propuestas/
+// comentarios/valoraciones), S-12/C-M5 (índices únicos + upserts),
+// S-15 (sal por cuenta en los códigos de 6 dígitos), C-A1/C-A2 (cantidades
+// por ingrediente y unidad del producto al preparar), C-A3 (idempotencia
+// en addShoppingItem y createRecipe), C-A4 (la foto de una serie solo se
+// borra cuando nadie la referencia), C-M2/C-M3/C-B2 (la repetición salta
+// el día que choca, cada aparición en su transacción, respuesta con
+// created/skipped/failed/repeatUntil), C-M4 (logActivity best-effort),
+// C-M7 (el recorte por achicar el envase deja movimiento), A-A4/P-H1/
+// P-H6/P-H7 (getState con ventana de fechas, topes de 1.000 y conteos
+// en SQL), P-H3 (markMealPrepared pide los productos una vez), P-H5
+// (participantes en una consulta), P-H12 (fotos del chat en paralelo).
+// Migración 0011_review_fixes_v1036 (ver drizzle/).
 
 import {
   defineAction,
@@ -94,7 +137,8 @@ import {
   type ActionsModule,
   type Ctx,
 } from "@hatch/space-sdk";
-import { and, desc, eq, gt, inArray, isNotNull, isNull, lt, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, sql } from "drizzle-orm";
+import { timingSafeEqual } from "node:crypto";
 import * as schema from "./schema";
 
 type Db = ReturnType<Ctx["db"]>;
@@ -148,6 +192,24 @@ const optText = (max: number) =>
     .string()
     .trim()
     .max(max)
+    .transform((v) => (v === "" ? null : v))
+    .nullable()
+    .optional();
+
+// Enlaces (S-1 = S-A1, XSS almacenado): solo http:// o https://. Un
+// `javascript:` guardado en externalUrl/videoUrl se ejecutaba al pulsar
+// el enlace y robaba el token de sesión de quien lo abriera. El esquema
+// se comprueba aquí (servidor) y al pintar (cliente, `safeUrl`): un
+// valor viejo que no cumpla se anula con la migración 0011.
+const optHttpsUrl = (max: number) =>
+  z
+    .string()
+    .trim()
+    .max(max)
+    .refine(
+      (v) => v === "" || /^https?:\/\//i.test(v),
+      "El enlace tiene que empezar por http:// o https://",
+    )
     .transform((v) => (v === "" ? null : v))
     .nullable()
     .optional();
@@ -402,19 +464,56 @@ function parseAlternatives(raw: string | null): RecipeAlternative[] {
 }
 
 /**
+ * Conversión entre unidades de peso/volumen (C-A2, red de seguridad
+ * para datos viejos): gramos <-> kilos y mililitros <-> litros. Las
+ * demás unidades ("ud", "cucharadas"…) no se pueden convertir: se
+ * devuelve null y quien llama usa la cantidad tal cual (comportamiento
+ * de antes). Desde la v1.0.36, al guardar un ingrediente vinculado la
+ * unidad se fuerza a la del producto, así que los datos nuevos no
+ * llegan con unidades distintas; esto solo protege recetas viejas.
+ */
+function convertQty(
+  qty: number,
+  fromUnit: string,
+  toUnit: string,
+): number | null {
+  const from = fromUnit.trim().toLowerCase();
+  const to = toUnit.trim().toLowerCase();
+  if (from === to) return qty;
+  const toGrams: Record<string, number> = { g: 1, kg: 1000, mg: 0.001 };
+  const toMl: Record<string, number> = { ml: 1, l: 1000, cl: 10 };
+  if (from in toGrams && to in toGrams)
+    return (qty * toGrams[from]!) / toGrams[to]!;
+  if (from in toMl && to in toMl) return (qty * toMl[from]!) / toMl[to]!;
+  return null;
+}
+
+/**
  * Ingrediente que llega del cliente (crear o editar receta). Si trae
  * alternativas, el nombre, la cantidad y la unidad guardados son los
  * de la elegida (selectedAlternative, por defecto la primera); si no
  * trae, como siempre. Devuelve lo que se guarda en la fila.
+ *
+ * C-A2: si el ingrediente está vinculado a un producto, la unidad
+ * guardada es SIEMPRE la del producto (`productUnit`): el formulario
+ * la fijaba al vincular, pero el usuario podía cambiarla después a
+ * kg/l/unidades y el servidor lo aceptaba, así que al preparar se
+ * descontaba 0,2 g en vez de 200 g. Sin `productUnit` (llamadas
+ * antiguas) se guarda la unidad que manda el cliente.
  */
-function resolveIngredientInput(i: {
-  productId?: number | null;
-  name: string;
-  quantity: number;
-  unit: string;
-  alternatives?: RecipeAlternative[];
-  selectedAlternative?: number;
-}): {
+function resolveIngredientInput(
+  i: {
+    productId?: number | null;
+    name: string;
+    quantity: number;
+    unit: string;
+    alternatives?: RecipeAlternative[];
+    selectedAlternative?: number;
+  },
+  // Unidad del producto vinculado (si lo hay): la unidad guardada es
+  // siempre esa (ver convertQty). Sin producto, la del cliente.
+  productUnit?: string | null,
+): {
   productId: number | null;
   name: string;
   quantity: number;
@@ -422,13 +521,34 @@ function resolveIngredientInput(i: {
   alternativesJson: string | null;
   selectedAlternative: number;
 } {
+  // Unidad final y cantidad convertida a ella (C-A2): si el
+  // ingrediente viene en otra unidad convertible (g<->kg, ml<->l),
+  // la cantidad se convierte para que siga significando lo mismo.
+  // "unidades" no se convierte (es un recuento, como acepta el
+  // importador); si no se puede convertir ni es "unidades", el
+  // vínculo no tiene sentido y se rechaza con un mensaje claro.
+  const forceUnit = (
+    qty: number,
+    unit: string,
+  ): { quantity: number; unit: string } => {
+    if (!productUnit || productUnit === unit) return { quantity: qty, unit };
+    if (unit.trim().toLowerCase() === "unidades")
+      return { quantity: qty, unit };
+    const converted = convertQty(qty, unit, productUnit);
+    if (converted == null)
+      throw new Error(
+        `La unidad del ingrediente (${unit}) no coincide con la del producto vinculado (${productUnit}). Desvincula el producto o cambia la unidad.`,
+      );
+    return { quantity: converted, unit: productUnit };
+  };
   const alts = i.alternatives ?? [];
   if (alts.length === 0) {
+    const forced = forceUnit(i.quantity, i.unit);
     return {
       productId: i.productId ?? null,
       name: i.name,
-      quantity: i.quantity,
-      unit: i.unit,
+      quantity: forced.quantity,
+      unit: forced.unit,
       alternativesJson: null,
       selectedAlternative: 0,
     };
@@ -438,11 +558,12 @@ function resolveIngredientInput(i: {
     throw new Error("La alternativa elegida no existe.");
   const chosen = alts[idx];
   if (!chosen) throw new Error("La alternativa elegida no existe.");
+  const forced = forceUnit(chosen.quantity, chosen.unit);
   return {
     productId: i.productId ?? null,
     name: chosen.name,
-    quantity: chosen.quantity,
-    unit: chosen.unit,
+    quantity: forced.quantity,
+    unit: forced.unit,
     alternativesJson: JSON.stringify(alts),
     selectedAlternative: idx,
   };
@@ -461,9 +582,11 @@ type RepeatRule = z.infer<typeof repeatRuleSchema>;
 /**
  * Fechas (YYYY-MM-DD) de una repetición: el primer día siempre, y
  * luego los días que tocan según la regla hasta `until` incluido.
- * Como mucho 4 semanas (28 días) desde el primer día y 31 apariciones:
- * si `until` pasa de ahí, se recorta. Días civiles en UTC para no
- * depender de la zona horaria del servidor.
+ * Como mucho 4 semanas (28 días) desde el primer día: si `until`
+ * pasa de ahí, se recorta. Nunca salen más de 29 fechas (una por
+ * día); el tope de 31 del bucle es solo una red de seguridad.
+ * Días civiles en UTC para no depender de la zona horaria del
+ * servidor.
  */
 function repeatOccurrences(
   start: string,
@@ -518,24 +641,42 @@ const DEFAULT_CATEGORIES: { name: string; section: "food" | "home" }[] = [
 ];
 
 // ---------- Autenticación: contraseñas (PBKDF2), TOTP y cuentas ----------
+// OWASP (2023) recomienda 600.000 iteraciones para PBKDF2-HMAC-SHA256
+// (S-4; antes 120.000). Cada cuenta guarda sus iteraciones
+// (`accounts.passwordIterations`): las viejas (120.000) se re-hashean
+// con 600.000 al iniciar sesión con la contraseña correcta, sin romper
+// ninguna cuenta existente.
+const PASSWORD_ITERATIONS = 600_000;
+const LEGACY_PASSWORD_ITERATIONS = 120_000;
+
+/** Comparación en tiempo constante (S-4): `===` sobre hashes filtra
+ * por tiempo cuánto coincide el principio. Los hashes válidos miden
+ * siempre lo mismo; si la longitud difiere, es un dato corrupto. */
+function timingSafeEqualText(a: string, b: string): boolean {
+  const ab = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  if (ab.length !== bb.length) return false;
+  return timingSafeEqual(ab, bb);
+}
+
 function bytesToBase64(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString("base64");
 }
 function base64ToBytes(b64: string): Uint8Array {
   return new Uint8Array(Buffer.from(b64, "base64"));
 }
-async function hashPassword(password: string, saltB64?: string): Promise<{ hash: string; salt: string }> {
+async function hashPassword(password: string, saltB64?: string, iterations: number = PASSWORD_ITERATIONS): Promise<{ hash: string; salt: string }> {
   const salt = saltB64 ? base64ToBytes(saltB64) : crypto.getRandomValues(new Uint8Array(16));
   const keyMaterial = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
   // Se pasa la vista Uint8Array, no salt.buffer: Buffer.from() puede
   // devolver una vista sobre un pool mayor y .buffer incluiría bytes
   // ajenos a la sal (en Bun hoy es exacto, pero no está garantizado).
-  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", salt: salt as unknown as ArrayBuffer, iterations: 120000, hash: "SHA-256" }, keyMaterial, 256);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", salt: salt as unknown as ArrayBuffer, iterations, hash: "SHA-256" }, keyMaterial, 256);
   return { hash: bytesToBase64(new Uint8Array(bits)), salt: bytesToBase64(salt) };
 }
-async function verifyPassword(password: string, hash: string, salt: string): Promise<boolean> {
-  const computed = await hashPassword(password, salt);
-  return computed.hash === hash;
+async function verifyPassword(password: string, hash: string, salt: string, iterations: number = LEGACY_PASSWORD_ITERATIONS): Promise<boolean> {
+  const computed = await hashPassword(password, salt, iterations);
+  return timingSafeEqualText(computed.hash, hash);
 }
 const BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 function base32Encode(bytes: Uint8Array): string {
@@ -655,7 +796,7 @@ async function requireCurrentPassword(
   if (!acc.passwordHash || !acc.passwordSalt) return;
   if (
     !supplied ||
-    !(await verifyPassword(supplied, acc.passwordHash, acc.passwordSalt))
+    !(await verifyPassword(supplied, acc.passwordHash, acc.passwordSalt, acc.passwordIterations ?? LEGACY_PASSWORD_ITERATIONS))
   ) {
     throw new Error("Confirma con tu contraseña actual.");
   }
@@ -667,18 +808,79 @@ async function findAccountByEmail(db: Db, email: string) {
   const rows = await db.select().from(schema.accounts).where(eq(schema.accounts.email, email.trim().toLowerCase())).limit(1);
   return rows[0] ?? null;
 }
-/** Hash de un código de respaldo 2FA (SHA-256 de `${accountId}:${código}`),
- * igual que el código de recuperación: en la base solo vive el hash,
- * nunca el código en claro. Se compara con el hash guardado, como una
- * contraseña. El secreto TOTP, en cambio, NO se puede hashear: para
- * verificar un código TOTP hay que poder recalcularlo con el secreto en
- * cada inicio de sesión (es un secreto simétrico, no una contraseña: el
- * servidor necesita el valor original, no solo comprobar igualdad con
- * un hash). Por eso el secreto se guarda tal cual, solo en el servidor,
+/** Hash de un código de respaldo 2FA o de recuperación (SHA-256, ver
+ * hashSixDigitCode). En la base solo vive el hash, nunca el código en
+ * claro. Se compara con el hash guardado, como una contraseña. El
+ * secreto TOTP, en cambio, NO se puede hashear: para verificar un
+ * código TOTP hay que poder recalcularlo con el secreto en cada inicio
+ * de sesión (es un secreto simétrico, no una contraseña: el servidor
+ * necesita el valor original, no solo comprobar igualdad con un
+ * hash). Por eso el secreto se guarda tal cual, solo en el servidor,
  * y nunca se envía al cliente salvo durante la configuración inicial
  * (beginTwoFactorSetup). */
-async function hashBackupCode(accountId: number, code: string): Promise<string> {
-  return sha256Hex(`${accountId}:${code.trim().toUpperCase()}`);
+async function hashBackupCode(accountId: number, code: string, codeSalt: string | null): Promise<string> {
+  return hashSixDigitCode(accountId, codeSalt, code);
+}
+
+/** Sal por cuenta para los códigos de 6 dígitos (S-15): sin sal, el
+ * hash SHA-256 de un código de 6 dígitos se rompe por fuerza bruta
+ * en segundos con un volcado de la base (solo 1.000.000 valores).
+ * La sal se crea al emitir el primer código nuevo y se guarda en la
+ * cuenta (`accounts.codeSalt`). */
+async function ensureCodeSalt(
+  db: Db,
+  acc: { id: number; codeSalt: string | null },
+): Promise<string> {
+  if (acc.codeSalt) return acc.codeSalt;
+  const salt = bytesToBase64(crypto.getRandomValues(new Uint8Array(16)));
+  await db
+    .update(schema.accounts)
+    .set({ codeSalt: salt })
+    .where(eq(schema.accounts.id, acc.id));
+  return salt;
+}
+
+/** Hash de un código de 6 dígitos (recuperación o respaldo): con sal,
+ * `SHA-256(id:sal:código)`; sin sal (cuentas viejas), el formato
+ * antiguo `SHA-256(id:código)`, solo como respaldo al verificar. */
+async function hashSixDigitCode(
+  accountId: number,
+  codeSalt: string | null,
+  code: string,
+): Promise<string> {
+  const clean = code.trim().toUpperCase();
+  return codeSalt
+    ? sha256Hex(`${accountId}:${codeSalt}:${clean}`)
+    : sha256Hex(`${accountId}:${clean}`);
+}
+
+/** ¿Coincide el código con el hash guardado? Prueba primero con la
+ * sal de la cuenta y luego con el formato antiguo sin sal, para no
+ * invalidar los códigos de respaldo ya generados antes de la sal
+ * (S-15). La comparación es en tiempo constante (S-4). */
+async function sixDigitCodeMatches(
+  accountId: number,
+  codeSalt: string | null,
+  code: string,
+  storedHash: string,
+): Promise<boolean> {
+  if (
+    timingSafeEqualText(
+      await hashSixDigitCode(accountId, codeSalt, code),
+      storedHash,
+    )
+  )
+    return true;
+  if (codeSalt != null) {
+    if (
+      timingSafeEqualText(
+        await hashSixDigitCode(accountId, null, code),
+        storedHash,
+      )
+    )
+      return true;
+  }
+  return false;
 }
 
 async function checkTwoFactor(db: Db, account: typeof schema.accounts.$inferSelect, code: string | undefined): Promise<boolean> {
@@ -728,8 +930,18 @@ async function checkTwoFactor(db: Db, account: typeof schema.accounts.$inferSele
   // se quita. Dos inicios de sesión simultáneos con el mismo código: el
   // segundo espera al bloqueo, relee la fila y ya no encuentra el hash,
   // así que se rechaza. Leer-quitar-guardar sin transacción permitiría
-  // usar el mismo código dos veces a la vez.
-  const hash = await hashBackupCode(account.id, clean);
+  // usar el mismo código dos veces a la vez. Se prueban los dos
+  // formatos (con sal y el antiguo sin sal, S-15) y la comparación es
+  // en tiempo constante (S-4), no `indexOf`.
+  const saltedHash = await hashSixDigitCode(
+    account.id,
+    account.codeSalt,
+    clean,
+  );
+  const legacyHash =
+    account.codeSalt != null
+      ? await hashSixDigitCode(account.id, null, clean)
+      : null;
   let consumed = false;
   await db.transaction(async (tx) => {
     const rows = await tx
@@ -741,7 +953,11 @@ async function checkTwoFactor(db: Db, account: typeof schema.accounts.$inferSele
     const fresh = rows[0];
     if (!fresh) return;
     const hashes = parseJson<string[]>(fresh.backupCodes) ?? [];
-    const idx = hashes.indexOf(hash);
+    const idx = hashes.findIndex(
+      (h) =>
+        timingSafeEqualText(h, saltedHash) ||
+        (legacyHash != null && timingSafeEqualText(h, legacyHash)),
+    );
     if (idx < 0) return;
     hashes.splice(idx, 1);
     await tx
@@ -874,6 +1090,9 @@ async function householdHasData(
   dbOrTx: Db | Tx,
   hid: number,
 ): Promise<boolean> {
+  // S-11: antes no se miraban el chat, las propuestas, los comentarios
+  // ni las valoraciones: un grupo con solo chat o propuestas se
+  // consideraba vacío (y se podía reclamar o borrar como semilla).
   const checks = [
     dbOrTx
       .select({ id: schema.members.id })
@@ -915,6 +1134,30 @@ async function householdHasData(
       .from(schema.activityLog)
       .where(eq(schema.activityLog.householdId, hid))
       .limit(1),
+    dbOrTx
+      .select({ id: schema.chatMessages.id })
+      .from(schema.chatMessages)
+      .where(eq(schema.chatMessages.householdId, hid))
+      .limit(1),
+    dbOrTx
+      .select({ id: schema.mealProposals.id })
+      .from(schema.mealProposals)
+      .where(eq(schema.mealProposals.householdId, hid))
+      .limit(1),
+    dbOrTx
+      .select({ id: schema.proposalComments.id })
+      .from(schema.proposalComments)
+      .where(
+        sql`${schema.proposalComments.proposalId} IN (SELECT ${schema.mealProposals.id} FROM ${schema.mealProposals} WHERE ${schema.mealProposals.householdId} = ${hid})`,
+      )
+      .limit(1),
+    dbOrTx
+      .select({ id: schema.productRatings.id })
+      .from(schema.productRatings)
+      .where(
+        sql`${schema.productRatings.productId} IN (SELECT ${schema.products.id} FROM ${schema.products} WHERE ${schema.products.householdId} = ${hid})`,
+      )
+      .limit(1),
   ];
   const results = await Promise.all(checks);
   return results.some((rows) => rows.length > 0);
@@ -930,6 +1173,11 @@ async function deleteHouseholdContents(tx: Tx, hid: number): Promise<void> {
   );
   await tx.execute(
     sql`DELETE FROM "proposal_votes" WHERE "proposal_id" IN (SELECT "id" FROM "meal_proposals" WHERE "household_id" = ${hid})`,
+  );
+  // Los comentarios de las propuestas también se borran (antes se
+  // olvidaban y quedaban huérfanos al borrar el grupo).
+  await tx.execute(
+    sql`DELETE FROM "proposal_comments" WHERE "proposal_id" IN (SELECT "id" FROM "meal_proposals" WHERE "household_id" = ${hid})`,
   );
   await tx.execute(
     sql`DELETE FROM "member_portions" WHERE "recipe_id" IN (SELECT "id" FROM "recipes" WHERE "household_id" = ${hid})`,
@@ -1083,6 +1331,37 @@ async function productRow(
   return product;
 }
 
+/** Productos por id en UNA consulta (P-H4: antes, una `SELECT` por
+ * ingrediente al crear/editar una receta). Valida que existan y que
+ * sean del grupo, y devuelve su unidad para forzarla en el
+ * ingrediente al guardar (C-A2). */
+async function productUnitsById(
+  db: Db,
+  householdId: number,
+  productIds: Array<number | null | undefined>,
+): Promise<Map<number, string>> {
+  const ids = [...new Set(productIds.filter((v): v is number => v != null))];
+  const map = new Map<number, string>();
+  if (ids.length === 0) return map;
+  const rows = await db
+    .select({
+      id: schema.products.id,
+      unit: schema.products.unit,
+      householdId: schema.products.householdId,
+    })
+    .from(schema.products)
+    .where(inArray(schema.products.id, ids));
+  for (const id of ids) {
+    const row = rows.find((r) => r.id === id);
+    if (!row)
+      throw new Error("Un ingrediente usa un producto que no existe.");
+    if (row.householdId !== householdId)
+      throw new Error("Un ingrediente usa un producto de otro grupo.");
+    map.set(id, row.unit);
+  }
+  return map;
+}
+
 async function assertProductAccess(
   db: Db,
   account: AccountRow,
@@ -1166,10 +1445,75 @@ async function rateLimitHit(
     });
 }
 
+/** IP del cliente en el servidor independiente (S-3): la pone
+ * `ctx.ts` desde `x-forwarded-for` (Render) o la conexión directa.
+ * En el artefacto no existe y vale null: los límites por IP se saltan
+ * y queda solo el límite por email de siempre. */
+function clientIpOf(ctx: Ctx): string | null {
+  const ip = (ctx as unknown as { clientIp?: unknown }).clientIp;
+  return typeof ip === "string" && ip.length > 0 ? ip : null;
+}
+
+/** Límite por IP (S-3/S-B6): cuenta los intentos desde una misma IP
+ * en la ventana y devuelve true si ya superó el tope (el llamador
+ * rechaza con un mensaje claro). Sin IP (artefacto) no limita. El
+ * bloqueo por email sigue existiendo aparte: el límite por IP impide
+ * que un atacante pruebe muchas cuentas desde la misma conexión, y el
+ * de email impide bloquear una cuenta concreta probando desde muchas
+ * IPs (antes, solo había límite por email: 5 fallos bloqueaban la
+ * cuenta 15 minutos para su dueño). */
+async function rateLimitIpExceeded(
+  db: Db,
+  ctx: Ctx,
+  scope: string,
+  max: number,
+  windowMs: number,
+  lockMs: number,
+): Promise<boolean> {
+  const ip = clientIpOf(ctx);
+  if (!ip) return false;
+  const key = `ip:${scope}:${ip}`;
+  if (await rateLimitBlocked(db, key)) return true;
+  await rateLimitHit(db, key, max, windowMs, lockMs);
+  return false;
+}
+
 async function rateLimitClear(db: Db, key: string): Promise<void> {
   await db
     .delete(schema.authRateLimits)
     .where(eq(schema.authRateLimits.key, key));
+}
+
+/** Tope de creación masiva (S-8/S-B12): cuenta las filas de una
+ * tabla en un grupo y rechaza si ya llegó al tope. La tabla se pasa
+ * como nombre fijo en el código (nunca viene del cliente). */
+async function assertHouseholdCap(
+  db: Db,
+  table: "members" | "products" | "recipes" | "shopping_items",
+  householdId: number,
+  max: number,
+  label: string,
+): Promise<void> {
+  const rows = (await db.execute(
+    sql`SELECT count(*)::int AS "count" FROM ${sql.identifier(table)} WHERE "household_id" = ${householdId}`,
+  )) as Array<{ count: number }>;
+  if ((rows[0]?.count ?? 0) >= max) {
+    throw new Error(`Este grupo ya tiene ${max} ${label}.`);
+  }
+}
+
+/** Tope de grupos por cuenta (S-8): una cuenta no puede crear más de
+ * 5 grupos (antes, 30 en segundos con un script). */
+async function assertAccountHouseholdCap(
+  db: Db,
+  accountId: number,
+): Promise<void> {
+  const rows = (await db.execute(
+    sql`SELECT count(*)::int AS "count" FROM "households" WHERE "created_by_account_id" = ${accountId}`,
+  )) as Array<{ count: number }>;
+  if ((rows[0]?.count ?? 0) >= 5) {
+    throw new Error("Ya tienes 5 grupos. Borra uno antes de crear otro.");
+  }
 }
 
 function parseInviteCode(raw: string): string {
@@ -1198,16 +1542,29 @@ async function ensureHouseholds(db: Db) {
   const firstId = rows[0]?.id;
   if (firstId != null) {
     // Asigna filas antiguas sin grupo al primer grupo (compatibilidad).
-    await db.update(schema.members).set({ householdId: firstId }).where(isNull(schema.members.householdId));
-    await db.update(schema.categories).set({ householdId: firstId }).where(isNull(schema.categories.householdId));
-    await db.update(schema.products).set({ householdId: firstId }).where(isNull(schema.products.householdId));
-    await db.update(schema.shoppingItems).set({ householdId: firstId }).where(isNull(schema.shoppingItems.householdId));
-    await db.update(schema.purchases).set({ householdId: firstId }).where(isNull(schema.purchases.householdId));
-    await db.update(schema.stockMovements).set({ householdId: firstId }).where(isNull(schema.stockMovements.householdId));
-    await db.update(schema.recipes).set({ householdId: firstId }).where(isNull(schema.recipes.householdId));
-    await db.update(schema.mealPlans).set({ householdId: firstId }).where(isNull(schema.mealPlans.householdId));
-    await db.update(schema.mealProposals).set({ householdId: firstId }).where(isNull(schema.mealProposals.householdId));
-    await db.update(schema.activityLog).set({ householdId: firstId }).where(isNull(schema.activityLog.householdId));
+    // A-M5: cada reasignación se registra en el log del servidor
+    // (antes, era silenciosa: filas que cambiaban de grupo sin rastro).
+    const reassign = async (tableName: string, label: string) => {
+      const updated = await db.execute(
+        sql`UPDATE ${sql.identifier(tableName)} SET "household_id" = ${firstId} WHERE "household_id" IS NULL RETURNING "id"`,
+      );
+      const n = Array.isArray(updated) ? updated.length : 0;
+      if (n > 0) {
+        console.warn(
+          `[home-stuff] ensureHouseholds: ${n} ${label} sin grupo reasignadas al grupo ${firstId}`,
+        );
+      }
+    };
+    await reassign("members", "miembros");
+    await reassign("categories", "categorías");
+    await reassign("products", "productos");
+    await reassign("shopping_items", "ítems de compra");
+    await reassign("purchases", "compras");
+    await reassign("stock_movements", "movimientos");
+    await reassign("recipes", "recetas");
+    await reassign("meal_plans", "comidas planificadas");
+    await reassign("meal_proposals", "propuestas");
+    await reassign("activity_log", "entradas de actividad");
   }
   return rows;
 }
@@ -1221,6 +1578,227 @@ async function logActivity(
 ) {
   const hid = householdId ?? (await householdIdForMember(db, memberId));
   await db.insert(schema.activityLog).values({ memberId, type, description, householdId: hid ?? null });
+}
+
+/** Registro de actividad best-effort (C-M4): si el `insert` falla
+ * después de que la escritura principal ya se confirmara, el cliente
+ * no debe recibir un error por algo que sí se guardó (antes, un fallo
+ * aquí hacía creer que la compra o la comida no se había guardado y
+ * el reintento chocaba con el anti-duplicado). Solo se registra el
+ * fallo en el log del servidor. */
+async function logActivityBestEffort(
+  db: Db,
+  memberId: number | null,
+  type: string,
+  description: string,
+  householdId?: number | null,
+): Promise<void> {
+  try {
+    await logActivity(db, memberId, type, description, householdId);
+  } catch (err) {
+    console.error(
+      "[home-stuff] no se pudo registrar la actividad (el cambio sí se guardó):",
+      err instanceof Error ? err.message : err,
+    );
+  }
+}
+
+/** ¿Es un error de violación de índice único (Postgres 23505)?
+ * Drizzle envuelve el error en `cause` (el código va en cause.code,
+ * no en err.code). Sirve para traducir carreras de dos peticiones a
+ * la vez a un mensaje claro en español (C-B3). */
+function isUniqueViolationError(err: unknown): boolean {
+  const code = (err as { code?: unknown })?.code;
+  const cause = (err as { cause?: { code?: unknown } })?.cause;
+  return code === "23505" || cause?.code === "23505";
+}
+
+/** Nombre de un miembro sin romper la operación si la lectura falla. */
+async function memberNameBestEffort(
+  db: Db,
+  memberId: number | null,
+): Promise<string> {
+  try {
+    return await memberName(db, memberId);
+  } catch {
+    return "Alguien";
+  }
+}
+
+// ---------- Idempotencia de escrituras (C-A3) ----------
+// Si una petición se aplica en el servidor pero la respuesta se
+// pierde (servidor despertando, tiempo agotado), el cliente reintenta
+// con la misma `idempotencyKey` y el servidor devuelve el resultado
+// original sin aplicar la acción dos veces. La clave la genera el
+// cliente por envío (UUID) y solo se reutiliza si el intento anterior
+// falló sin saberse si se aplicó; un envío nuevo genera otra clave,
+// así que añadir dos veces el mismo producto a propósito sigue
+// sumando. Las claves caducan a los 7 días (se purgan al usarlas).
+type IdempotencyStatus =
+  | { status: "missing" }
+  | { status: "pending"; createdAt: Date }
+  | { status: "done"; result: unknown }
+  | { status: "unknown" };
+
+async function idempotencyStatus(
+  db: Db,
+  accountId: number,
+  action: string,
+  key: string,
+): Promise<IdempotencyStatus> {
+  const rows = await db
+    .select({
+      result: schema.idempotencyKeys.result,
+      createdAt: schema.idempotencyKeys.createdAt,
+    })
+    .from(schema.idempotencyKeys)
+    .where(
+      and(
+        eq(schema.idempotencyKeys.accountId, accountId),
+        eq(schema.idempotencyKeys.action, action),
+        eq(schema.idempotencyKeys.key, key),
+      ),
+    )
+    .limit(1);
+  const row = rows[0];
+  if (!row) return { status: "missing" };
+  if (row.result == null)
+    return { status: "pending", createdAt: row.createdAt };
+  const parsed = parseJson<{ unknown?: boolean }>(row.result);
+  if (parsed != null && parsed.unknown === true) return { status: "unknown" };
+  return { status: "done", result: parseJson<unknown>(row.result) };
+}
+
+async function withIdempotency<T>(
+  db: Db,
+  accountId: number,
+  action: string,
+  key: string | null | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (!key) return fn();
+  // Purga perezosa de claves viejas (7 días): la tabla solo guarda
+  // reintentos recientes.
+  await db
+    .delete(schema.idempotencyKeys)
+    .where(
+      lt(
+        schema.idempotencyKeys.createdAt,
+        new Date(Date.now() - 7 * 24 * 60 * 60 * 1000),
+      ),
+    )
+    .catch(() => undefined);
+  const first = await idempotencyStatus(db, accountId, action, key);
+  if (first.status === "done") return first.result as T;
+  if (first.status === "unknown") {
+    throw new Error(
+      "No se pudo confirmar el resultado. Revisa si el cambio ya está antes de volver a intentarlo.",
+    );
+  }
+  // Reclamar la clave (fila "pendiente", result NULL): un segundo
+  // intento simultáneo con la misma clave la ve pendiente y espera.
+  // Si la fila ya existe pendiente y es vieja (más de 60 s, el intento
+  // anterior murió antes de confirmar su transacción), se considera
+  // abandonada y se reclama de nuevo.
+  let claimed = false;
+  for (let round = 0; round < 2 && !claimed; round++) {
+    const inserted = await db
+      .insert(schema.idempotencyKeys)
+      .values({ accountId, action, key, result: null })
+      .onConflictDoNothing()
+      .returning({ id: schema.idempotencyKeys.id });
+    if (inserted.length > 0) {
+      claimed = true;
+      break;
+    }
+    const current = await idempotencyStatus(db, accountId, action, key);
+    if (current.status === "done") return current.result as T;
+    if (current.status === "unknown") {
+      throw new Error(
+        "No se pudo confirmar el resultado. Revisa si el cambio ya está antes de volver a intentarlo.",
+      );
+    }
+    if (current.status === "pending") {
+      // Esperar a que el intento en curso termine (hasta ~25 s, lo
+      // que tarda en despertar el servidor) y devolver su resultado.
+      for (let i = 0; i < 50; i++) {
+        await new Promise((r) => setTimeout(r, 500));
+        const done = await idempotencyStatus(db, accountId, action, key);
+        if (done.status === "done") return done.result as T;
+        if (done.status === "unknown") {
+          throw new Error(
+            "No se pudo confirmar el resultado. Revisa si el cambio ya está antes de volver a intentarlo.",
+          );
+        }
+        if (done.status !== "pending") break;
+      }
+      const again = await idempotencyStatus(db, accountId, action, key);
+      if (again.status === "pending") {
+        if (Date.now() - again.createdAt.getTime() < 60_000) {
+          // Sigue en curso y es reciente: no se aplica dos veces.
+          throw new Error(
+            "No se pudo confirmar el resultado. Revisa si el cambio ya está antes de volver a intentarlo.",
+          );
+        }
+        // Abandonada: borrarla y reclamarla en la siguiente vuelta.
+        await db
+          .delete(schema.idempotencyKeys)
+          .where(
+            and(
+              eq(schema.idempotencyKeys.accountId, accountId),
+              eq(schema.idempotencyKeys.action, action),
+              eq(schema.idempotencyKeys.key, key),
+            ),
+          );
+      }
+    }
+  }
+  if (!claimed) {
+    throw new Error(
+      "No se pudo confirmar el resultado. Revisa si el cambio ya está antes de volver a intentarlo.",
+    );
+  }
+  const keyWhere = and(
+    eq(schema.idempotencyKeys.accountId, accountId),
+    eq(schema.idempotencyKeys.action, action),
+    eq(schema.idempotencyKeys.key, key),
+  );
+  try {
+    const result = await fn();
+    // Guardar el resultado (con reintentos). Si no se puede guardar,
+    // se deja el marcador "unknown": un reintento posterior no
+    // volverá a aplicar la acción, sino que dirá que no se pudo
+    // confirmar (el cambio sí se guardó y el usuario lo ve al
+    // refrescar).
+    let stored = false;
+    for (let attempt = 0; attempt < 3 && !stored; attempt++) {
+      try {
+        await db
+          .update(schema.idempotencyKeys)
+          .set({ result: JSON.stringify(result) })
+          .where(keyWhere);
+        stored = true;
+      } catch {
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 200));
+      }
+    }
+    if (!stored) {
+      await db
+        .update(schema.idempotencyKeys)
+        .set({ result: JSON.stringify({ unknown: true }) })
+        .where(keyWhere)
+        .catch(() => undefined);
+    }
+    return result;
+  } catch (err) {
+    // El intento falló: su transacción no se confirmó, así que la
+    // clave queda libre para reintentarlo.
+    await db
+      .delete(schema.idempotencyKeys)
+      .where(keyWhere)
+      .catch(() => undefined);
+    throw err;
+  }
 }
 
 async function memberName(db: Db, memberId: number | null): Promise<string> {
@@ -1437,18 +2015,54 @@ export const Actions = {
       }
       const hid = args.householdId ?? accessibleIds[0];
       if (hid == null) throw new Error("No hay ningún grupo creado.");
-      const householdRows = await db
-        .select()
-        .from(schema.households)
-        .where(inArray(schema.households.id, accessibleIds));
-      const allMembersForCounts = await db
-        .select()
-        .from(schema.members)
-        .where(inArray(schema.members.householdId, accessibleIds));
-      const allProductsForCounts = await db
-        .select()
-        .from(schema.products)
-        .where(inArray(schema.products.householdId, accessibleIds));
+      // P-H6: antes se descargaban TODAS las filas de miembros y
+      // productos de TODOS los grupos del usuario solo para contar
+      // (y para saber si es admin). Ahora son tres consultas de
+      // conteo en SQL y una de mis propios perfiles.
+      const [householdRows, memberCounts, productCounts, myMemberships] =
+        await Promise.all([
+          db
+            .select()
+            .from(schema.households)
+            .where(inArray(schema.households.id, accessibleIds)),
+          db
+            .select({
+              householdId: schema.members.householdId,
+              count: sql<number>`count(*)`.mapWith(Number),
+            })
+            .from(schema.members)
+            .where(inArray(schema.members.householdId, accessibleIds))
+            .groupBy(schema.members.householdId),
+          db
+            .select({
+              householdId: schema.products.householdId,
+              count: sql<number>`count(*)`.mapWith(Number),
+            })
+            .from(schema.products)
+            .where(inArray(schema.products.householdId, accessibleIds))
+            .groupBy(schema.products.householdId),
+          db
+            .select({
+              householdId: schema.members.householdId,
+              role: schema.members.role,
+            })
+            .from(schema.members)
+            .where(
+              and(
+                eq(schema.members.accountId, account.id),
+                inArray(schema.members.householdId, accessibleIds),
+              ),
+            ),
+        ]);
+      const memberCountByHousehold = new Map(
+        memberCounts.map((r) => [r.householdId, r.count]),
+      );
+      const productCountByHousehold = new Map(
+        productCounts.map((r) => [r.householdId, r.count]),
+      );
+      const myRoleByHousehold = new Map(
+        myMemberships.map((m) => [m.householdId, m.role]),
+      );
       const households = householdRows.map((h) => ({
         id: h.id,
         name: h.name,
@@ -1456,19 +2070,31 @@ export const Actions = {
         // o a un administrador; para el resto de miembros va vacío.
         inviteCode:
           h.createdByAccountId === account.id ||
-          allMembersForCounts.some(
-            (m) =>
-              m.householdId === h.id &&
-              m.accountId === account.id &&
-              m.role === "admin",
-          )
+          myRoleByHousehold.get(h.id) === "admin"
             ? h.inviteCode
             : "",
-        memberCount: allMembersForCounts.filter((m) => m.householdId === h.id).length,
-        productCount: allProductsForCounts.filter((pr) => pr.householdId === h.id).length,
+        memberCount: memberCountByHousehold.get(h.id) ?? 0,
+        productCount: productCountByHousehold.get(h.id) ?? 0,
       }));
       const household = households.find((h) => h.id === hid);
       if (!household) throw new Error("No hay ningún grupo creado.");
+      // A-A4: antes, `mealPlans` y `proposals` se truncaban a los 200
+      // más ANTIGUOS (`ORDER BY date ASC LIMIT 200`): con más de 200
+      // comidas planificadas, los planes futuros se volvían invisibles
+      // aunque existieran en la base. Ahora se filtra por una ventana
+      // de fechas (90 días atrás, 1 año adelante), que cubre todo lo
+      // que el planificador puede mostrar, con tope de 1.000 filas.
+      // P-H1: productos y recetas sin límite descargaban TODO el
+      // inventario en cada getState; ahora tienen un tope razonable
+      // (1.000, muy por encima de cualquier hogar real).
+      const today = new Date();
+      const planFrom = new Date(today);
+      planFrom.setDate(planFrom.getDate() - 90);
+      const planTo = new Date(today);
+      planTo.setFullYear(planTo.getFullYear() + 1);
+      const ymd = (d: Date) => d.toISOString().slice(0, 10);
+      const planFromStr = ymd(planFrom);
+      const planToStr = ymd(planTo);
       const [
         memberRows,
         categoryRows,
@@ -1483,7 +2109,7 @@ export const Actions = {
       ] = await Promise.all([
         db.select().from(schema.members).where(eq(schema.members.householdId, hid)).orderBy(schema.members.id),
         db.select().from(schema.categories).where(eq(schema.categories.householdId, hid)).orderBy(schema.categories.id),
-        db.select().from(schema.products).where(eq(schema.products.householdId, hid)).orderBy(schema.products.name),
+        db.select().from(schema.products).where(eq(schema.products.householdId, hid)).orderBy(schema.products.name).limit(1000),
         db
           .select()
           .from(schema.shoppingItems)
@@ -1502,19 +2128,31 @@ export const Actions = {
           .where(eq(schema.stockMovements.householdId, hid))
           .orderBy(desc(schema.stockMovements.createdAt))
           .limit(100),
-        db.select().from(schema.recipes).where(eq(schema.recipes.householdId, hid)).orderBy(schema.recipes.name),
+        db.select().from(schema.recipes).where(eq(schema.recipes.householdId, hid)).orderBy(schema.recipes.name).limit(1000),
         db
           .select()
           .from(schema.mealPlans)
-          .where(eq(schema.mealPlans.householdId, hid))
+          .where(
+            and(
+              eq(schema.mealPlans.householdId, hid),
+              gte(schema.mealPlans.date, planFromStr),
+              lte(schema.mealPlans.date, planToStr),
+            ),
+          )
           .orderBy(schema.mealPlans.date)
-          .limit(200),
+          .limit(1000),
         db
           .select()
           .from(schema.mealProposals)
-          .where(eq(schema.mealProposals.householdId, hid))
+          .where(
+            and(
+              eq(schema.mealProposals.householdId, hid),
+              gte(schema.mealProposals.date, planFromStr),
+              lte(schema.mealProposals.date, planToStr),
+            ),
+          )
           .orderBy(schema.mealProposals.date)
-          .limit(200),
+          .limit(1000),
         db
           .select()
           .from(schema.activityLog)
@@ -1569,6 +2207,37 @@ export const Actions = {
             : Promise.resolve(empty<typeof schema.proposalComments.$inferSelect>()),
         ]);
 
+      // P-H7: antes, cada receta, plan y propuesta hacía un `.filter`
+      // sobre TODAS las filas dependientes (joins en memoria O(n²)).
+      // Ahora se agrupan una sola vez en Maps.
+      const ingredientsByRecipe = new Map<number, typeof ingredientRows>();
+      for (const i of ingredientRows) {
+        const list = ingredientsByRecipe.get(i.recipeId);
+        if (list) list.push(i);
+        else ingredientsByRecipe.set(i.recipeId, [i]);
+      }
+      const participantsByPlan = new Map<number, number[]>();
+      for (const x of participantRows) {
+        const list = participantsByPlan.get(x.mealPlanId);
+        if (list) list.push(x.memberId);
+        else participantsByPlan.set(x.mealPlanId, [x.memberId]);
+      }
+      const votersByProposal = new Map<number, number[]>();
+      for (const v of voteRows) {
+        const list = votersByProposal.get(v.proposalId);
+        if (list) list.push(v.memberId);
+        else votersByProposal.set(v.proposalId, [v.memberId]);
+      }
+      const commentCountByProposal = new Map<number, number>();
+      for (const c of commentRows) {
+        commentCountByProposal.set(
+          c.proposalId,
+          (commentCountByProposal.get(c.proposalId) ?? 0) + 1,
+        );
+      }
+      const productIdSet = new Set(productRows.map((p) => p.id));
+      const memberIdSet = new Set(memberRows.map((m) => m.id));
+
       const lastPurchaseByProduct = new Map<number, string>();
       for (const p of purchaseRows) {
         if (p.productId != null && !lastPurchaseByProduct.has(p.productId)) {
@@ -1615,8 +2284,7 @@ export const Actions = {
           notes: r.notes,
           photoUrl: await blobUrl(ctx, r.photoBlobKey),
           createdBy: r.createdBy,
-          ingredients: ingredientRows
-            .filter((i) => i.recipeId === r.id)
+          ingredients: (ingredientsByRecipe.get(r.id) ?? [])
             .map((i) => ({
               id: i.id,
               productId: i.productId,
@@ -1647,7 +2315,7 @@ export const Actions = {
           section: c.section,
         })),
         products,
-        ratings: ratingRows.filter((r) => productRows.some((pr) => pr.id === r.productId) && memberRows.some((m) => m.id === r.memberId)).map((r) => ({
+        ratings: ratingRows.filter((r) => productIdSet.has(r.productId) && memberIdSet.has(r.memberId)).map((r) => ({
           id: r.id,
           productId: r.productId,
           memberId: r.memberId,
@@ -1707,9 +2375,7 @@ export const Actions = {
             videoUrl: p.videoUrl,
             createdBy: p.createdBy,
             preparedAt: p.preparedAt ? p.preparedAt.toISOString() : null,
-            participantIds: participantRows
-              .filter((x) => x.mealPlanId === p.id)
-              .map((x) => x.memberId),
+            participantIds: participantsByPlan.get(p.id) ?? [],
             repeatGroupId: p.repeatGroupId,
             repeatRule: p.repeatRule,
             repeatUntil: p.repeatUntil,
@@ -1722,11 +2388,8 @@ export const Actions = {
           recipeId: p.recipeId,
           dishName: p.dishName,
           proposedBy: p.proposedBy,
-          voterIds: voteRows
-            .filter((v) => v.proposalId === p.id)
-            .map((v) => v.memberId),
-          commentCount: commentRows.filter((c) => c.proposalId === p.id)
-            .length,
+          voterIds: votersByProposal.get(p.id) ?? [],
+          commentCount: commentCountByProposal.get(p.id) ?? 0,
         })),
         activity: activityRows.map((a) => ({
           id: a.id,
@@ -1805,13 +2468,34 @@ export const Actions = {
         await assertHouseholdAdmin(db, account, args.householdId);
       }
       const hid = args.householdId;
+      // S-12: una cuenta solo tiene un perfil por grupo (índice
+      // único). Si ya existe, decirlo claro en vez de chocar con el
+      // UNIQUE y devolver el mensaje genérico de conflicto.
+      if (args.accountId != null && args.accountId === account.id) {
+        const existing = await db
+          .select({ id: schema.members.id })
+          .from(schema.members)
+          .where(
+            and(
+              eq(schema.members.householdId, hid),
+              eq(schema.members.accountId, account.id),
+            ),
+          )
+          .limit(1);
+        if (existing.length > 0) {
+          throw new Error("Ya tienes un perfil en este grupo.");
+        }
+      }
+      // S-B12: como mucho 20 miembros por grupo.
+      await assertHouseholdCap(db, "members", hid, 20, "miembros");
       const rows = await db
         .insert(schema.members)
         .values({ name: args.name, color: args.color, role: args.role, householdId: hid, accountId: args.accountId != null && args.accountId === account.id ? account.id : null })
         .returning({ id: schema.members.id });
       const inserted = rows[0];
       if (!inserted) throw new Error("No se pudo crear el miembro.");
-      await logActivity(
+      // Best-effort (C-M4): el miembro ya está creado.
+      await logActivityBestEffort(
         db,
         inserted.id,
         "member",
@@ -1994,9 +2678,15 @@ export const Actions = {
       if (await rateLimitBlocked(db, chatKey)) {
         throw new Error("Espera un momento antes de enviar otro mensaje.");
       }
-      // La receta enlazada, si viene, tiene que ser del mismo grupo.
+      // La receta enlazada, si viene, tiene que ser del mismo grupo:
+      // S-M1: antes solo se comprobaba que el usuario pudiera verla
+      // (`assertRecipeAccess`), pero se podía enlazar en el chat de
+      // un grupo una receta de OTRO grupo (filtración entre hogares).
       if (recipeId != null) {
-        await assertRecipeAccess(db, account, recipeId);
+        const recipe = await assertRecipeAccess(db, account, recipeId);
+        if (recipe.householdId !== args.householdId) {
+          throw new Error("Esa receta no pertenece a este grupo.");
+        }
       }
       await rateLimitHit(db, chatKey, 1, 1000, 1000);
       const rows = await db
@@ -2058,30 +2748,40 @@ export const Actions = {
         const recipeRows = await db
           .select()
           .from(schema.recipes)
-          .where(inArray(schema.recipes.id, recipeIds));
+          // S-M1: solo recetas de ESTE grupo (un mensaje viejo con una
+          // receta de otro grupo no enseña sus datos aquí).
+          .where(
+            and(
+              inArray(schema.recipes.id, recipeIds),
+              eq(schema.recipes.householdId, args.householdId),
+            ),
+          );
         for (const r of recipeRows) recipeById.set(r.id, r);
       }
-      const messages: Array<z.infer<typeof chatMessageOut>> = [];
-      for (const m of page) {
-        const author = memberById.get(m.memberId);
-        const recipe = m.recipeId != null ? recipeById.get(m.recipeId) : undefined;
-        messages.push({
-          id: m.id,
-          memberId: m.memberId,
-          memberName: author?.name ?? "Miembro eliminado",
-          memberColor: author?.color ?? "#94a3b8",
-          text: m.text,
-          recipe: recipe
-            ? {
-                id: recipe.id,
-                name: recipe.name,
-                mealCategories: parseStringArray(recipe.mealCategories),
-                photoUrl: await blobUrl(ctx, recipe.photoBlobKey),
-              }
-            : null,
-          createdAt: m.createdAt.toISOString(),
-        });
-      }
+      // P-H12: las URLs de foto de las recetas enlazadas se resuelven
+      // en paralelo (antes, una por una en el bucle).
+      const messages: Array<z.infer<typeof chatMessageOut>> = await Promise.all(
+        page.map(async (m) => {
+          const author = memberById.get(m.memberId);
+          const recipe = m.recipeId != null ? recipeById.get(m.recipeId) : undefined;
+          return {
+            id: m.id,
+            memberId: m.memberId,
+            memberName: author?.name ?? "Miembro eliminado",
+            memberColor: author?.color ?? "#94a3b8",
+            text: m.text,
+            recipe: recipe
+              ? {
+                  id: recipe.id,
+                  name: recipe.name,
+                  mealCategories: parseStringArray(recipe.mealCategories),
+                  photoUrl: await blobUrl(ctx, recipe.photoBlobKey),
+                }
+              : null,
+            createdAt: m.createdAt.toISOString(),
+          };
+        }),
+      );
       return { messages, hasMore };
     },
   }),
@@ -2256,12 +2956,22 @@ export const Actions = {
         .limit(1);
       const cat = cats[0];
       if (!cat) throw new Error("La categoría no existe.");
-      if (cat.householdId != null) {
-        await assertHouseholdAccess(db, account, cat.householdId);
-      }
-      const used = cat.householdId != null
-        ? await db.select().from(schema.products).where(and(eq(schema.products.category, cat.name), eq(schema.products.householdId, cat.householdId))).limit(1)
-        : await db.select().from(schema.products).where(eq(schema.products.category, cat.name)).limit(1);
+      // A-M5: una categoría siempre pertenece a un grupo; si no lo
+      // tiene, no se puede borrar (antes, una categoría sin grupo se
+      // borraba sin comprobar acceso).
+      if (cat.householdId == null)
+        throw new Error("Esa categoría no pertenece a ningún grupo.");
+      await assertHouseholdAccess(db, account, cat.householdId);
+      const used = await db
+        .select()
+        .from(schema.products)
+        .where(
+          and(
+            eq(schema.products.category, cat.name),
+            eq(schema.products.householdId, cat.householdId),
+          ),
+        )
+        .limit(1);
       if (used.length > 0) {
         throw new Error(
           "Hay productos en esta categoría; muévelos antes de eliminarla.",
@@ -2298,6 +3008,8 @@ export const Actions = {
         await assertActingMember(db, account, args.householdId, args.memberId);
       }
       const hid = args.householdId;
+      // S-8: como mucho 1.000 productos por grupo.
+      await assertHouseholdCap(db, "products", hid, 1000, "productos");
       const photoBlobKey = args.photo
         ? await storeImage(ctx, args.photo, "products")
         : null;
@@ -2359,12 +3071,12 @@ export const Actions = {
         throw err;
       }
       if (insertedId == null) throw new Error("No se pudo registrar el producto.");
-      const who = await memberName(db, args.memberId ?? null);
-      await logActivity(
+      // Best-effort (C-M4): el producto ya está guardado.
+      await logActivityBestEffort(
         db,
         args.memberId ?? null,
         "product",
-        `${who} ha registrado «${args.name}» en ${args.category}`,
+        `${await memberNameBestEffort(db, args.memberId ?? null)} ha registrado «${args.name}» en ${args.category}`,
       );
       ctx.invalidateQueries();
       return { id: insertedId };
@@ -2407,10 +3119,14 @@ export const Actions = {
       // El envase no puede quedar por debajo de lo que hay en casa: si
       // se achica el envase, la cantidad actual se ajusta a él (si no,
       // la ficha diría "Quedan 1000 g de 800 g" y Reponer sobreestima).
-      if (
+      // C-M7: el recorte se registra como movimiento (antes, el stock
+      // bajaba sin rastro y el historial no cuadraba).
+      const trimmed =
         args.packageQuantity != null &&
         args.packageQuantity < product.currentQuantity
-      ) {
+          ? product.currentQuantity - args.packageQuantity
+          : 0;
+      if (trimmed > 0) {
         set.currentQuantity = args.packageQuantity;
       }
       // Fotos sustituidas (o quitadas con null): la foto vieja queda
@@ -2447,6 +3163,16 @@ export const Actions = {
       } catch (err) {
         await deleteUploadedBlobs(ctx, newKeys);
         throw err;
+      }
+      if (trimmed > 0) {
+        await db.insert(schema.stockMovements).values({
+          productId: id,
+          delta: -trimmed,
+          reason: "manual",
+          note: `Envase cambiado a ${args.packageQuantity} ${product.unit}`,
+          memberId: null,
+          householdId: product.householdId ?? null,
+        });
       }
       await deleteUploadedBlobs(ctx, oldKeys);
       ctx.invalidateQueries();
@@ -2634,103 +3360,120 @@ export const Actions = {
       note: optText(300),
       requestedBy: z.number().int().positive(),
       isNewProduct: z.boolean().default(false),
+      /** Clave de idempotencia (C-A3): el cliente genera un UUID por
+          envío y lo reutiliza al reintentar tras un fallo ambiguo;
+          el servidor devuelve el resultado original sin sumar dos
+          veces. Sin clave, se comporta como siempre. */
+      idempotencyKey: z.string().trim().min(1).max(100).optional(),
       ...sessionField,
     }),
     response: idOut,
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
-      if (args.productId == null && !args.freeName) {
-        throw new Error("Indica qué producto hay que comprar.");
-      }
-      const hid = await actingMemberHousehold(db, account, args.requestedBy);
-      let product: { id: number; name: string; unit: string } | null = null;
-      if (args.productId != null) {
-        const row = await productRow(db, args.productId);
-        if (row.householdId !== hid)
-          throw new Error("El producto no pertenece a tu grupo.");
-        product = row;
-      }
-      // La unidad es siempre la del producto registrado (si lo hay):
-      // si el cliente manda otra (p. ej. "unidades" para un producto
-      // en "g"), se ignora. Antes se guardaba tal cual y al comprar se
-      // sumaban 2 g a un stock de 1600 g, corrompiendo el inventario
-      // en silencio (v1.0.32).
-      const unit = product?.unit ?? args.unit;
-      const freeName =
-        product != null ? null : (args.freeName?.trim() ?? null);
-      // Fusionar duplicados: si el mismo producto (o el mismo nombre
-      // libre) ya está pendiente en la lista, se suma la cantidad a
-      // esa fila en vez de crear otra idéntica. La búsqueda y la
-      // escritura van en transacción para que dos añadidos a la vez
-      // no creen dos filas.
-      let itemId: number | null = null;
-      await db.transaction(async (tx) => {
-        const existing = await tx
-          .select()
-          .from(schema.shoppingItems)
-          .where(
-            product != null
-              ? and(
-                  eq(schema.shoppingItems.householdId, hid),
-                  eq(schema.shoppingItems.productId, product.id),
-                )
-              : and(
-                  eq(schema.shoppingItems.householdId, hid),
-                  isNull(schema.shoppingItems.productId),
-                  eq(
-                    sql`lower(trim(${schema.shoppingItems.freeName}))`,
-                    (freeName ?? "").toLowerCase(),
-                  ),
-                ),
-          )
-          .limit(1);
-        const found = existing[0];
-        if (found) {
-          await tx
-            .update(schema.shoppingItems)
-            .set({
-              // Incremento en SQL, no lectura+escritura.
-              quantity: sql`${schema.shoppingItems.quantity} + ${args.quantity}`,
-              // Normaliza la unidad de filas viejas creadas antes
-              // de que la unidad quedara fijada al producto.
-              unit,
-              note: found.note ?? args.note ?? null,
-              isNewProduct:
-                found.isNewProduct === 1 || args.isNewProduct ? 1 : 0,
-            })
-            .where(eq(schema.shoppingItems.id, found.id));
-          itemId = found.id;
-          return;
-        }
-        const rows = await tx
-          .insert(schema.shoppingItems)
-          .values({
-            productId: product?.id ?? null,
-            freeName,
-            quantity: args.quantity,
-            unit,
-            note: args.note ?? null,
-            requestedBy: args.requestedBy,
-            isNewProduct: args.isNewProduct ? 1 : 0,
-            householdId: hid,
-          })
-          .returning({ id: schema.shoppingItems.id });
-        const inserted = rows[0];
-        if (!inserted) throw new Error("No se pudo añadir a la lista.");
-        itemId = inserted.id;
-      });
-      if (itemId == null) throw new Error("No se pudo añadir a la lista.");
-      const who = await memberName(db, args.requestedBy);
-      const label = product?.name ?? freeName ?? "";
-      await logActivity(
+      return withIdempotency(
         db,
-        args.requestedBy,
-        "shopping",
-        `${who} ha añadido «${label}» a la lista de la compra`,
+        account.id,
+        "addShoppingItem",
+        args.idempotencyKey,
+        async () => {
+          if (args.productId == null && !args.freeName) {
+            throw new Error("Indica qué producto hay que comprar.");
+          }
+          const hid = await actingMemberHousehold(db, account, args.requestedBy);
+        // S-8: como mucho 500 ítems en la lista por grupo.
+        await assertHouseholdCap(db, "shopping_items", hid, 500, "productos en la lista de la compra");
+          let product: { id: number; name: string; unit: string } | null = null;
+          if (args.productId != null) {
+            const row = await productRow(db, args.productId);
+            if (row.householdId !== hid)
+              throw new Error("El producto no pertenece a tu grupo.");
+            product = row;
+          }
+          // La unidad es siempre la del producto registrado (si lo hay):
+          // si el cliente manda otra (p. ej. "unidades" para un producto
+          // en "g"), se ignora. Antes se guardaba tal cual y al comprar se
+          // sumaban 2 g a un stock de 1600 g, corrompiendo el inventario
+          // en silencio (v1.0.32).
+          const unit = product?.unit ?? args.unit;
+          const freeName =
+            product != null ? null : (args.freeName?.trim() ?? null);
+          // Fusionar duplicados: si el mismo producto (o el mismo nombre
+          // libre) ya está pendiente en la lista, se suma la cantidad a
+          // esa fila en vez de crear otra idéntica. La búsqueda y la
+          // escritura van en transacción para que dos añadidos a la vez
+          // no creen dos filas.
+          let itemId: number | null = null;
+          await db.transaction(async (tx) => {
+            const existing = await tx
+              .select()
+              .from(schema.shoppingItems)
+              .where(
+                product != null
+                  ? and(
+                      eq(schema.shoppingItems.householdId, hid),
+                      eq(schema.shoppingItems.productId, product.id),
+                    )
+                  : and(
+                      eq(schema.shoppingItems.householdId, hid),
+                      isNull(schema.shoppingItems.productId),
+                      eq(
+                        sql`lower(trim(${schema.shoppingItems.freeName}))`,
+                        (freeName ?? "").toLowerCase(),
+                      ),
+                    ),
+              )
+              .limit(1);
+            const found = existing[0];
+            if (found) {
+              await tx
+                .update(schema.shoppingItems)
+                .set({
+                  // Incremento en SQL, no lectura+escritura.
+                  quantity: sql`${schema.shoppingItems.quantity} + ${args.quantity}`,
+                  // Normaliza la unidad de filas viejas creadas antes
+                  // de que la unidad quedara fijada al producto.
+                  unit,
+                  note: found.note ?? args.note ?? null,
+                  isNewProduct:
+                    found.isNewProduct === 1 || args.isNewProduct ? 1 : 0,
+                })
+                .where(eq(schema.shoppingItems.id, found.id));
+              itemId = found.id;
+              return;
+            }
+            const rows = await tx
+              .insert(schema.shoppingItems)
+              .values({
+                productId: product?.id ?? null,
+                freeName,
+                quantity: args.quantity,
+                unit,
+                note: args.note ?? null,
+                requestedBy: args.requestedBy,
+                isNewProduct: args.isNewProduct ? 1 : 0,
+                householdId: hid,
+              })
+              .returning({ id: schema.shoppingItems.id });
+            const inserted = rows[0];
+            if (!inserted) throw new Error("No se pudo añadir a la lista.");
+            itemId = inserted.id;
+          });
+          if (itemId == null) throw new Error("No se pudo añadir a la lista.");
+          const who = await memberName(db, args.requestedBy);
+          const label = product?.name ?? freeName ?? "";
+          // Best-effort (C-M4): si el registro de actividad falla, el
+          // cambio ya está guardado y el reintento no debe duplicarlo.
+          await logActivityBestEffort(
+            db,
+            args.requestedBy,
+            "shopping",
+            `${who} ha añadido «${label}» a la lista de la compra`,
+          );
+          ctx.invalidateQueries();
+          return { id: itemId };
+        },
       );
-      ctx.invalidateQueries();
-      return { id: itemId };
     },
   }),
 
@@ -2958,14 +3701,21 @@ export const Actions = {
         await inTransaction(db, steps);
       } catch (err) {
         await deleteUploadedBlobs(ctx, uploadedKeys);
+        // C-B3: dos compras a la vez pueden pasar la comprobación de
+        // arriba; el índice único rechaza la segunda con 23505 y se
+        // traduce al mismo mensaje claro (antes, un error genérico).
+        if (isUniqueViolationError(err)) {
+          throw new Error("Este producto ya se marcó como comprado.");
+        }
         throw err;
       }
-      const who = await memberName(db, args.boughtBy);
-      await logActivity(
+      // Best-effort (C-M4): la compra ya está guardada; si el
+      // registro de actividad falla, no se devuelve un error.
+      await logActivityBestEffort(
         db,
         args.boughtBy,
         "purchase",
-        `${who} ha comprado «${displayName}» (${qty} ${purchaseUnit})`,
+        `${await memberNameBestEffort(db, args.boughtBy)} ha comprado «${displayName}» (${qty} ${purchaseUnit})`,
       );
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -2984,11 +3734,13 @@ export const Actions = {
       difficulty: z.enum(["fácil", "media", "difícil"]).nullable().optional(),
       mealCategories: z.array(z.string().max(40)).max(5).default([]),
       tags: z.array(z.string().max(40)).max(12).default([]),
-      externalUrl: optText(500),
-      videoUrl: optText(500),
+      externalUrl: optHttpsUrl(500),
+      videoUrl: optHttpsUrl(500),
       notes: optText(1000),
       createdBy: z.number().int().positive().nullable().optional(),
       householdId: z.number().int().positive().nullable().optional(),
+      /** Clave de idempotencia (C-A3): ver addShoppingItem. */
+      idempotencyKey: z.string().trim().min(1).max(100).optional(),
       ...sessionField,
       photo: imageInput.nullable().optional(),
       ingredients: z
@@ -3000,84 +3752,100 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
-      if (args.householdId == null) throw new Error("Falta indicar el grupo.");
-      await assertHouseholdAccess(db, account, args.householdId);
-      if (args.createdBy != null) {
-        await assertActingMember(db, account, args.householdId, args.createdBy);
-      }
-      // Anti-IDOR: cada ingrediente con producto debe usar un producto
-      // del mismo grupo (antes se aceptaba cualquier productId).
-      for (const ing of args.ingredients) {
-        if (ing.productId != null) {
-          const prod = await productRow(db, ing.productId);
-          if (prod.householdId !== args.householdId)
-            throw new Error("Un ingrediente usa un producto de otro grupo.");
-        }
-      }
-      const recipeHouseholdId = args.householdId;
-      const photoBlobKey = args.photo
-        ? await storeImage(ctx, args.photo, "recipes")
-        : null;
-      // La receta y sus ingredientes van en una única transacción (todo
-      // o nada). Si algo falla después de subir la foto, se borra para
-      // no dejar un blob huérfano.
-      let insertedId: number | null = null;
-      try {
-        await inTransaction(db, [
-          async (tx) => {
-            const rows = await tx
-              .insert(schema.recipes)
-              .values({
-                householdId: recipeHouseholdId,
-                name: args.name,
-                description: args.description ?? null,
-                instructions: args.instructions ?? null,
-                prepMinutes: args.prepMinutes ?? null,
-                difficulty: args.difficulty ?? null,
-                mealCategories: JSON.stringify(args.mealCategories),
-                tags: JSON.stringify(args.tags),
-                externalUrl: args.externalUrl ?? null,
-                videoUrl: args.videoUrl ?? null,
-                notes: args.notes ?? null,
-                photoBlobKey,
-                createdBy: args.createdBy ?? null,
-              })
-              .returning({ id: schema.recipes.id });
-            const inserted = rows[0];
-            if (!inserted) throw new Error("No se pudo crear la receta.");
-            insertedId = inserted.id;
-            if (args.ingredients.length > 0) {
-              await tx.insert(schema.recipeIngredients).values(
-                args.ingredients.map((i) => {
-                  const resolved = resolveIngredientInput(i);
-                  return {
-                    recipeId: inserted.id,
-                    productId: resolved.productId,
-                    ingredientName: resolved.name,
-                    baseQuantity: resolved.quantity,
-                    unit: resolved.unit,
-                    alternatives: resolved.alternativesJson,
-                    selectedAlternative: resolved.selectedAlternative,
-                  };
-                }),
-              );
-            }
-          },
-        ]);
-      } catch (err) {
-        await deleteUploadedBlobs(ctx, [photoBlobKey]);
-        throw err;
-      }
-      if (insertedId == null) throw new Error("No se pudo crear la receta.");
-      const who = await memberName(db, args.createdBy ?? null);
-      await logActivity(
+      return withIdempotency(
         db,
-        args.createdBy ?? null,
-        "recipe",
-        `${who} ha creado la receta «${args.name}»`,
+        account.id,
+        "createRecipe",
+        args.idempotencyKey,
+        async () => {
+          if (args.householdId == null) throw new Error("Falta indicar el grupo.");
+          await assertHouseholdAccess(db, account, args.householdId);
+          // S-8: como mucho 1.000 recetas por grupo.
+          await assertHouseholdCap(db, "recipes", args.householdId, 1000, "recetas");
+          if (args.createdBy != null) {
+            await assertActingMember(db, account, args.householdId, args.createdBy);
+          }
+          // Anti-IDOR: cada ingrediente con producto debe usar un producto
+          // del mismo grupo (antes se aceptaba cualquier productId). En una
+          // sola consulta (P-H4) y guardando la unidad para forzarla al
+          // guardar el ingrediente (C-A2).
+          const productUnits = await productUnitsById(
+            db,
+            args.householdId,
+            args.ingredients.map((i) => i.productId),
+          );
+          const recipeHouseholdId = args.householdId;
+          const photoBlobKey = args.photo
+            ? await storeImage(ctx, args.photo, "recipes")
+            : null;
+          // La receta y sus ingredientes van en una única transacción (todo
+          // o nada). Si algo falla después de subir la foto, se borra para
+          // no dejar un blob huérfano.
+          let insertedId: number | null = null;
+          try {
+            await inTransaction(db, [
+              async (tx) => {
+                const rows = await tx
+                  .insert(schema.recipes)
+                  .values({
+                    householdId: recipeHouseholdId,
+                    name: args.name,
+                    description: args.description ?? null,
+                    instructions: args.instructions ?? null,
+                    prepMinutes: args.prepMinutes ?? null,
+                    difficulty: args.difficulty ?? null,
+                    mealCategories: JSON.stringify(args.mealCategories),
+                    tags: JSON.stringify(args.tags),
+                    externalUrl: args.externalUrl ?? null,
+                    videoUrl: args.videoUrl ?? null,
+                    notes: args.notes ?? null,
+                    photoBlobKey,
+                    createdBy: args.createdBy ?? null,
+                  })
+                  .returning({ id: schema.recipes.id });
+                const inserted = rows[0];
+                if (!inserted) throw new Error("No se pudo crear la receta.");
+                insertedId = inserted.id;
+                if (args.ingredients.length > 0) {
+                  await tx.insert(schema.recipeIngredients).values(
+                    args.ingredients.map((i) => {
+                      const resolved = resolveIngredientInput(
+                        i,
+                        i.productId != null
+                          ? productUnits.get(i.productId)
+                          : null,
+                      );
+                      return {
+                        recipeId: inserted.id,
+                        productId: resolved.productId,
+                        ingredientName: resolved.name,
+                        baseQuantity: resolved.quantity,
+                        unit: resolved.unit,
+                        alternatives: resolved.alternativesJson,
+                        selectedAlternative: resolved.selectedAlternative,
+                      };
+                    }),
+                  );
+                }
+              },
+            ]);
+          } catch (err) {
+            await deleteUploadedBlobs(ctx, [photoBlobKey]);
+            throw err;
+          }
+          if (insertedId == null) throw new Error("No se pudo crear la receta.");
+          const who = await memberName(db, args.createdBy ?? null);
+          // Best-effort (C-M4): ver addShoppingItem.
+          await logActivityBestEffort(
+            db,
+            args.createdBy ?? null,
+            "recipe",
+            `${who} ha creado la receta «${args.name}»`,
+          );
+          ctx.invalidateQueries();
+          return { id: insertedId };
+        },
       );
-      ctx.invalidateQueries();
-      return { id: insertedId };
     },
   }),
 
@@ -3093,8 +3861,8 @@ export const Actions = {
       difficulty: z.enum(["fácil", "media", "difícil"]).nullable().optional(),
       mealCategories: z.array(z.string().max(40)).max(5).optional(),
       tags: z.array(z.string().max(40)).max(12).optional(),
-      externalUrl: optText(500),
-      videoUrl: optText(500),
+      externalUrl: optHttpsUrl(500),
+      videoUrl: optHttpsUrl(500),
       notes: optText(1000),
       photo: imageInput.nullable().optional(),
       ...sessionField,
@@ -3114,7 +3882,9 @@ export const Actions = {
       const recipe = await assertRecipeAccess(db, account, args.id);
       // Anti-IDOR: cada ingrediente con id debe pertenecer a esta receta
       // (antes se podía modificar un ingrediente de cualquier receta) y
-      // cada productId debe ser un producto del mismo grupo.
+      // cada productId debe ser un producto del mismo grupo (en una sola
+      // consulta, P-H4; la unidad se guarda para forzarla, C-A2).
+      let productUnits = new Map<number, string>();
       if (args.ingredients) {
         const existingForCheck = await db
           .select()
@@ -3124,12 +3894,12 @@ export const Actions = {
         for (const ing of args.ingredients) {
           if (ing.id != null && !existingIds.has(ing.id))
             throw new Error("Un ingrediente no pertenece a esa receta.");
-          if (ing.productId != null) {
-            const prod = await productRow(db, ing.productId);
-            if (prod.householdId !== recipe.householdId)
-              throw new Error("Un ingrediente usa un producto de otro grupo.");
-          }
         }
+        productUnits = await productUnitsById(
+          db,
+          recipe.householdId as number,
+          args.ingredients.map((i) => i.productId),
+        );
       }
       const { id, photo, ingredients, sessionToken: _st, ...fields } = args;
       const set: Record<string, unknown> = {};
@@ -3190,7 +3960,10 @@ export const Actions = {
           }
         }
         for (const ing of ingredients) {
-          const resolved = resolveIngredientInput(ing);
+          const resolved = resolveIngredientInput(
+            ing,
+            ing.productId != null ? productUnits.get(ing.productId) : null,
+          );
           if (ing.id != null) {
             const ingredientId = ing.id;
             steps.push((tx) =>
@@ -3291,35 +4064,34 @@ export const Actions = {
       const ing = ingRows[0];
       if (!ing || ing.recipeId !== args.recipeId)
         throw new Error("Ese ingrediente no pertenece a esa receta.");
-      const existing = await db
-        .select()
-        .from(schema.memberPortions)
-        .where(
-          and(
-            eq(schema.memberPortions.recipeIngredientId, args.recipeIngredientId),
-            eq(schema.memberPortions.memberId, args.memberId),
-          ),
-        )
-        .limit(1);
-      const prev = existing[0];
+      // C-M5: upsert atómico (antes, leer y luego insertar o
+      // actualizar: dos toques a la vez creaban dos filas y el índice
+      // único nuevo rechazaba la segunda con un 23505).
       if (args.quantity == null) {
-        if (prev) {
-          await db
-            .delete(schema.memberPortions)
-            .where(eq(schema.memberPortions.id, prev.id));
-        }
-      } else if (prev) {
         await db
-          .update(schema.memberPortions)
-          .set({ quantity: args.quantity })
-          .where(eq(schema.memberPortions.id, prev.id));
+          .delete(schema.memberPortions)
+          .where(
+            and(
+              eq(schema.memberPortions.recipeIngredientId, args.recipeIngredientId),
+              eq(schema.memberPortions.memberId, args.memberId),
+            ),
+          );
       } else {
-        await db.insert(schema.memberPortions).values({
-          recipeId: args.recipeId,
-          recipeIngredientId: args.recipeIngredientId,
-          memberId: args.memberId,
-          quantity: args.quantity,
-        });
+        await db
+          .insert(schema.memberPortions)
+          .values({
+            recipeId: args.recipeId,
+            recipeIngredientId: args.recipeIngredientId,
+            memberId: args.memberId,
+            quantity: args.quantity,
+          })
+          .onConflictDoUpdate({
+            target: [
+              schema.memberPortions.recipeIngredientId,
+              schema.memberPortions.memberId,
+            ],
+            set: { quantity: args.quantity },
+          });
       }
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -3328,18 +4100,21 @@ export const Actions = {
 
   selectIngredientAlternative: defineAction({
     description:
-      "Elige qué alternativa se toma en un ingrediente con opciones («40 gr de arroz o 210 gr de patata»): la elegida pasa a ser el nombre, la cantidad y la unidad del ingrediente, así manda en «Se necesitan», el semáforo, la lista de la compra y el descuento al preparar. Las cantidades personales y el producto vinculado eran de la opción anterior y se restablecen.",
+      "Elige qué alternativa se toma en un ingrediente con opciones («40 gr de arroz o 210 gr de patata»): la elegida pasa a ser el nombre, la cantidad y la unidad del ingrediente, así manda en «Se necesitan», el semáforo, la lista de la compra y el descuento al preparar. Las cantidades personales y el producto vinculado eran de la opción anterior y se restablecen. En recetas viejas (importadas antes de la v1.0.34, sin alternativas guardadas), el cliente manda las alternativas que partió del nombre al vuelo y aquí se validan y se guardan, para que la elección persista.",
     request: z.object({
       recipeId: z.number().int().positive(),
       recipeIngredientId: z.number().int().positive(),
       alternativeIndex: z.number().int().min(0).max(11),
+      /** Alternativas partidas al vuelo por el cliente (solo para
+          ingredientes viejos sin alternativas guardadas). */
+      alternatives: z.array(recipeAlternativeSchema).max(12).optional(),
       ...sessionField,
     }),
     response: okOut,
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
-      await assertRecipeAccess(db, account, args.recipeId);
+      const recipe = await assertRecipeAccess(db, account, args.recipeId);
       const rows = await db
         .select()
         .from(schema.recipeIngredients)
@@ -3352,13 +4127,58 @@ export const Actions = {
         .limit(1);
       const ing = rows[0];
       if (!ing) throw new Error("Ese ingrediente no existe en la receta.");
-      const alts = parseAlternatives(ing.alternatives);
-      if (alts.length === 0)
-        throw new Error("Ese ingrediente no tiene alternativas para elegir.");
+      const storedAlts = parseAlternatives(ing.alternatives);
+      let alts = storedAlts;
+      if (alts.length === 0) {
+        // Receta vieja sin alternativas guardadas: usar las que manda
+        // el cliente (partidas del nombre al vuelo, ya validadas por
+        // el esquema) y guardarlas para que la elección persista.
+        // S-10: NO se fían tal cual (antes, cualquiera podía mandar
+        // «Oro, 999999 kg» y se guardaba como ingrediente). Cada
+        // alternativa tiene que derivar del nombre guardado: su
+        // nombre debe aparecer en el nombre del ingrediente y la
+        // cantidad tiene que ser razonable. La comparación normaliza
+        // mayúsculas y los espacios alrededor de las comas («Patata,
+        // batata» es lo mismo que «patata,batata»).
+        const provided = args.alternatives ?? [];
+        if (provided.length < 2)
+          throw new Error("Ese ingrediente no tiene alternativas para elegir.");
+        const norm = (v: string) =>
+          v.toLowerCase().replace(/\s*,\s*/g, ",").replace(/\s+/g, " ").trim();
+        const haystack = ` ${norm(ing.ingredientName)} `;
+        for (const a of provided) {
+          const altName = norm(a.name);
+          if (!altName || !haystack.includes(altName)) {
+            throw new Error(
+              "Las alternativas no coinciden con el ingrediente guardado.",
+            );
+          }
+          if (!(a.quantity > 0) || a.quantity > 100_000) {
+            throw new Error("Una alternativa tiene una cantidad no válida.");
+          }
+        }
+        alts = provided;
+      }
       if (args.alternativeIndex >= alts.length)
         throw new Error("La alternativa elegida no existe.");
       const chosen = alts[args.alternativeIndex];
       if (!chosen) throw new Error("La alternativa elegida no existe.");
+      // Fallo 1 del QA v1.0.36 (C6): al elegir una alternativa, el
+      // semáforo no la reflejaba porque el producto vinculado se
+      // ponía a null y nunca se volvía a vincular: la alternativa
+      // elegida quedaba "Sin registrar" y al preparar no se
+      // descontaba nada aunque el producto estuviera en casa.
+      // Auto-vínculo: si hay un producto del mismo grupo con el mismo
+      // nombre normalizado, se vincula; si no existe, queda null.
+      const normName = (v: string) =>
+        v.toLowerCase().replace(/\s+/g, " ").trim();
+      const productRows = await db
+        .select()
+        .from(schema.products)
+        .where(eq(schema.products.householdId, recipe.householdId as number));
+      const matchedProduct = productRows.find(
+        (p) => normName(p.name) === normName(chosen.name),
+      );
       await inTransaction(db, [
         (tx) =>
           tx
@@ -3368,8 +4188,16 @@ export const Actions = {
               baseQuantity: chosen.quantity,
               unit: chosen.unit,
               selectedAlternative: args.alternativeIndex,
-              // El producto vinculado era de la opción anterior.
-              productId: null,
+              // En recetas viejas, guardar las alternativas partidas
+              // al vuelo para que la elección persista en las próximas
+              // cargas; en las demás ya están guardadas.
+              ...(storedAlts.length === 0
+                ? { alternatives: JSON.stringify(alts) }
+                : {}),
+              // El producto vinculado era de la opción anterior: se
+              // vincula el de la opción elegida, si existe en el
+              // grupo; si no, queda sin registrar.
+              productId: matchedProduct?.id ?? null,
             })
             .where(eq(schema.recipeIngredients.id, ing.id)),
         // Las cantidades personales eran de la opción anterior.
@@ -3395,8 +4223,8 @@ export const Actions = {
       recipeId: z.number().int().positive().nullable().optional(),
       dishName: nameField,
       note: optText(500),
-      externalUrl: optText(500),
-      videoUrl: optText(500),
+      externalUrl: optHttpsUrl(500),
+      videoUrl: optHttpsUrl(500),
       participantIds: z.array(z.number().int().positive()).max(50).default([]),
       createdBy: z.number().int().positive().nullable().optional(),
       householdId: z.number().int().positive().nullable().optional(),
@@ -3411,6 +4239,10 @@ export const Actions = {
       created: z.number(),
       /** Días saltados porque esa receta ya estaba planificada ahí. */
       skipped: z.number(),
+      /** Días que fallaron por otro motivo (no se crearon). */
+      failed: z.number(),
+      /** Última fecha efectiva de la repetición (null sin repetición). */
+      repeatUntil: z.string().nullable(),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -3437,15 +4269,30 @@ export const Actions = {
         if (recipe.householdId !== planHouseholdId)
           throw new Error("La receta no pertenece a ese grupo.");
       }
-      for (const pid of args.participantIds) {
-        const phid = await assertMemberAccess(db, account, pid);
-        if (phid !== planHouseholdId)
-          throw new Error("Un participante no pertenece a ese grupo.");
+      // P-H5: los participantes se validan en UNA consulta (antes,
+      // una por participante, cada una con su propia comprobación de
+      // acceso). El acceso al grupo ya se comprobó arriba, así que
+      // basta con que cada participante exista y sea de ese grupo.
+      if (args.participantIds.length > 0) {
+        const pRows = await db
+          .select({ id: schema.members.id, householdId: schema.members.householdId })
+          .from(schema.members)
+          .where(inArray(schema.members.id, [...new Set(args.participantIds)]));
+        const pById = new Map(pRows.map((m) => [m.id, m]));
+        for (const pid of args.participantIds) {
+          const m = pById.get(pid);
+          if (!m) throw new Error("Un participante no existe.");
+          if (m.householdId !== planHouseholdId)
+            throw new Error("Un participante no pertenece a ese grupo.");
+        }
       }
       // Misma receta dos veces en la misma franja (v1.0.33): se rechaza
       // con un mensaje claro. Da igual los comensales. El plato libre
       // (recipeId null) no se comprueba: cada plato libre es distinto.
-      if (args.recipeId != null) {
+      // C-M2: en una SERIE, el primer día que choca no aborta nada: se
+      // salta y se cuenta (ver abajo, al insertar). Por eso esta
+      // comprobación previa solo se aplica a la comida suelta.
+      if (args.recipeId != null && !args.repeat) {
         const dup = await db
           .select({ id: schema.mealPlans.id })
           .from(schema.mealPlans)
@@ -3472,6 +4319,19 @@ export const Actions = {
       // comparten `repeatGroupId`, así el planificador, el anti-duplicado
       // y el borrado de una sola aparición funcionan sin cambios.
       const repeat = args.repeat ?? null;
+      // C-B2: reglas de repetición sin sentido se rechazan con un
+      // mensaje claro (antes, `until` anterior al día se aceptaba y
+      // solo creaba el primer día; `custom` sin días, igual).
+      if (repeat) {
+        if (repeat.until < args.date) {
+          throw new Error(
+            "La repetición tiene que terminar el mismo día o después.",
+          );
+        }
+        if (repeat.kind === "custom" && (!repeat.days || repeat.days.length === 0)) {
+          throw new Error("Elige al menos un día de la semana para repetir.");
+        }
+      }
       const occurrences = repeat
         ? repeatOccurrences(args.date, repeat)
         : [args.date];
@@ -3496,7 +4356,7 @@ export const Actions = {
           (cause?.detail ?? "").includes("meal_plans_unique")
         );
       };
-      const insertOne = async (date: string, tx?: Tx) => {
+      const insertOne = async (date: string, tx?: Tx): Promise<number> => {
         const insertInto = async (dbOrTx: typeof db | Tx) => {
           const rows = await dbOrTx
             .insert(schema.mealPlans)
@@ -3529,61 +4389,112 @@ export const Actions = {
           }
           return inserted.id;
         };
-        return tx ? insertInto(tx) : insertInto(db);
+        if (tx) return insertInto(tx);
+        // C-M3: cada aparición posterior va en su propia transacción
+        // (antes, la fila del plan y sus participantes se escribían
+        // por separado: si fallaba la segunda, quedaba un plan sin
+        // comensales).
+        let id: number | null = null;
+        await inTransaction(db, [
+          async (t) => {
+            id = await insertInto(t);
+          },
+        ]);
+        if (id == null) throw new Error("No se pudo planificar la comida.");
+        return id;
       };
       // La comida y sus participantes van en una única transacción (todo
       // o nada). Si algo falla después de subir la foto, se borra para
       // no dejar un blob huérfano.
+      // C-M2: el primer día que choca ya no aborta toda la serie: se
+      // salta y se cuenta, como los demás días. Si NINGÚN día se crea,
+      // se devuelve un error claro (y la foto se borra, porque nadie
+      // la usa). C-B2: los días que fallan por otro motivo se cuentan
+      // en `failed` y no rompen el resto de la serie.
       let insertedId: number | null = null;
+      let created = 0;
+      let skipped = 0;
+      let failed = 0;
+      // C-M2: el repeatUntil efectivo es el último día creado de
+      // verdad, no el último de la lista (ese día puede haberse
+      // saltado y la ficha diría que se repite hasta un día sin
+      // aparición).
+      let lastCreatedDate: string | null = null;
       try {
-        await inTransaction(db, [
-          async (tx) => {
-            insertedId = await insertOne(args.date, tx);
-          },
-        ]);
+        insertedId = await (async () => {
+          let id: number | null = null;
+          await inTransaction(db, [
+            async (tx) => {
+              id = await insertOne(args.date, tx);
+            },
+          ]);
+          return id;
+        })();
+        created = 1;
+        lastCreatedDate = args.date;
       } catch (err) {
-        await deleteUploadedBlobs(ctx, [photoBlobKey]);
-        // Dos peticiones a la vez pueden pasar la comprobación de
-        // arriba: el índice único (0007) rechaza la segunda con 23505
-        // y se traduce al mismo mensaje claro.
         if (isDuplicateError(err)) {
-          throw new Error(
-            "Esa receta ya está planificada para ese día y esa comida.",
-          );
+          skipped = 1;
+        } else {
+          await deleteUploadedBlobs(ctx, [photoBlobKey]);
+          throw err;
         }
-        throw err;
       }
-      if (insertedId == null) throw new Error("No se pudo planificar la comida.");
       // Resto de apariciones: si en un día esa receta ya está
       // planificada (anti-duplicado v1.0.33), se salta ese día y se
       // cuenta, sin romper la serie. El plato libre (recipeId null)
       // nunca choca. La foto ya está en uso por la primera aparición,
       // así que un fallo aquí no la borra.
-      let created = 1;
-      let skipped = 0;
       for (const date of occurrences.slice(1)) {
         try {
-          await insertOne(date);
+          const id = await insertOne(date);
+          if (insertedId == null) insertedId = id;
           created += 1;
+          lastCreatedDate = date;
         } catch (err) {
           if (isDuplicateError(err)) {
             skipped += 1;
             continue;
           }
-          throw err;
+          failed += 1;
+          console.error(
+            "[home-stuff] no se pudo crear una aparición repetida:",
+            err instanceof Error ? err.message : err,
+          );
         }
       }
-      const who = await memberName(db, args.createdBy ?? null);
-      await logActivity(
+      if (created === 0) {
+        // Ningún día se creó: la foto no la usa nadie.
+        await deleteUploadedBlobs(ctx, [photoBlobKey]);
+        throw new Error(
+          repeat
+            ? "Esa receta ya está planificada en todos esos días."
+            : "Esa receta ya está planificada para ese día y esa comida.",
+        );
+      }
+      if (insertedId == null) throw new Error("No se pudo planificar la comida.");
+      const effectiveRepeatUntil = repeat ? lastCreatedDate : null;
+      // Si el último día de la lista se saltó, corregir el valor
+      // guardado en toda la serie para que la ficha no diga que se
+      // repite hasta un día sin aparición.
+      if (repeatGroupId && effectiveRepeatUntil !== repeatUntil) {
+        await db
+          .update(schema.mealPlans)
+          .set({ repeatUntil: effectiveRepeatUntil })
+          .where(eq(schema.mealPlans.repeatGroupId, repeatGroupId));
+      }
+      // Best-effort (C-M4): la serie ya está guardada; si el
+      // registro de actividad falla, no se devuelve un error.
+      await logActivityBestEffort(
         db,
         args.createdBy ?? null,
         "plan",
         repeat
-          ? `${who} ha planificado «${args.dishName}» para el ${args.date} (se repite hasta el ${repeatUntil})`
-          : `${who} ha planificado «${args.dishName}» para el ${args.date}`,
+          ? `${await memberNameBestEffort(db, args.createdBy ?? null)} ha planificado «${args.dishName}» para el ${args.date} (se repite hasta el ${effectiveRepeatUntil})`
+          : `${await memberNameBestEffort(db, args.createdBy ?? null)} ha planificado «${args.dishName}» para el ${args.date}`,
       );
       ctx.invalidateQueries();
-      return { id: insertedId, created, skipped };
+      return { id: insertedId, created, skipped, failed, repeatUntil: effectiveRepeatUntil };
     },
   }),
 
@@ -3610,8 +4521,25 @@ export const Actions = {
             .where(eq(schema.mealParticipants.mealPlanId, args.id)),
         (tx) => tx.delete(schema.mealPlans).where(eq(schema.mealPlans.id, args.id)),
       ]);
-      // Solo tras borrar la fila: su foto ya no la referencia nadie.
-      await deleteBlobBestEffort(ctx, planRow.photoBlobKey);
+      // C-A4: las apariciones de una serie comparten el mismo
+      // `photoBlobKey`. Antes, borrar una aparición borraba el blob y
+      // la foto desaparecía de las demás apariciones. Ahora el blob
+      // solo se borra cuando ya no lo referencia ningún otro plan.
+      if (planRow.photoBlobKey) {
+        const refs = await db
+          .select({ id: schema.mealPlans.id })
+          .from(schema.mealPlans)
+          .where(
+            and(
+              eq(schema.mealPlans.photoBlobKey, planRow.photoBlobKey),
+              ne(schema.mealPlans.id, args.id),
+            ),
+          )
+          .limit(1);
+        if (refs.length === 0) {
+          await deleteBlobBestEffort(ctx, planRow.photoBlobKey);
+        }
+      }
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -3651,9 +4579,25 @@ export const Actions = {
             .delete(schema.mealPlans)
             .where(eq(schema.mealPlans.repeatGroupId, args.repeatGroupId)),
       ]);
-      // Las fotos de la serie ya no las referencia nadie.
-      for (const p of plans) {
-        await deleteBlobBestEffort(ctx, p.photoBlobKey);
+      // C-A4: la foto solo se borra si ya no la referencia ningún
+      // otro plan (una foto podría compartirse entre series si el
+      // cliente la reutiliza; en la práctica cada serie tiene la suya).
+      const photoKeys = [
+        ...new Set(
+          plans
+            .map((p) => p.photoBlobKey)
+            .filter((k): k is string => k != null),
+        ),
+      ];
+      for (const key of photoKeys) {
+        const refs = await db
+          .select({ id: schema.mealPlans.id })
+          .from(schema.mealPlans)
+          .where(eq(schema.mealPlans.photoBlobKey, key))
+          .limit(1);
+        if (refs.length === 0) {
+          await deleteBlobBestEffort(ctx, key);
+        }
       }
       ctx.invalidateQueries();
       return { ok: true as const, deleted: plans.length };
@@ -3687,26 +4631,27 @@ export const Actions = {
       } else {
         await actingMemberHousehold(db, account, args.memberId);
       }
-      const existing = await db
-        .select()
-        .from(schema.mealParticipants)
-        .where(
-          and(
-            eq(schema.mealParticipants.mealPlanId, args.mealPlanId),
-            eq(schema.mealParticipants.memberId, args.memberId),
-          ),
-        )
-        .limit(1);
-      const prev = existing[0];
-      if (args.joined && !prev) {
-        await db.insert(schema.mealParticipants).values({
-          mealPlanId: args.mealPlanId,
-          memberId: args.memberId,
-        });
-      } else if (!args.joined && prev) {
+      // C-M5: insertar con onConflictDoNothing (antes, leer y luego
+      // insertar: dos toques a la vez creaban dos filas y el índice
+      // único nuevo rechazaba la segunda con un 23505). El borrado
+      // no necesita leer antes: borra por (plan, miembro).
+      if (args.joined) {
+        await db
+          .insert(schema.mealParticipants)
+          .values({
+            mealPlanId: args.mealPlanId,
+            memberId: args.memberId,
+          })
+          .onConflictDoNothing();
+      } else {
         await db
           .delete(schema.mealParticipants)
-          .where(eq(schema.mealParticipants.id, prev.id));
+          .where(
+            and(
+              eq(schema.mealParticipants.mealPlanId, args.mealPlanId),
+              eq(schema.mealParticipants.memberId, args.memberId),
+            ),
+          );
       }
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -3784,6 +4729,15 @@ export const Actions = {
           .from(schema.mealParticipants)
           .where(eq(schema.mealParticipants.mealPlanId, plan.id));
         const participantIds = participantRows.map((p) => p.memberId);
+        // C-M7: una comida con receta y sin comensales no descuenta
+        // nada (la suma por persona es 0) y marcarla como preparada
+        // haría creer que se descontó lo cocinado. Se exige al menos
+        // un comensal (el plato libre no calcula nada y no aplica).
+        if (participantIds.length === 0) {
+          throw new Error(
+            "Esta comida no tiene comensales. Añade al menos un comensal antes de marcarla como preparada.",
+          );
+        }
         const portionRows =
           participantIds.length > 0 && ingredients.length > 0
             ? await db
@@ -3800,12 +4754,40 @@ export const Actions = {
         for (const p of portionRows) {
           portionByKey.set(`${p.recipeIngredientId}:${p.memberId}`, p.quantity);
         }
+        // Unidades de los productos vinculados (C-A2, datos viejos):
+        // si la unidad del ingrediente no es la del producto, la
+        // cantidad se convierte (g<->kg, ml<->l) antes de sumar.
+        const ingProductIds = [
+          ...new Set(
+            ingredients
+              .map((i) => i.productId)
+              .filter((v): v is number => v != null),
+          ),
+        ];
+        const ingProducts =
+          ingProductIds.length > 0
+            ? await db
+                .select({
+                  id: schema.products.id,
+                  unit: schema.products.unit,
+                })
+                .from(schema.products)
+                .where(inArray(schema.products.id, ingProductIds))
+            : [];
+        const ingProductUnit = new Map(
+          ingProducts.map((p) => [p.id, p.unit]),
+        );
         for (const ing of ingredients) {
           if (ing.productId == null) continue; // ingrediente sin producto: no se puede descontar
           let total = 0;
           for (const memberId of participantIds) {
-            total +=
+            const perPerson =
               portionByKey.get(`${ing.id}:${memberId}`) ?? ing.baseQuantity;
+            const productUnit = ingProductUnit.get(ing.productId);
+            total +=
+              productUnit && productUnit !== ing.unit
+                ? (convertQty(perPerson, ing.unit, productUnit) ?? perPerson)
+                : perPerson;
           }
           if (total > 0) {
             computed.set(
@@ -3843,9 +4825,27 @@ export const Actions = {
           finalDeductions.push({ productId, quantity: qty });
         }
       }
+      // P-H3: los productos de las deducciones se piden UNA vez con
+      // `inArray` (antes, tres bucles secuenciales con una SELECT por
+      // producto, hasta 180 consultas para preparar una comida).
+      const deductionProductIds = [
+        ...new Set(finalDeductions.map((d) => d.productId)),
+      ];
+      const deductionProducts =
+        deductionProductIds.length > 0
+          ? await db
+              .select()
+              .from(schema.products)
+              .where(inArray(schema.products.id, deductionProductIds))
+          : [];
+      const productById = new Map(
+        deductionProducts.map((p) => [p.id, p]),
+      );
       for (const d of finalDeductions) {
         if (d.quantity <= 0) continue;
-        const prod = await productRow(db, d.productId);
+        const prod = productById.get(d.productId);
+        if (!prod)
+          throw new Error("Un producto a descontar no existe.");
         if (plan.householdId != null && prod.householdId !== plan.householdId)
           throw new Error("Un producto a descontar no pertenece a ese grupo.");
       }
@@ -3860,12 +4860,7 @@ export const Actions = {
       let emptiesProduct = false;
       for (const d of finalDeductions) {
         if (d.quantity <= 0) continue;
-        const prods = await db
-          .select()
-          .from(schema.products)
-          .where(eq(schema.products.id, d.productId))
-          .limit(1);
-        const product = prods[0];
+        const product = productById.get(d.productId);
         if (!product) continue;
         const qty = Math.min(d.quantity, product.currentQuantity);
         if (qty <= 0) continue;
@@ -3914,12 +4909,7 @@ export const Actions = {
       const deductedLabels: string[] = [];
       for (const d of cappedDeductions) {
         if (d.quantity <= 0) continue;
-        const prods = await db
-          .select()
-          .from(schema.products)
-          .where(eq(schema.products.id, d.productId))
-          .limit(1);
-        const product = prods[0];
+        const product = productById.get(d.productId);
         if (!product) continue;
         steps.push(
           (tx) =>
@@ -3945,17 +4935,26 @@ export const Actions = {
         deductedLabels.push(`${product.name} −${d.quantity} ${product.unit}`);
       }
       await inTransaction(db, steps);
-      const who = await memberName(db, args.memberId ?? null);
-      await logActivity(
-        db,
-        args.memberId ?? null,
-        "meal",
-        `${who} ha preparado «${plan.dishName}»${
-          deductedLabels.length > 0
-            ? ` (descontado: ${deductedLabels.join(", ")})`
-            : ""
-        }`,
-      );
+      // Best-effort (C-M4): el descuento ya está guardado; si el
+      // registro de actividad falla, no se devuelve un error.
+      try {
+        const who = await memberName(db, args.memberId ?? null);
+        await logActivity(
+          db,
+          args.memberId ?? null,
+          "meal",
+          `${who} ha preparado «${plan.dishName}»${
+            deductedLabels.length > 0
+              ? ` (descontado: ${deductedLabels.join(", ")})`
+              : ""
+          }`,
+        );
+      } catch (err) {
+        console.error(
+          "[home-stuff] no se pudo registrar la actividad (el cambio sí se guardó):",
+          err instanceof Error ? err.message : err,
+        );
+      }
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -3996,12 +4995,12 @@ export const Actions = {
         .returning({ id: schema.mealProposals.id });
       const inserted = rows[0];
       if (!inserted) throw new Error("No se pudo crear la propuesta.");
-      const who = await memberName(db, args.proposedBy);
-      await logActivity(
+      // Best-effort (C-M4): la propuesta ya está guardada.
+      await logActivityBestEffort(
         db,
         args.proposedBy,
         "proposal",
-        `${who} propone «${args.dishName}» para el ${args.date}`,
+        `${await memberNameBestEffort(db, args.proposedBy)} propone «${args.dishName}» para el ${args.date}`,
       );
       ctx.invalidateQueries();
       return { id: inserted.id };
@@ -4082,10 +5081,16 @@ export const Actions = {
           .delete(schema.proposalVotes)
           .where(eq(schema.proposalVotes.id, prev.id));
       } else {
-        await db.insert(schema.proposalVotes).values({
-          proposalId: args.proposalId,
-          memberId: args.memberId,
-        });
+        // C-M5: dos votos a la vez ya no rompen con un 23505 (el
+        // índice único nuevo lo rechazaba); onConflictDoNothing
+        // deja el voto puesto, que es el resultado correcto.
+        await db
+          .insert(schema.proposalVotes)
+          .values({
+            proposalId: args.proposalId,
+            memberId: args.memberId,
+          })
+          .onConflictDoNothing();
       }
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -4256,6 +5261,8 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
       await ensureHouseholds(db);
+      // S-8: como mucho 5 grupos por cuenta.
+      await assertAccountHouseholdCap(db, account.id);
       let inviteCode = generateInviteCode();
       for (let attempt = 0; attempt < 5; attempt++) {
         const existing = await db.select().from(schema.households).where(eq(schema.households.inviteCode, inviteCode)).limit(1);
@@ -4272,7 +5279,7 @@ export const Actions = {
         const mrows = await db.insert(schema.members).values({ name: memberNameTrimmed, color: args.memberColor, role: "admin", householdId: inserted.id, accountId: account.id }).returning({ id: schema.members.id });
         memberId = mrows[0]?.id ?? null;
         if (memberId != null) {
-          await logActivity(db, memberId, "member", `${memberNameTrimmed} ha creado el grupo «${args.name}»`, inserted.id);
+          await logActivityBestEffort(db, memberId, "member", `${memberNameTrimmed} ha creado el grupo «${args.name}»`, inserted.id);
         }
       }
       ctx.invalidateQueries();
@@ -4347,6 +5354,12 @@ export const Actions = {
         // admin); solo se enlaza la cuenta. La comparación ignora
         // mayúsculas y espacios de más. No cambia la regla de
         // seguridad de que createMember no vincule a otra cuenta.
+        // S-2: solo se adoptan perfiles con rol `member`, NUNCA
+        // `admin`: antes, unirse con el nombre de un perfil admin
+        // pre-creado regalaba el rol de admin sin que ningún admin
+        // lo aprobara. Un perfil admin solo lo vincula un admin
+        // (desde Usuarios) o se crea el miembro como `member` y un
+        // admin le sube el rol después.
         const unlinked = await tx
           .select()
           .from(schema.members)
@@ -4354,6 +5367,7 @@ export const Actions = {
             and(
               eq(schema.members.householdId, target.id),
               isNull(schema.members.accountId),
+              eq(schema.members.role, "member"),
             ),
           )
           .orderBy(schema.members.id);
@@ -4381,7 +5395,7 @@ export const Actions = {
       });
       if (memberId == null) throw new Error("No se pudo crear tu perfil en el grupo.");
       if (created) {
-        await logActivity(db, memberId, "member", `${args.memberName} se ha unido al grupo «${target.name}» mediante invitación`, target.id);
+        await logActivityBestEffort(db, memberId, "member", `${args.memberName} se ha unido al grupo «${target.name}» mediante invitación`, target.id);
       }
       ctx.invalidateQueries();
       return { householdId: target.id, householdName: target.name, memberId };
@@ -4446,6 +5460,10 @@ export const Actions = {
       if (await rateLimitBlocked(db, regKey))
         throw new Error("Demasiados intentos de registro. Espera un rato e inténtalo de nuevo.");
       await rateLimitHit(db, regKey, 5, 3600_000, 3600_000);
+      // S-3: además del límite por email, límite por IP (10 registros
+      // por hora desde la misma conexión).
+      if (await rateLimitIpExceeded(db, ctx, "register", 10, 3600_000, 3600_000))
+        throw new Error("Demasiados registros desde esta conexión. Espera un rato e inténtalo de nuevo.");
       if (await findAccountByEmail(db, email)) {
         return { account: null, sessionToken: null };
       }
@@ -4453,7 +5471,7 @@ export const Actions = {
       const photoBlobKey = args.photo ? await storeImage(ctx, args.photo, "accounts") : null;
       let acc: typeof schema.accounts.$inferSelect | undefined;
       try {
-        const rows = await db.insert(schema.accounts).values({ name: args.name, email, provider: "password", passwordHash: hash, passwordSalt: salt, photoBlobKey }).returning();
+        const rows = await db.insert(schema.accounts).values({ name: args.name, email, provider: "password", passwordHash: hash, passwordSalt: salt, passwordIterations: PASSWORD_ITERATIONS, photoBlobKey }).returning();
         acc = rows[0];
       } catch (err) {
         // Si la creación falla después de subir la foto, no dejar el
@@ -4483,14 +5501,38 @@ export const Actions = {
       const loginKey = `login:${email}`;
       if (await rateLimitBlocked(db, loginKey))
         throw new Error("Demasiados intentos de inicio de sesión. Espera unos minutos e inténtalo de nuevo.");
+      // S-3: además del límite por email, límite por IP (20 intentos
+      // por 15 minutos desde la misma conexión): impide probar muchas
+      // cuentas seguidas desde una sola IP.
+      if (await rateLimitIpExceeded(db, ctx, "login", 20, 900_000, 900_000))
+        throw new Error("Demasiados intentos de inicio de sesión desde esta conexión. Espera unos minutos e inténtalo de nuevo.");
       const acc = await findAccountByEmail(db, email);
       if (!acc || !acc.passwordHash || !acc.passwordSalt) {
         await rateLimitHit(db, loginKey, 5, 900_000, 900_000);
         throw new Error("Email o contraseña incorrectos.");
       }
-      if (!(await verifyPassword(args.password, acc.passwordHash, acc.passwordSalt))) {
+      if (!(await verifyPassword(args.password, acc.passwordHash, acc.passwordSalt, acc.passwordIterations ?? LEGACY_PASSWORD_ITERATIONS))) {
         await rateLimitHit(db, loginKey, 5, 900_000, 900_000);
         throw new Error("Email o contraseña incorrectos.");
+      }
+      // Migración segura a 600.000 iteraciones (S-4): la contraseña es
+      // correcta, así que se re-hashea con el coste nuevo sin pedir
+      // nada al usuario. Si falla, el inicio sigue funcionando con
+      // las iteraciones viejas.
+      if ((acc.passwordIterations ?? LEGACY_PASSWORD_ITERATIONS) < PASSWORD_ITERATIONS) {
+        try {
+          const upgraded = await hashPassword(args.password);
+          await db
+            .update(schema.accounts)
+            .set({
+              passwordHash: upgraded.hash,
+              passwordSalt: upgraded.salt,
+              passwordIterations: PASSWORD_ITERATIONS,
+            })
+            .where(eq(schema.accounts.id, acc.id));
+        } catch {
+          // Sin re-hash: la cuenta sigue con 120.000 iteraciones.
+        }
       }
       if (acc.twoFactorEnabled === 1 && !args.twoFactorCode) return { account: null, requiresTwoFactor: true, sessionToken: null };
       if (!(await checkTwoFactor(db, acc, args.twoFactorCode))) {
@@ -4537,7 +5579,7 @@ export const Actions = {
       if (!acc) throw new Error("La cuenta no existe.");
       // Confirmación con la contraseña actual cuando la cuenta tiene una.
       if (acc.passwordHash && acc.passwordSalt) {
-        if (!args.password || !(await verifyPassword(args.password, acc.passwordHash, acc.passwordSalt))) {
+        if (!args.password || !(await verifyPassword(args.password, acc.passwordHash, acc.passwordSalt, acc.passwordIterations ?? LEGACY_PASSWORD_ITERATIONS))) {
           throw new Error("Confirma el borrado de la cuenta con tu contraseña actual.");
         }
       }
@@ -4605,6 +5647,12 @@ export const Actions = {
               (tx) => tx.delete(schema.mealProposals).where(inArray(schema.mealProposals.proposedBy, memberIds)),
               (tx) => tx.delete(schema.shoppingItems).where(inArray(schema.shoppingItems.requestedBy, memberIds)),
               (tx) => tx.delete(schema.purchases).where(inArray(schema.purchases.boughtBy, memberIds)),
+              // Chat y comentarios del miembro: antes quedaban huérfanos
+              // con el nombre del miembro borrado (la app los enseñaba
+              // como "Miembro eliminado" para siempre).
+              (tx) => tx.delete(schema.chatMessages).where(inArray(schema.chatMessages.memberId, memberIds)),
+              (tx) => tx.delete(schema.proposalComments).where(inArray(schema.proposalComments.memberId, memberIds)),
+              (tx) => tx.delete(schema.chatReads).where(inArray(schema.chatReads.memberId, memberIds)),
               (tx) => tx.update(schema.activityLog).set({ memberId: null }).where(inArray(schema.activityLog.memberId, memberIds)),
               (tx) => tx.update(schema.stockMovements).set({ memberId: null }).where(inArray(schema.stockMovements.memberId, memberIds)),
               (tx) => tx.update(schema.recipes).set({ createdBy: null }).where(inArray(schema.recipes.createdBy, memberIds)),
@@ -4697,7 +5745,7 @@ export const Actions = {
 
   changePassword: defineAction({
     description: "Cambia la contraseña de una cuenta verificando la contraseña actual. Revoca las sesiones de otros dispositivos, pero mantiene la actual: devuelve un token nuevo para seguir dentro sin volver a entrar.",
-    request: z.object({ accountId: z.number().int().positive(), currentPassword: z.string().min(1).max(200), newPassword: z.string().min(8, "La contraseña debe tener al menos 8 caracteres").max(200), ...sessionField }),
+    request: z.object({ accountId: z.number().int().positive(), currentPassword: z.string().min(1).max(200), newPassword: z.string().min(8, "La contraseña debe tener al menos 8 caracteres").max(200), twoFactorCode: z.string().trim().max(20).optional(), ...sessionField }),
     response: z.object({ ok: z.literal(true), sessionToken: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -4708,10 +5756,16 @@ export const Actions = {
       const acc = rows[0];
       if (!acc) throw new Error("La cuenta no existe.");
       if (acc.passwordHash && acc.passwordSalt) {
-        if (!(await verifyPassword(args.currentPassword, acc.passwordHash, acc.passwordSalt))) throw new Error("La contraseña actual es incorrecta.");
+        if (!(await verifyPassword(args.currentPassword, acc.passwordHash, acc.passwordSalt, acc.passwordIterations ?? LEGACY_PASSWORD_ITERATIONS))) throw new Error("La contraseña actual es incorrecta.");
+      }
+      // S-B3: con la verificación en dos pasos activada, cambiar la
+      // contraseña exige también un código actual (si no, robar la
+      // contraseña bastaría para echar al dueño de su cuenta).
+      if (acc.twoFactorEnabled === 1 && !(await checkTwoFactor(db, acc, args.twoFactorCode))) {
+        throw new Error("Falta el código de verificación en dos pasos o no es válido.");
       }
       const { hash, salt } = await hashPassword(args.newPassword);
-      await db.update(schema.accounts).set({ passwordHash: hash, passwordSalt: salt, provider: acc.provider === "google" && !acc.passwordHash ? "google+password" : acc.provider }).where(eq(schema.accounts.id, args.accountId));
+      await db.update(schema.accounts).set({ passwordHash: hash, passwordSalt: salt, passwordIterations: PASSWORD_ITERATIONS, provider: acc.provider === "google" && !acc.passwordHash ? "google+password" : acc.provider }).where(eq(schema.accounts.id, args.accountId));
       // Cambiar la contraseña revoca las sesiones de OTROS dispositivos,
       // pero la actual sigue: se rota (token nuevo) y se devuelve para
       // que la app no expulse al usuario a la pantalla de acceso sin
@@ -4741,15 +5795,21 @@ export const Actions = {
       if (await rateLimitBlocked(db, resetKey))
         throw new Error("Demasiadas peticiones de recuperación. Espera un rato e inténtalo de nuevo.");
       await rateLimitHit(db, resetKey, 3, 3600_000, 3600_000);
+      // S-3: además del límite por email, límite por IP (10
+      // peticiones por hora desde la misma conexión).
+      if (await rateLimitIpExceeded(db, ctx, "reset-request", 10, 3600_000, 3600_000))
+        throw new Error("Demasiadas peticiones de recuperación desde esta conexión. Espera un rato e inténtalo de nuevo.");
       const acc = await findAccountByEmail(db, email);
       // Respuesta siempre genérica: no revela si el email existe ni el código.
       if (acc && acc.passwordHash) {
         const code = randomNumericCode();
+        // La sal (S-15) se crea al emitir el primer código nuevo; el
+        // hash lleva sal a partir de ahora.
+        const salt = await ensureCodeSalt(db, acc);
         await db
           .update(schema.accounts)
           .set({
-            resetCode: null,
-            resetCodeHash: await sha256Hex(`${acc.id}:${code}`),
+            resetCodeHash: await hashSixDigitCode(acc.id, salt, code),
             resetAttempts: 0,
             resetExpiresAt: new Date(Date.now() + 15 * 60000),
           })
@@ -4776,8 +5836,13 @@ export const Actions = {
         await db.update(schema.accounts).set({ resetCodeHash: null, resetExpiresAt: null, resetAttempts: 0 }).where(eq(schema.accounts.id, acc.id));
         throw new Error("Demasiados intentos con el código. Pide uno nuevo.");
       }
-      const candidate = await sha256Hex(`${acc.id}:${args.code.trim()}`);
-      if (candidate !== acc.resetCodeHash) {
+      const matches = await sixDigitCodeMatches(
+        acc.id,
+        acc.codeSalt,
+        args.code,
+        acc.resetCodeHash,
+      );
+      if (!matches) {
         // Incremento atómico en SQL (resetAttempts + 1): dos intentos
         // simultáneos ya no leen el mismo contador y pierden uno.
         await db
@@ -4787,7 +5852,7 @@ export const Actions = {
         throw new Error("Código de recuperación incorrecto.");
       }
       const { hash, salt } = await hashPassword(args.newPassword);
-      await db.update(schema.accounts).set({ passwordHash: hash, passwordSalt: salt, resetCode: null, resetCodeHash: null, resetAttempts: 0, resetExpiresAt: null }).where(eq(schema.accounts.id, acc.id));
+      await db.update(schema.accounts).set({ passwordHash: hash, passwordSalt: salt, passwordIterations: PASSWORD_ITERATIONS, resetCodeHash: null, resetAttempts: 0, resetExpiresAt: null }).where(eq(schema.accounts.id, acc.id));
       // Un restablecimiento correcto invalida todas las sesiones abiertas.
       await db.delete(schema.sessions).where(eq(schema.sessions.accountId, acc.id));
       ctx.invalidateQueries();
@@ -4809,6 +5874,14 @@ export const Actions = {
       if (!acc) throw new Error("La cuenta no existe.");
       // Iniciar (o cambiar) la 2FA exige la contraseña actual.
       await requireCurrentPassword(acc, args.currentPassword);
+      // S-7: sin TOTP_ENCRYPTION_KEY no se puede activar la 2FA: el
+      // secreto se guardaría en claro. Fallo cerrado en vez de aviso
+      // en el log (en producción la clave está puesta en Render).
+      if ((await totpEncryptionKey()) == null) {
+        throw new Error(
+          "La verificación en dos pasos no está disponible en este momento. Inténtalo más tarde.",
+        );
+      }
       const secret = base32Encode(crypto.getRandomValues(new Uint8Array(20)));
       // El secreto pendiente se guarda cifrado si hay clave (ver
       // encryptTotpSecret) y caduca a los 15 minutos.
@@ -4859,10 +5932,12 @@ export const Actions = {
       for (let i = 0; i < 8; i++) backupCodes.push(generateInviteCode());
       // Solo se guardan los hashes (ver hashBackupCode): los códigos en
       // claro se muestran esta única vez y no quedan en la base. Un
-      // volcado de la base no permite iniciar sesión con ellos.
+      // volcado de la base no permite iniciar sesión con ellos. Los
+      // hashes llevan la sal de la cuenta (S-15).
+      const codeSalt = await ensureCodeSalt(db, acc);
       const backupHashes: string[] = [];
       for (const c of backupCodes) {
-        backupHashes.push(await hashBackupCode(args.accountId, c));
+        backupHashes.push(await hashBackupCode(args.accountId, c, codeSalt));
       }
       await db
         .update(schema.accounts)
