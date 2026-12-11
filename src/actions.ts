@@ -248,6 +248,10 @@ const memberOut = z.object({
   name: z.string(),
   color: z.string(),
   role: z.enum(["admin", "member"]),
+  // ¿Está vinculado a una cuenta? Un perfil sin vincular (creado a mano
+  // sin accountId) se puede reclamar con claimMember; el cliente lo usa
+  // para enseñar la tarjeta "¿Este perfil eres tú?".
+  linked: z.boolean(),
   preferences: z.string().nullable(),
   notes: z.string().nullable(),
 });
@@ -1943,6 +1947,10 @@ export const Actions = {
     response: z.object({
       households: z.array(householdOut),
       household: householdOut,
+      // Miembro propio de la cuenta con sesión en este grupo (o null):
+      // el cliente sabe así si ya tiene perfil, sin inferirlo de
+      // householdIds (que también incluye grupos creados sin perfil).
+      myMemberId: z.number().nullable(),
       members: z.array(memberOut),
       categories: z.array(
         z.object({
@@ -2298,14 +2306,19 @@ export const Actions = {
       );
 
       const recipeIdSet = new Set(recipeRows.map((r) => r.id));
+      // Miembro propio de la cuenta en este grupo (o null): ver
+      // myMemberId en la respuesta.
+      const myMember = await myMemberIn(db, account, hid);
       return {
         households,
         household,
+        myMemberId: myMember?.id ?? null,
         members: memberRows.map((m) => ({
           id: m.id,
           name: m.name,
           color: m.color,
           role: m.role,
+          linked: m.accountId != null,
           preferences: m.preferences,
           notes: m.notes,
         })),
@@ -2504,6 +2517,61 @@ export const Actions = {
       );
       ctx.invalidateQueries();
       return { id: inserted.id };
+    },
+  }),
+
+  // ---------- Reclamar un perfil sin vincular (v1.0.39) ----------
+  // Un perfil creado a mano (sin accountId) no deja hablar en el chat:
+  // el chat exige escribir con el propio miembro vinculado. Ni crear
+  // otro perfil (salen dos) ni unirse (joinHousehold solo adopta
+  // perfiles `member`, nunca `admin`) lo arreglan: la cuenta reclama
+  // aquí el perfil que ya existe. El rol se mantiene tal cual (admin o
+  // no) y solo vale si la cuenta aún no tiene perfil en ese grupo
+  // (S-12, un perfil por cuenta). Sin acceso al grupo no se puede
+  // reclamar nada: si no, cualquiera podría adueñarse de un perfil
+  // sin vincular de un grupo ajeno y entrar a leerlo.
+  claimMember: defineAction({
+    description:
+      "Vincula a la cuenta con sesión un miembro sin vincular de su grupo (el perfil que ya existe). El rol del perfil se mantiene.",
+    request: z.object({
+      id: z.number().int().positive(),
+      ...sessionField,
+    }),
+    response: idOut,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const account = await requireSession(db, args.sessionToken);
+      const rows = await db
+        .select()
+        .from(schema.members)
+        .where(eq(schema.members.id, args.id))
+        .limit(1);
+      const target = rows[0];
+      if (!target) throw new Error("Ese perfil no existe.");
+      if (target.householdId == null)
+        throw new Error("Ese perfil no pertenece a ningún grupo.");
+      await assertHouseholdAccess(db, account, target.householdId);
+      if (target.accountId != null)
+        throw new Error("Ese perfil ya está vinculado a una cuenta.");
+      // S-12: una cuenta solo tiene un perfil por grupo.
+      const existing = await myMemberIn(db, account, target.householdId);
+      if (existing) throw new Error("Ya tienes un perfil en este grupo.");
+      // Solo se vincula si sigue sin vincular: si otra petición lo
+      // reclamó a la vez, esta no pisa su vínculo.
+      const updated = await db
+        .update(schema.members)
+        .set({ accountId: account.id })
+        .where(
+          and(
+            eq(schema.members.id, args.id),
+            isNull(schema.members.accountId),
+          ),
+        )
+        .returning({ id: schema.members.id });
+      if (updated.length === 0)
+        throw new Error("Ese perfil ya está vinculado a una cuenta.");
+      ctx.invalidateQueries();
+      return { id: args.id };
     },
   }),
 

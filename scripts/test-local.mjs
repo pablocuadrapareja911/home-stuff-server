@@ -101,8 +101,8 @@ const health = await fetch(`${BASE}/health`).then((r) => r.json());
 eq(health.ok, true, "health.ok");
 eq(health.db, "postgres", "health.db = postgres");
 eq(health.storage, "disk", "health.storage = disk (sin credenciales Supabase)");
-eq(health.actions, 54, "health.actions = 54");
-eq(health.version, "1.0.30", "health.version = 1.0.30 (desde package.json)");
+eq(health.actions, 55, "health.actions = 55");
+eq(health.version, "1.0.31", "health.version = 1.0.31 (desde package.json)");
 const healthRes = await fetch(`${BASE}/health`);
 check("cabecera Strict-Transport-Security", (healthRes.headers.get("strict-transport-security") ?? "").startsWith("max-age=31536000"));
 eq(healthRes.headers.get("x-content-type-options"), "nosniff", "cabecera X-Content-Type-Options: nosniff");
@@ -281,6 +281,67 @@ const tempMember = await call(
 await call("deleteMember", { id: tempMember.id }, pabloToken);
 const suegraState3 = await call("getState", { householdId: suegraId }, pabloToken);
 check("el admin sí puede borrar un miembro", !suegraState3.members.some((m) => m.id === tempMember.id));
+
+console.log("== Reclamar perfil (claimMember, v1.0.39) ==");
+// Caso real de Rocío: un perfil creado a mano queda sin vincular (sin
+// accountId) y su cuenta no puede hablar en el chat. Ni crear otro
+// perfil (salen dos) ni unirse (joinHousehold solo adopta perfiles
+// `member`, nunca `admin`) lo arreglan: la cuenta reclama el perfil
+// que ya existe. Aquí lo ejerce Lucía en un grupo nuevo suyo sin
+// miembro (createHousehold sin memberName no crea perfil): tiene
+// acceso como propietaria pero ningún perfil. No se registra otra
+// cuenta (la suite ya hace 10 registros y el límite por IP es 10/h)
+// ni se crea el grupo con Pablo (ya lleva 3 grupos creados y el tope
+// por cuenta es 5, y las secciones de después crean más).
+const rocioHouse = await call("createHousehold", { name: "Casa de Rocío" }, luciaToken);
+const rocioHouseId = rocioHouse.id;
+const rocioState0 = await call("getState", { householdId: rocioHouseId }, luciaToken);
+eq(rocioState0.members.length, 0, "crear grupo sin memberName no crea perfil");
+eq(rocioState0.myMemberId, null, "getState dice myMemberId null sin perfil propio");
+// El perfil creado a mano queda sin vincular (sin accountId), admin y
+// sin cuenta, como le pasó a Rocío en la app antes de la 1.0.39.
+const rocioPerfil = await call("createMember", { name: "Rocío", color: "#db2777", role: "admin", householdId: rocioHouseId }, luciaToken);
+const rocioState1 = await call("getState", { householdId: rocioHouseId }, luciaToken);
+eq(rocioState1.members.find((m) => m.id === rocioPerfil.id)?.linked, false, "el perfil creado a mano sale sin vincular (linked false)");
+eq(rocioState1.myMemberId, null, "sin vincular, myMemberId sigue null");
+// Nadie sin acceso al grupo puede reclamarlo.
+await expectError(
+  "sin acceso al grupo no se puede reclamar",
+  () => call("claimMember", { id: rocioPerfil.id }, pabloToken),
+  "No tienes acceso",
+);
+// Reclamarlo: el rol admin se mantiene y el chat ya funciona.
+const claimed = await call("claimMember", { id: rocioPerfil.id }, luciaToken);
+eq(claimed.id, rocioPerfil.id, "claimMember devuelve el perfil reclamado");
+const rocioState2 = await call("getState", { householdId: rocioHouseId }, luciaToken);
+eq(rocioState2.myMemberId, rocioPerfil.id, "tras reclamar, myMemberId es el perfil");
+eq(rocioState2.members.find((m) => m.id === rocioPerfil.id)?.linked, true, "tras reclamar, linked true");
+eq(rocioState2.members.find((m) => m.id === rocioPerfil.id)?.role, "admin", "tras reclamar, el rol admin se mantiene");
+const chatMsg = await call("sendChatMessage", { householdId: rocioHouseId, memberId: rocioPerfil.id, text: "Hola" }, luciaToken);
+check("tras reclamar, el chat acepta su mensaje", typeof chatMsg.id === "number");
+// El chat solo deja un mensaje por segundo por cuenta: esperar a que
+// pase la ventana para que la sección de chat que viene después no se
+// coma el límite con el primer mensaje de Lucía.
+await new Promise((r) => setTimeout(r, 1200));
+// Reclamarlo otra vez ya no vale: ya está vinculado.
+await expectError(
+  "reclamar un perfil ya vinculado se rechaza",
+  () => call("claimMember", { id: rocioPerfil.id }, luciaToken),
+  "ya está vinculado",
+);
+// Con perfil propio, reclamar otro perfil del grupo choca con S-12.
+const otroPerfil = await call("createMember", { name: "Otro", color: "#0284c7", role: "member", householdId: rocioHouseId }, luciaToken);
+await expectError(
+  "con perfil propio, reclamar otro choca con S-12",
+  () => call("claimMember", { id: otroPerfil.id }, luciaToken),
+  "Ya tienes un perfil",
+);
+// Reclamar un perfil que no existe.
+await expectError(
+  "reclamar un perfil inexistente se rechaza",
+  () => call("claimMember", { id: 999999 }, luciaToken),
+  "no existe",
+);
 
 await expectError(
   "Lucía no puede crear producto en «Mi hogar» de Pablo",
