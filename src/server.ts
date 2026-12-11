@@ -205,17 +205,29 @@ console.log(
 );
 
 // ---------- IP del cliente y límite global (S-3/S-B6) ----------
-// En Render la IP real viene en `x-forwarded-for` (el primer valor;
-// el resto son proxies). En local, la de la conexión. Solo se usa
-// para límites de velocidad; nunca se registra ni se devuelve.
+// En Render la IP real viene en `x-forwarded-for`: Render añade al
+// final de la lista la IP de la conexión que le llegó, así que el
+// ÚLTIMO valor es el de confianza (S2-H2, security review 1.0.44). El
+// primer valor lo escribe el cliente a mano y no se puede creer: antes
+// se cogía el primero y rotándolo se evadían todos los límites por IP
+// (y se podía quemar la cuota de otra IP). En local, sin proxy, no hay
+// cabecera y se usa la IP de la conexión. Solo se usa para límites de
+// velocidad; nunca se registra ni se devuelve.
+// Los límites por IP son solo una capa secundaria: el límite por email
+// es el que protege de verdad (una IP puede ser compartida por muchas
+// personas detrás de un CGNAT).
 function clientIp(
   req: Request,
   server: { requestIP: (req: Request) => { address: string } | null },
 ): string | null {
   const forwarded = req.headers.get("x-forwarded-for");
   if (forwarded) {
-    const first = forwarded.split(",")[0]?.trim();
-    if (first) return first;
+    const parts = forwarded
+      .split(",")
+      .map((p) => p.trim())
+      .filter((p) => p.length > 0);
+    const last = parts[parts.length - 1];
+    if (last) return last;
   }
   try {
     return server.requestIP(req)?.address ?? null;

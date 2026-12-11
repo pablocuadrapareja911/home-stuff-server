@@ -208,6 +208,10 @@ export const products = pgTable(
     packageQuantity: doublePrecision("package_quantity").notNull(),
     currentQuantity: doublePrecision("current_quantity").notNull(),
     unit: text("unit").notNull(),
+    // Unidad del envase (v1.0.44, migración 0012): puede ser distinta
+    // de `unit` (la de la cantidad actual), p. ej. envase 1 kg y ahora
+    // 200 g. NULL en productos viejos: se lee como `unit`.
+    packageUnit: text("package_unit"),
     lowThreshold: integer("low_threshold").notNull().default(20),
     ingredients: text("ingredients"),
     // JSON: {energyKcal, protein, fat, saturatedFat, carbs, sugars, fiber, salt} por 100 g/ml
