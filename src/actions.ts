@@ -283,9 +283,15 @@ const productOut = z.object({
   unit: z.string(),
   packageUnit: z.string(),
   lowThreshold: z.number(),
+  // v1.0.48: modo del aviso de poco stock ('percent' = % del envase,
+  // como siempre; 'amount' = cantidad en la unidad actual) y, en modo
+  // cantidad, el umbral en esa unidad.
+  lowStockMode: z.enum(["percent", "amount"]),
+  lowStockAmount: z.number().nullable(),
   ingredients: z.string().nullable(),
   nutrition: nutritionSchema.nullable(),
   notes: z.string().nullable(),
+  manufacturerInstructions: z.string().nullable(),
   aiAnalysis: aiAnalysisSchema.nullable(),
   photoUrl: z.string().nullable(),
   nutritionPhotoUrl: z.string().nullable(),
@@ -1981,9 +1987,16 @@ const productFields = {
   // Unidad del envase (v1.0.44): si no viene, es la misma que `unit`.
   packageUnit: unitField.optional(),
   lowThreshold: z.number().int().min(1).max(100).default(20),
+  // v1.0.48 (petición de Rocío): el aviso de «a punto de acabarse»
+  // puede ser por % del envase (como siempre) o por cantidad en la
+  // unidad actual del producto (p. ej. avisar cuando queden 2
+  // paquetes). Sin modo, es porcentaje con el % de siempre.
+  lowStockMode: z.enum(["percent", "amount"]).default("percent"),
+  lowStockAmount: z.number().positive().max(1_000_000).nullable().optional(),
   ingredients: optText(4000),
   nutrition: nutritionSchema.nullable().optional(),
   notes: optText(1000),
+  manufacturerInstructions: optText(4000),
   typicalDurationDays: z.number().positive().max(3650).nullable().optional(),
 };
 
@@ -2331,9 +2344,12 @@ export const Actions = {
           unit: p.unit,
           packageUnit: p.packageUnit ?? p.unit,
           lowThreshold: p.lowThreshold,
+          lowStockMode: p.lowStockMode ?? "percent",
+          lowStockAmount: p.lowStockAmount,
           ingredients: p.ingredients,
           nutrition: parseJson<z.infer<typeof nutritionSchema>>(p.nutrition),
           notes: p.notes,
+          manufacturerInstructions: p.manufacturerInstructions,
           aiAnalysis: parseJson<z.infer<typeof aiAnalysisSchema>>(p.aiAnalysis),
           photoUrl: await blobUrl(ctx, p.photoBlobKey),
           nutritionPhotoUrl: await blobUrl(ctx, p.nutritionPhotoBlobKey),
@@ -3352,6 +3368,11 @@ export const Actions = {
         await assertActingMember(db, account, args.householdId, args.memberId);
       }
       const hid = args.householdId;
+      // v1.0.48: en modo cantidad, el umbral es obligatorio: sin
+      // cantidad, el aviso no sonaría nunca.
+      if (args.lowStockMode === "amount" && args.lowStockAmount == null) {
+        throw new Error("Indica la cantidad a partir de la que avisar.");
+      }
       // S-8: como mucho 1.000 productos por grupo.
       await assertHouseholdCap(db, "products", hid, 1000, "productos");
       const photoBlobKey = args.photo
@@ -3382,9 +3403,15 @@ export const Actions = {
                 unit: args.unit,
                 packageUnit: args.packageUnit ?? args.unit,
                 lowThreshold: args.lowThreshold,
+                lowStockMode: args.lowStockMode,
+                lowStockAmount:
+                  args.lowStockMode === "amount"
+                    ? (args.lowStockAmount ?? null)
+                    : null,
                 ingredients: args.ingredients ?? null,
                 nutrition: args.nutrition ? JSON.stringify(args.nutrition) : null,
                 notes: args.notes ?? null,
+                manufacturerInstructions: args.manufacturerInstructions ?? null,
                 typicalDurationDays: args.typicalDurationDays ?? null,
                 photoBlobKey,
                 nutritionPhotoBlobKey,
@@ -3441,9 +3468,12 @@ export const Actions = {
       unit: unitField.optional(),
       packageUnit: unitField.optional(),
       lowThreshold: z.number().int().min(1).max(100).optional(),
+      lowStockMode: z.enum(["percent", "amount"]).optional(),
+      lowStockAmount: z.number().positive().max(1_000_000).nullable().optional(),
       ingredients: optText(4000),
       nutrition: nutritionSchema.nullable().optional(),
       notes: optText(1000),
+      manufacturerInstructions: optText(4000),
       typicalDurationDays: z.number().positive().max(3650).nullable().optional(),
       photo: imageInput.nullable().optional(),
       nutritionPhoto: imageInput.nullable().optional(),
@@ -3455,6 +3485,16 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
       const product = await assertProductAccess(db, account, args.id);
+      // v1.0.48: en modo cantidad, el umbral es obligatorio (vale el
+      // que ya tenía el producto si no se cambia ahora).
+      const effMode = args.lowStockMode ?? product.lowStockMode ?? "percent";
+      const effAmount =
+        args.lowStockAmount !== undefined
+          ? args.lowStockAmount
+          : product.lowStockAmount;
+      if (effMode === "amount" && effAmount == null) {
+        throw new Error("Indica la cantidad a partir de la que avisar.");
+      }
       const { id, photo, nutritionPhoto, ingredientsPhoto, sessionToken: _st, ...fields } =
         args;
       const set: Record<string, unknown> = { updatedAt: new Date() };
@@ -4037,9 +4077,13 @@ export const Actions = {
               unit: cp.unit,
               packageUnit: cp.packageUnit ?? cp.unit,
               lowThreshold: cp.lowThreshold,
+              lowStockMode: cp.lowStockMode,
+              lowStockAmount:
+                cp.lowStockMode === "amount" ? (cp.lowStockAmount ?? null) : null,
               ingredients: cp.ingredients ?? null,
               nutrition: cp.nutrition ? JSON.stringify(cp.nutrition) : null,
               notes: cp.notes ?? null,
+              manufacturerInstructions: cp.manufacturerInstructions ?? null,
               typicalDurationDays: cp.typicalDurationDays ?? null,
               photoBlobKey: photoKeys.photoBlobKey,
               nutritionPhotoBlobKey: photoKeys.nutritionPhotoBlobKey,
