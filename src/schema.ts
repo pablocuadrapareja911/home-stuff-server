@@ -213,10 +213,24 @@ export const products = pgTable(
     // 200 g. NULL en productos viejos: se lee como `unit`.
     packageUnit: text("package_unit"),
     lowThreshold: integer("low_threshold").notNull().default(20),
+    // Aviso de poco stock por cantidad (v1.0.48, migración 0013):
+    // 'percent' usa lowThreshold (% del envase, como siempre) y
+    // 'amount' avisa cuando la cantidad actual baja de
+    // lowStockAmount (en la unidad actual del producto, p. ej. 2
+    // paquetes). Los productos viejos quedan en 'percent'.
+    lowStockMode: text("low_stock_mode")
+      .notNull()
+      .default("percent")
+      .$type<"percent" | "amount">(),
+    lowStockAmount: doublePrecision("low_stock_amount"),
     ingredients: text("ingredients"),
     // JSON: {energyKcal, protein, fat, saturatedFat, carbs, sugars, fiber, salt} por 100 g/ml
     nutrition: text("nutrition"),
     notes: text("notes"),
+    // Instrucciones del fabricante (v1.0.48, migración 0013): lo que
+    // dice el fabricante (abrir 10 min antes, consumir en 48 h…),
+    // distinto de `notes`, que son observaciones personales.
+    manufacturerInstructions: text("manufacturer_instructions"),
     // JSON: {positives[], improvements[], additives[], processingLevel, summary}
     aiAnalysis: text("ai_analysis"),
     photoBlobKey: text("photo_blob_key"),
