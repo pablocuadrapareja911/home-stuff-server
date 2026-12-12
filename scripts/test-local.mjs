@@ -101,8 +101,8 @@ const health = await fetch(`${BASE}/health`).then((r) => r.json());
 eq(health.ok, true, "health.ok");
 eq(health.db, "postgres", "health.db = postgres");
 eq(health.storage, "disk", "health.storage = disk (sin credenciales Supabase)");
-eq(health.actions, 56, "health.actions = 56");
-eq(health.version, "1.0.33", "health.version = 1.0.33 (desde package.json)");
+eq(health.actions, 57, "health.actions = 57 (56 + leaveHousehold, v1.0.35)");
+eq(health.version, "1.0.35", "health.version = 1.0.35 (desde package.json)");
 const healthRes = await fetch(`${BASE}/health`);
 check("cabecera Strict-Transport-Security", (healthRes.headers.get("strict-transport-security") ?? "").startsWith("max-age=31536000"));
 eq(healthRes.headers.get("x-content-type-options"), "nosniff", "cabecera X-Content-Type-Options: nosniff");
@@ -257,14 +257,78 @@ await expectError(
     ),
   "administrador",
 );
-// El admin sí puede actuar como otro miembro y gestionar miembros.
-const asLucia = await call(
-  "addShoppingItem",
-  { freeName: "Pan", quantity: 1, unit: "ud", requestedBy: luciaMemberId },
+// v1.0.44 — privacidad de perfiles: ni un admin actúa como otro
+// adulto con cuenta propia, ni edita sus datos personales. Actuar
+// como un miembro sin cuenta (niño) sí, si es admin; y el rol se
+// sigue pudiendo cambiar.
+await expectError(
+  "el admin no puede actuar como otro miembro con cuenta",
+  () =>
+    call(
+      "addShoppingItem",
+      { freeName: "Pan", quantity: 1, unit: "ud", requestedBy: luciaMemberId },
+      pabloToken,
+    ),
+  "actuar",
+);
+await expectError(
+  "el admin no puede editar los datos personales de otro miembro",
+  () =>
+    call(
+      "updateMember",
+      { id: luciaMemberId, preferences: "sin picante" },
+      pabloToken,
+    ),
+  "propio",
+);
+// El propio miembro sí edita sus datos personales.
+await call(
+  "updateMember",
+  { id: luciaMemberId, preferences: "sin picante" },
+  luciaToken,
+);
+const luciaStatePrefs = await call("getState", { householdId: suegraId }, luciaToken);
+eq(
+  luciaStatePrefs.members.find((m) => m.id === luciaMemberId)?.preferences,
+  "sin picante",
+  "el propio miembro sí edita sus preferencias",
+);
+// Un miembro sin cuenta (niño): un miembro normal no lo edita.
+const nino = await call(
+  "createMember",
+  { name: "Niño", color: "#059669", role: "member", householdId: suegraId },
   pabloToken,
 );
-check("el admin puede actuar como otro miembro", typeof asLucia.id === "number");
-await call("removeShoppingItem", { id: asLucia.id }, pabloToken);
+await expectError(
+  "un miembro normal no edita un perfil sin cuenta",
+  () =>
+    call(
+      "updateMember",
+      { id: nino.id, preferences: "sin lactosa" },
+      luciaToken,
+    ),
+  "administrador",
+);
+// El admin sí actúa como el niño sin cuenta y edita su perfil.
+const asNino = await call(
+  "addShoppingItem",
+  { freeName: "Pan", quantity: 1, unit: "ud", requestedBy: nino.id },
+  pabloToken,
+);
+check("el admin sí puede actuar como un miembro sin cuenta", typeof asNino.id === "number");
+await call("removeShoppingItem", { id: asNino.id }, pabloToken);
+await call(
+  "updateMember",
+  { id: nino.id, preferences: "sin lactosa" },
+  pabloToken,
+);
+const ninoState = await call("getState", { householdId: suegraId }, pabloToken);
+eq(
+  ninoState.members.find((m) => m.id === nino.id)?.preferences,
+  "sin lactosa",
+  "el admin sí edita el perfil de un miembro sin cuenta",
+);
+await call("deleteMember", { id: nino.id }, pabloToken);
 await call("updateMember", { id: luciaMemberId, role: "admin" }, pabloToken);
 const suegraState2 = await call("getState", { householdId: suegraId }, pabloToken);
 eq(
