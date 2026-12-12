@@ -84,6 +84,13 @@
       "when": 1797019026422,
       "tag": "0012_package_unit_v1044",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1797116292081,
+      "tag": "0013_low_stock_mode_manufacturer_instructions",
+      "breakpoints": true
     }
   ],
   "version": "7"
