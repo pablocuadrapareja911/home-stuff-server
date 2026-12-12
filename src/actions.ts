@@ -1200,6 +1200,98 @@ async function assertHouseholdAdmin(
   );
 }
 
+/** Versión sin excepción de `assertHouseholdAdmin`: true si la cuenta
+ * es administradora del grupo (lo creó o su perfil ahí es admin). */
+async function isHouseholdAdmin(
+  db: Db,
+  account: AccountRow,
+  hid: number,
+): Promise<boolean> {
+  try {
+    await assertHouseholdAdmin(db, account, hid);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ---------- Único administrador (M6, v1.0.47) ----------
+// Un miembro cuenta como administrador si su rol es "admin" O si su
+// cuenta creó el grupo (`createdByAccountId`): el creador es admin por
+// bypass aunque su perfil tenga rol "member" (ver assertHouseholdAdmin).
+// Contar solo por rol dejaría al grupo sin admin de verdad en ese caso.
+/** Miembros del grupo que cuentan como administradores. */
+async function adminMembers(
+  db: Db,
+  hid: number,
+): Promise<Array<typeof schema.members.$inferSelect>> {
+  const houseRows = await db
+    .select()
+    .from(schema.households)
+    .where(eq(schema.households.id, hid))
+    .limit(1);
+  const house = houseRows[0];
+  const all = await db
+    .select()
+    .from(schema.members)
+    .where(eq(schema.members.householdId, hid));
+  return all.filter(
+    (m) =>
+      m.role === "admin" ||
+      (m.accountId != null && m.accountId === house?.createdByAccountId),
+  );
+}
+
+/** True si el miembro es el único administrador del grupo. */
+async function isSoleAdmin(db: Db, memberId: number): Promise<boolean> {
+  const rows = await db
+    .select()
+    .from(schema.members)
+    .where(eq(schema.members.id, memberId))
+    .limit(1);
+  const member = rows[0];
+  if (!member || member.householdId == null) return false;
+  const admins = await adminMembers(db, member.householdId);
+  return admins.length === 1 && admins[0]?.id === memberId;
+}
+
+// ---------- Fotos del grupo (S3-H2, v1.0.47) ----------
+// Las fotos de un grupo viven en productos (foto principal, foto de
+// nutrición y foto de ingredientes), recetas y planes de comidas.
+// Miembros y grupo NO tienen foto (solo color y nombre), así que no
+// hay nada que borrar ahí. La foto de perfil de la CUENTA
+// (accounts.photoBlobKey) NO es del grupo y NO se toca (S3-H3, fuera
+// de alcance): una cuenta puede pertenecer a varios grupos.
+/** Claves de todas las fotos ligadas a un grupo (sin duplicados). */
+async function householdPhotoKeys(db: Db, hid: number): Promise<string[]> {
+  const keys: Array<string | null> = [];
+  const prods = await db
+    .select({
+      photoBlobKey: schema.products.photoBlobKey,
+      nutritionPhotoBlobKey: schema.products.nutritionPhotoBlobKey,
+      ingredientsPhotoBlobKey: schema.products.ingredientsPhotoBlobKey,
+    })
+    .from(schema.products)
+    .where(eq(schema.products.householdId, hid));
+  for (const p of prods)
+    keys.push(
+      p.photoBlobKey,
+      p.nutritionPhotoBlobKey,
+      p.ingredientsPhotoBlobKey,
+    );
+  const recipes = await db
+    .select({ photoBlobKey: schema.recipes.photoBlobKey })
+    .from(schema.recipes)
+    .where(eq(schema.recipes.householdId, hid));
+  for (const r of recipes) keys.push(r.photoBlobKey);
+  const plans = await db
+    .select({ photoBlobKey: schema.mealPlans.photoBlobKey })
+    .from(schema.mealPlans)
+    .where(eq(schema.mealPlans.householdId, hid));
+  for (const p of plans) keys.push(p.photoBlobKey);
+  return [...new Set(keys.filter((k): k is string => k != null))];
+}
+
 // ---------- "Actuar como" (revisión 2026-12-10, endurecido 1.0.34) ----------
 // El cliente pasa el miembro activo en casi todas las acciones
 // (`memberId`, `requestedBy`, `boughtBy`, `createdBy`, `proposedBy`…).
@@ -2579,6 +2671,19 @@ export const Actions = {
       if (args.role !== undefined && args.role !== target.role) {
         await assertHouseholdAdmin(db, account, hid);
       }
+      // M6 (v1.0.47): quitarle el admin al único administrador dejaría
+      // al grupo sin nadie que lo gestione (ni borrarlo, ni cambiar
+      // roles, ni invitar). Se rechaza con explicación; para degradar a
+      // alguien primero tiene que haber otro admin.
+      if (
+        args.role === "member" &&
+        target.role === "admin" &&
+        (await isSoleAdmin(db, args.id))
+      ) {
+        throw new Error(
+          "No puedes quitarle el administrador al único administrador del grupo. Nombra antes a otro administrador.",
+        );
+      }
       // Campos personales (nombre, color, preferencias, notas, v1.0.44):
       // solo la propia cuenta vinculada al miembro; un admin solo los
       // toca en perfiles SIN cuenta (niños) que gestiona. Ni un admin
@@ -2651,6 +2756,14 @@ export const Actions = {
       if (all.length <= 1) {
         throw new Error("El grupo debe tener al menos un miembro.");
       }
+      // M6 (v1.0.47): borrar al único administrador dejaría al grupo
+      // sin nadie que lo gestione. Se rechaza con explicación; para
+      // borrarlo primero tiene que haber otro administrador.
+      if (await isSoleAdmin(db, args.id)) {
+        throw new Error(
+          "No se puede borrar al único administrador del grupo. Nombra antes a otro administrador.",
+        );
+      }
       await inTransaction(db, [
         (tx) =>
           tx
@@ -2664,6 +2777,10 @@ export const Actions = {
           tx
             .delete(schema.proposalVotes)
             .where(eq(schema.proposalVotes.memberId, args.id)),
+        (tx) =>
+          tx
+            .delete(schema.proposalComments)
+            .where(eq(schema.proposalComments.memberId, args.id)),
         (tx) =>
           tx
             .delete(schema.productRatings)
@@ -2698,10 +2815,162 @@ export const Actions = {
             .update(schema.stockMovements)
             .set({ memberId: null })
             .where(eq(schema.stockMovements.memberId, args.id)),
+        // Las recetas y comidas que creó siguen en el grupo, solo pierden
+        // el autor (antes, borrar a su autor fallaba por clave foránea).
+        (tx) =>
+          tx
+            .update(schema.recipes)
+            .set({ createdBy: null })
+            .where(eq(schema.recipes.createdBy, args.id)),
+        (tx) =>
+          tx
+            .update(schema.mealPlans)
+            .set({ createdBy: null })
+            .where(eq(schema.mealPlans.createdBy, args.id)),
         (tx) => tx.delete(schema.members).where(eq(schema.members.id, args.id)),
       ]);
       ctx.invalidateQueries();
       return { ok: true as const };
+    },
+  }),
+
+  // ---------- Salir del grupo (M6, v1.0.47) ----------
+  // Un miembro normal puede salir del grupo por sí mismo: hasta ahora
+  // solo un admin podía borrar perfiles (deleteMember), así que un
+  // miembro no podía irse solo. Al salir se borra su perfil con la
+  // misma limpieza que deleteMember. Qué pasa con lo suyo (la opción
+  // más segura para el resto del hogar): sus propuestas se borran (eran
+  // sugerencias suyas y proposedBy no admite null); sus comentarios y
+  // mensajes de chat también; las recetas y comidas que creó SE QUEDAN
+  // en el grupo, solo pierden el autor (createdBy a null), para que el
+  // resto no pierda su planificador ni sus recetas; su historial
+  // (actividad y movimientos de stock) se conserva sin autor.
+  // Límites: el creador del grupo NO puede salir (S1-H1: su perfil no
+  // se puede borrar; para cerrar el grupo debe borrarlo, y necesita
+  // tener otro grupo); el único administrador tampoco (M6: dejaría al
+  // grupo sin admin); ni el último miembro (el grupo debe tener al
+  // menos un miembro).
+  leaveHousehold: defineAction({
+    description:
+      "El miembro con sesión sale del grupo: borra su propio perfil y sus datos personales. No puede salir el creador del grupo, ni el único administrador, ni el último miembro.",
+    request: z.object({
+      householdId: z.number().int().positive(),
+      ...sessionField,
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      // Otro grupo de la cuenta al que cambiar tras salir (el primero
+      // accesible). Null si no le queda ningún grupo: el cliente vuelve
+      // a pedir el estado y getState crea uno nuevo con su miembro.
+      switchedToHouseholdId: z.number().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const account = await requireSession(db, args.sessionToken);
+      await assertHouseholdAccess(db, account, args.householdId);
+      const mine = await myMemberIn(db, account, args.householdId);
+      if (!mine) throw new Error("No tienes perfil en ese grupo.");
+      const houseRows = await db
+        .select()
+        .from(schema.households)
+        .where(eq(schema.households.id, args.householdId))
+        .limit(1);
+      // S1-H1: el perfil del creador no se puede borrar, tampoco por sí
+      // mismo al salir. Para cerrar el grupo que creó debe borrarlo.
+      if (
+        mine.accountId != null &&
+        houseRows[0]?.createdByAccountId === mine.accountId
+      ) {
+        throw new Error(
+          "No puedes salir del grupo que creaste. Para cerrarlo, bórralo desde Grupos (necesitas tener otro grupo).",
+        );
+      }
+      // M6: el único administrador no puede salir dejando al grupo sin
+      // admin; un administrador con otro admin sí puede salir.
+      if (await isSoleAdmin(db, mine.id)) {
+        throw new Error(
+          "Eres el único administrador del grupo. Nombra antes a otro administrador para poder salir.",
+        );
+      }
+      const all = await db
+        .select()
+        .from(schema.members)
+        .where(eq(schema.members.householdId, args.householdId));
+      if (all.length <= 1) {
+        throw new Error(
+          "Eres el único miembro del grupo. Para dejarlo, borra el grupo (necesitas tener otro grupo).",
+        );
+      }
+      const ids = await accessibleHouseholdIds(db, account);
+      const others = ids.filter((x) => x !== args.householdId);
+      await inTransaction(db, [
+        (tx) =>
+          tx
+            .delete(schema.memberPortions)
+            .where(eq(schema.memberPortions.memberId, mine.id)),
+        (tx) =>
+          tx
+            .delete(schema.mealParticipants)
+            .where(eq(schema.mealParticipants.memberId, mine.id)),
+        (tx) =>
+          tx
+            .delete(schema.proposalVotes)
+            .where(eq(schema.proposalVotes.memberId, mine.id)),
+        (tx) =>
+          tx
+            .delete(schema.proposalComments)
+            .where(eq(schema.proposalComments.memberId, mine.id)),
+        (tx) =>
+          tx
+            .delete(schema.productRatings)
+            .where(eq(schema.productRatings.memberId, mine.id)),
+        (tx) =>
+          tx
+            .delete(schema.mealProposals)
+            .where(eq(schema.mealProposals.proposedBy, mine.id)),
+        (tx) =>
+          tx
+            .delete(schema.chatMessages)
+            .where(eq(schema.chatMessages.memberId, mine.id)),
+        (tx) =>
+          tx
+            .delete(schema.chatReads)
+            .where(eq(schema.chatReads.memberId, mine.id)),
+        (tx) =>
+          tx
+            .delete(schema.shoppingItems)
+            .where(eq(schema.shoppingItems.requestedBy, mine.id)),
+        (tx) =>
+          tx
+            .delete(schema.purchases)
+            .where(eq(schema.purchases.boughtBy, mine.id)),
+        (tx) =>
+          tx
+            .update(schema.activityLog)
+            .set({ memberId: null })
+            .where(eq(schema.activityLog.memberId, mine.id)),
+        (tx) =>
+          tx
+            .update(schema.stockMovements)
+            .set({ memberId: null })
+            .where(eq(schema.stockMovements.memberId, mine.id)),
+        (tx) =>
+          tx
+            .update(schema.recipes)
+            .set({ createdBy: null })
+            .where(eq(schema.recipes.createdBy, mine.id)),
+        (tx) =>
+          tx
+            .update(schema.mealPlans)
+            .set({ createdBy: null })
+            .where(eq(schema.mealPlans.createdBy, mine.id)),
+        (tx) => tx.delete(schema.members).where(eq(schema.members.id, mine.id)),
+      ]);
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        switchedToHouseholdId: (others[0] as number | undefined) ?? null,
+      };
     },
   }),
 
@@ -4705,6 +4974,26 @@ export const Actions = {
       if (!planRow) throw new Error("La comida planificada no existe.");
       if (planRow.householdId != null)
         await assertHouseholdAccess(db, account, planRow.householdId);
+      // M3 (v1.0.47): una comida planificada solo la borra su autor o
+      // un admin del grupo. Sin autor registrado (createdBy null, planes
+      // viejos) solo un admin puede borrarla: sin autor no se puede
+      // comprobar que quien borra es quien la puso.
+      const planHid =
+        planRow.householdId ??
+        (planRow.createdBy != null
+          ? await memberHouseholdId(db, planRow.createdBy)
+          : null);
+      if (planHid == null)
+        throw new Error("No se puede determinar el grupo de esta comida.");
+      const myPlanMember = await myMemberIn(db, account, planHid);
+      const planAdmin = await isHouseholdAdmin(db, account, planHid);
+      const planAuthor =
+        planRow.createdBy != null && planRow.createdBy === myPlanMember?.id;
+      if (!planAuthor && !planAdmin) {
+        throw new Error(
+          "Solo quien planificó la comida o un administrador puede borrarla.",
+        );
+      }
       await inTransaction(db, [
         (tx) =>
           tx
@@ -4758,6 +5047,24 @@ export const Actions = {
       for (const p of plans) {
         if (p.householdId != null && p.householdId !== hid)
           throw new Error("La serie mezcla grupos distintos.");
+      }
+      // M3 (v1.0.47): una serie solo la borra quien la creó (autor de
+      // TODAS sus apariciones) o un admin. Si alguna aparición no tiene
+      // autor registrado o es de otro, solo un admin puede borrarla.
+      if (hid != null) {
+        const mySeriesMember = await myMemberIn(db, account, hid);
+        const seriesAdmin = await isHouseholdAdmin(db, account, hid);
+        const seriesAuthor =
+          plans.length > 0 &&
+          plans.every(
+            (p) =>
+              p.createdBy != null && p.createdBy === mySeriesMember?.id,
+          );
+        if (!seriesAuthor && !seriesAdmin) {
+          throw new Error(
+            "Solo quien creó la serie o un administrador puede borrarla.",
+          );
+        }
       }
       const ids = plans.map((p) => p.id);
       await inTransaction(db, [
@@ -5257,6 +5564,18 @@ export const Actions = {
       if (!propRow) throw new Error("La propuesta no existe.");
       if (propRow.householdId != null)
         await assertHouseholdAccess(db, account, propRow.householdId);
+      // M3 (v1.0.47): una propuesta solo la borra su autor o un admin
+      // del grupo. Antes cualquier miembro borraba la propuesta de otro.
+      const propHid =
+        propRow.householdId ??
+        (await memberHouseholdId(db, propRow.proposedBy));
+      const myPropMember = await myMemberIn(db, account, propHid);
+      const propAdmin = await isHouseholdAdmin(db, account, propHid);
+      if (propRow.proposedBy !== myPropMember?.id && !propAdmin) {
+        throw new Error(
+          "Solo quien propuso el plato o un administrador puede borrar esta propuesta.",
+        );
+      }
       await inTransaction(db, [
         (tx) =>
           tx
@@ -5708,10 +6027,17 @@ export const Actions = {
           "No puedes borrar tu único grupo. Crea otro grupo antes, o únete a uno, para poder borrar este.",
         );
       }
+      // S3-H2 (v1.0.47): las fotos del grupo se recogen ANTES de borrar
+      // las filas (después ya no se sabría qué borrar) y se borran del
+      // almacenamiento DESPUÉS de borrar los datos: antes quedaban en el
+      // bucket público para siempre y se seguían sirviendo sin
+      // autenticación aunque el grupo ya no existiera.
+      const photoKeys = await householdPhotoKeys(db, args.id);
       // Todo o nada en una transacción: las mismas sentencias que al
       // borrar una cuenta (ver deleteHouseholdContents), incluido el
       // grupo en sí.
       await inTransaction(db, [(tx) => deleteHouseholdContents(tx, args.id)]);
+      await deleteUploadedBlobs(ctx, photoKeys);
       ctx.invalidateQueries();
       return { ok: true as const, switchedToHouseholdId: others[0] as number };
     },
@@ -5923,6 +6249,14 @@ export const Actions = {
           .from(schema.recipes)
           .where(inArray(schema.recipes.householdId, orphanIds));
         for (const r of orphanRecipes) orphanPhotoKeys.push(r.photoBlobKey);
+        // S3-H2 (v1.0.47): también las fotos de los planes de comidas
+        // de los grupos huérfanos (antes se olvidaban y quedaban
+        // públicas al borrar la cuenta).
+        const orphanPlans = await db
+          .select({ photoBlobKey: schema.mealPlans.photoBlobKey })
+          .from(schema.mealPlans)
+          .where(inArray(schema.mealPlans.householdId, orphanIds));
+        for (const p of orphanPlans) orphanPhotoKeys.push(p.photoBlobKey);
       }
       await inTransaction(db, [
         // Sesiones: revocadas todas, incluida la actual.
