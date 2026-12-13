@@ -5121,6 +5121,308 @@ export const Actions = {
     },
   }),
 
+  updateMealPlan: defineAction({
+    description:
+      "Cambia la fecha y/o la franja de una comida planificada, o los días y la fecha de fin de toda su serie repetida (v1.0.50, petición de Pablo: una vez creada, poder modificar los días sin borrar y crear de nuevo). Solo el autor o un admin (M3). En una serie, las apariciones ya preparadas se quedan como están y las demás se regeneran con los días nuevos; una comida suelta que se mueve se separa de su serie.",
+    request: z.object({
+      mealPlanId: z.number().int().positive(),
+      /** "single" = solo esta comida; "series" = toda la serie. */
+      scope: z.enum(["single", "series"]).default("single"),
+      /** Nueva fecha (solo scope single). */
+      date: dateField.optional(),
+      /** Nueva franja (una comida o toda la serie). */
+      mealSlot: mealSlotField.optional(),
+      /** Días de la semana de la serie (0=domingo…6=sábado, scope series). */
+      repeatDays: z.array(z.number().int().min(0).max(6)).min(1).max(7).optional(),
+      /** Nueva fecha de fin de la serie (scope series). */
+      repeatUntil: dateField.optional(),
+      ...sessionField,
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      /** Id de la comida movida (scope single) o de la primera creada. */
+      id: z.number().nullable(),
+      created: z.number(),
+      skipped: z.number(),
+      repeatUntil: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const account = await requireSession(db, args.sessionToken);
+      const planRows = await db
+        .select()
+        .from(schema.mealPlans)
+        .where(eq(schema.mealPlans.id, args.mealPlanId))
+        .limit(1);
+      const plan = planRows[0];
+      if (!plan) throw new Error("La comida planificada no existe.");
+      if (plan.householdId != null)
+        await assertHouseholdAccess(db, account, plan.householdId);
+      const hid =
+        plan.householdId ??
+        (plan.createdBy != null
+          ? await memberHouseholdId(db, plan.createdBy)
+          : null);
+      if (hid == null)
+        throw new Error("No se puede determinar el grupo de esta comida.");
+      const myMember = await myMemberIn(db, account, hid);
+      const admin = await isHouseholdAdmin(db, account, hid);
+      const parseDay = (s: string) => {
+        const [y, m, d] = s.split("-").map(Number);
+        return new Date(Date.UTC(y ?? 1970, (m ?? 1) - 1, d ?? 1));
+      };
+      const fmtDay = (d: Date) => d.toISOString().slice(0, 10);
+      const addDays = (s: string, n: number) => {
+        const d = parseDay(s);
+        d.setUTCDate(d.getUTCDate() + n);
+        return fmtDay(d);
+      };
+
+      if (args.scope === "single") {
+        // M3: solo el autor o un admin mueve la comida de otro.
+        const author =
+          plan.createdBy != null && plan.createdBy === myMember?.id;
+        if (!author && !admin) {
+          throw new Error(
+            "Solo quien planificó la comida o un administrador puede cambiarla.",
+          );
+        }
+        if (plan.preparedAt != null) {
+          throw new Error(
+            "Esa comida ya está preparada: no se puede mover de día.",
+          );
+        }
+        const newDate = args.date ?? plan.date;
+        const newSlot = args.mealSlot ?? plan.mealSlot;
+        if (plan.recipeId != null) {
+          const dup = await db
+            .select({ id: schema.mealPlans.id })
+            .from(schema.mealPlans)
+            .where(
+              and(
+                eq(schema.mealPlans.householdId, hid),
+                eq(schema.mealPlans.date, newDate),
+                eq(schema.mealPlans.mealSlot, newSlot),
+                eq(schema.mealPlans.recipeId, plan.recipeId),
+                ne(schema.mealPlans.id, plan.id),
+              ),
+            )
+            .limit(1);
+          if (dup.length > 0) {
+            throw new Error(
+              "Esa receta ya está planificada para ese día y esa comida.",
+            );
+          }
+        }
+        await db
+          .update(schema.mealPlans)
+          .set({
+            date: newDate,
+            mealSlot: newSlot,
+            // Al mover solo esta comida, se separa de su serie: los
+            // demás días se quedan como estaban.
+            ...(plan.repeatGroupId
+              ? { repeatGroupId: null, repeatRule: null, repeatUntil: null }
+              : {}),
+          })
+          .where(eq(schema.mealPlans.id, plan.id));
+        await logActivityBestEffort(
+          db,
+          plan.createdBy,
+          "plan",
+          `${await memberNameBestEffort(db, plan.createdBy)} ha movido «${plan.dishName}» al ${newDate}`,
+        );
+        ctx.invalidateQueries();
+        return {
+          ok: true as const,
+          id: plan.id,
+          created: 0,
+          skipped: 0,
+          repeatUntil: null,
+        };
+      }
+
+      // --- Toda la serie ---
+      if (!plan.repeatGroupId) {
+        throw new Error("Esa comida no forma parte de una serie repetida.");
+      }
+      const series = await db
+        .select()
+        .from(schema.mealPlans)
+        .where(eq(schema.mealPlans.repeatGroupId, plan.repeatGroupId));
+      if (series.length === 0)
+        throw new Error("No hay ninguna comida en esa serie.");
+      for (const p of series) {
+        if (p.householdId != null && p.householdId !== hid)
+          throw new Error("La serie mezcla grupos distintos.");
+      }
+      // M3: la serie solo la cambia quien la creó (autor de TODAS sus
+      // apariciones) o un admin, igual que al borrarla.
+      const seriesAuthor = series.every(
+        (p) => p.createdBy != null && p.createdBy === myMember?.id,
+      );
+      if (!seriesAuthor && !admin) {
+        throw new Error(
+          "Solo quien creó la serie o un administrador puede cambiarla.",
+        );
+      }
+      const days = [...new Set(args.repeatDays ?? [])];
+      if (days.length === 0) {
+        throw new Error("Elige al menos un día de la semana para la serie.");
+      }
+      const sorted = [...series].sort((a, b) =>
+        a.date < b.date ? -1 : a.date > b.date ? 1 : 0,
+      );
+      const start = sorted[0]!.date;
+      const until =
+        args.repeatUntil ?? plan.repeatUntil ?? sorted[sorted.length - 1]!.date;
+      if (until < start) {
+        throw new Error(
+          "La serie tiene que terminar el mismo día o después de empezar.",
+        );
+      }
+      if (until > addDays(start, 28)) {
+        throw new Error(
+          "La serie puede durar como mucho 4 semanas desde el primer día.",
+        );
+      }
+      const newSlot = args.mealSlot ?? plan.mealSlot;
+      const prepared = series.filter((p) => p.preparedAt != null);
+      const unprepared = series.filter((p) => p.preparedAt == null);
+      // Fechas nuevas: los días elegidos entre el inicio y el fin.
+      const wanted = new Set(days);
+      const dates: string[] = [];
+      for (let d = start; d <= until; d = addDays(d, 1)) {
+        if (wanted.has(parseDay(d).getUTCDay())) dates.push(d);
+      }
+      if (dates.length === 0) {
+        throw new Error(
+          "Con esos días no queda ninguna comida en la serie. Elige otros días o alarga la fecha de fin.",
+        );
+      }
+      // Choques con planes de fuera de la serie (misma receta, día y
+      // franja): esos días se saltan y se cuentan, como al crearla.
+      // Las apariciones ya preparadas de la propia serie también
+      // ocupan su día: no se duplican.
+      const seriesIds = new Set(series.map((p) => p.id));
+      const preparedKeys = new Set(
+        prepared.map((p) => `${p.date}|${p.mealSlot}`),
+      );
+      let colliding = new Set<string>();
+      if (plan.recipeId != null) {
+        const others = await db
+          .select({
+            id: schema.mealPlans.id,
+            date: schema.mealPlans.date,
+            mealSlot: schema.mealPlans.mealSlot,
+          })
+          .from(schema.mealPlans)
+          .where(
+            and(
+              eq(schema.mealPlans.householdId, hid),
+              eq(schema.mealPlans.recipeId, plan.recipeId),
+              eq(schema.mealPlans.mealSlot, newSlot),
+            ),
+          );
+        colliding = new Set(
+          others
+            .filter((o) => !seriesIds.has(o.id))
+            .map((o) => o.date),
+        );
+      }
+      const toCreate = dates.filter(
+        (d) => !colliding.has(d) && !preparedKeys.has(`${d}|${newSlot}`),
+      );
+      const skipped = dates.length - toCreate.length;
+      if (toCreate.length === 0 && unprepared.length > 0) {
+        throw new Error(
+          "Esa receta ya está planificada en todos esos días: la serie se queda como estaba.",
+        );
+      }
+      // Comensales de las apariciones nuevas: los de la comida desde
+      // la que se edita.
+      const participantRows = await db
+        .select()
+        .from(schema.mealParticipants)
+        .where(eq(schema.mealParticipants.mealPlanId, plan.id));
+      const participantIds = participantRows.map((r) => r.memberId);
+      const rule = { kind: "custom" as const, days, until };
+      const effectiveUntil =
+        [...toCreate, ...prepared.map((p) => p.date)].sort().pop() ?? until;
+      // Borrar las no preparadas y crear las nuevas. Las preparadas se
+      // quedan (su consumo ya se descontó) con la regla nueva.
+      if (unprepared.length > 0) {
+        const ids = unprepared.map((p) => p.id);
+        await db
+          .delete(schema.mealParticipants)
+          .where(inArray(schema.mealParticipants.mealPlanId, ids));
+        await db
+          .delete(schema.mealPlans)
+          .where(inArray(schema.mealPlans.id, ids));
+      }
+      let firstId: number | null = null;
+      for (const date of toCreate) {
+        const rows = await db
+          .insert(schema.mealPlans)
+          .values({
+            householdId: hid,
+            date,
+            mealSlot: newSlot,
+            recipeId: plan.recipeId,
+            dishName: plan.dishName,
+            note: plan.note,
+            externalUrl: plan.externalUrl,
+            videoUrl: plan.videoUrl,
+            photoBlobKey: plan.photoBlobKey,
+            createdBy: plan.createdBy,
+            repeatGroupId: plan.repeatGroupId,
+            repeatRule: JSON.stringify(rule),
+            repeatUntil: effectiveUntil,
+          })
+          .returning({ id: schema.mealPlans.id });
+        const inserted = rows[0];
+        if (!inserted) throw new Error("No se pudo actualizar la serie.");
+        if (firstId == null) firstId = inserted.id;
+        if (participantIds.length > 0) {
+          await db.insert(schema.mealParticipants).values(
+            participantIds.map((memberId) => ({
+              mealPlanId: inserted.id,
+              memberId,
+            })),
+          );
+        }
+      }
+      if (prepared.length > 0) {
+        await db
+          .update(schema.mealPlans)
+          .set({
+            repeatRule: JSON.stringify(rule),
+            repeatUntil: effectiveUntil,
+          })
+          .where(
+            inArray(
+              schema.mealPlans.id,
+              prepared.map((p) => p.id),
+            ),
+          );
+      }
+      await logActivityBestEffort(
+        db,
+        plan.createdBy,
+        "plan",
+        `${await memberNameBestEffort(db, plan.createdBy)} ha cambiado los días de «${plan.dishName}» (ahora hasta el ${effectiveUntil})`,
+      );
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        id: firstId,
+        created: toCreate.length,
+        skipped,
+        repeatUntil: effectiveUntil,
+      };
+    },
+  }),
+
   deleteMealPlan: defineAction({
     description: "Elimina una comida planificada y sus participantes.",
     request: z.object({ id: z.number().int().positive(), ...sessionField }),
