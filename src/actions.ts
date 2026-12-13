@@ -516,6 +516,74 @@ function convertQty(
   return null;
 }
 
+/** Familia de una unidad: peso, volumen o ninguna (recuento). */
+function unitFamily(unit: string): "weight" | "volume" | null {
+  const u = unit.trim().toLowerCase();
+  if (u === "mg" || u === "g" || u === "kg") return "weight";
+  if (u === "ml" || u === "cl" || u === "l") return "volume";
+  return null;
+}
+
+/** Puente envase↔recuento (v1.0.49, caso real de Rocío): el pavo
+ * está registrado como 3 «unidades» y cada unidad es un envase de
+ * 90 g, así que en la receta quiere poner 45 g al día. Cuando la
+ * cantidad actual se cuenta en unidades (recuento) y el envase trae
+ * peso o volumen, 1 unidad = packageQuantity en packageUnit y se
+ * puede convertir entre ambas. Si la cantidad actual ya va en peso o
+ * volumen no hay puente: ahí packageQuantity es el envase entero, no
+ * lo que pesa cada gramo. Espejo del cliente (lib.ts). */
+interface PackageBridge {
+  countUnit: string;
+  packageQuantity: number;
+  packageUnit: string;
+}
+
+function packageBridgeOf(product: {
+  unit: string;
+  packageQuantity: number;
+  packageUnit?: string | null;
+}): PackageBridge | null {
+  const countUnit = product.unit.trim().toLowerCase();
+  const pkgUnit = (product.packageUnit ?? product.unit).trim().toLowerCase();
+  if (unitFamily(countUnit) != null) return null;
+  if (unitFamily(pkgUnit) == null) return null;
+  if (!(product.packageQuantity > 0)) return null;
+  return {
+    countUnit,
+    packageQuantity: product.packageQuantity,
+    packageUnit: pkgUnit,
+  };
+}
+
+/** Como convertQty, pero usando el puente del envase cuando hace
+ * falta: 45 g de pavo (envase de 90 g por unidad) son 0,5 unidades,
+ * y 3 unidades son 270 g. */
+function convertForProduct(
+  qty: number,
+  fromUnit: string,
+  toUnit: string,
+  product: {
+    unit: string;
+    packageQuantity: number;
+    packageUnit?: string | null;
+  },
+): number | null {
+  const direct = convertQty(qty, fromUnit, toUnit);
+  if (direct != null) return direct;
+  const bridge = packageBridgeOf(product);
+  if (!bridge) return null;
+  const from = fromUnit.trim().toLowerCase();
+  const to = toUnit.trim().toLowerCase();
+  if (to === bridge.countUnit) {
+    const inPackage = convertQty(qty, from, bridge.packageUnit);
+    if (inPackage != null) return inPackage / bridge.packageQuantity;
+  }
+  if (from === bridge.countUnit) {
+    return convertQty(qty * bridge.packageQuantity, bridge.packageUnit, to);
+  }
+  return null;
+}
+
 /**
  * Ingrediente que llega del cliente (crear o editar receta). Si trae
  * alternativas, el nombre, la cantidad y la unidad guardados son los
@@ -538,9 +606,14 @@ function resolveIngredientInput(
     alternatives?: RecipeAlternative[];
     selectedAlternative?: number;
   },
-  // Unidad del producto vinculado (si lo hay): la unidad guardada es
-  // siempre esa (ver convertQty). Sin producto, la del cliente.
-  productUnit?: string | null,
+  // Producto vinculado (si lo hay): su unidad manda al guardar (ver
+  // convertQty), salvo el puente de envase de la v1.0.49. Sin
+  // producto, la unidad del cliente.
+  product?: {
+    unit: string;
+    packageQuantity: number;
+    packageUnit?: string | null;
+  } | null,
 ): {
   productId: number | null;
   name: string;
@@ -559,15 +632,23 @@ function resolveIngredientInput(
     qty: number,
     unit: string,
   ): { quantity: number; unit: string } => {
-    if (!productUnit || productUnit === unit) return { quantity: qty, unit };
+    if (!product || product.unit === unit) return { quantity: qty, unit };
     if (unit.trim().toLowerCase() === "unidades")
       return { quantity: qty, unit };
-    const converted = convertQty(qty, unit, productUnit);
+    // v1.0.49 (pavo de Rocío): con puente de envase, el ingrediente
+    // puede ir en la familia del envase (45 g frente a unidades de
+    // 90 g) y se guarda tal cual lo escribió, en gramos: al reabrir
+    // la receta sigue viendo gramos y las cantidades personales
+    // también van en gramos. El descuento convierte por el puente.
+    const bridge = packageBridgeOf(product);
+    if (bridge && unitFamily(unit) === unitFamily(bridge.packageUnit))
+      return { quantity: qty, unit };
+    const converted = convertQty(qty, unit, product.unit);
     if (converted == null)
       throw new Error(
-        `La unidad del ingrediente (${unit}) no coincide con la del producto vinculado (${productUnit}). Desvincula el producto o cambia la unidad.`,
+        `La unidad del ingrediente (${unit}) no coincide con la del producto vinculado (${product.unit}). Desvincula el producto o cambia la unidad.`,
       );
-    return { quantity: converted, unit: productUnit };
+    return { quantity: converted, unit: product.unit };
   };
   const alts = i.alternatives ?? [];
   if (alts.length === 0) {
@@ -1390,20 +1471,31 @@ async function productRow(
 
 /** Productos por id en UNA consulta (P-H4: antes, una `SELECT` por
  * ingrediente al crear/editar una receta). Valida que existan y que
- * sean del grupo, y devuelve su unidad para forzarla en el
- * ingrediente al guardar (C-A2). */
+ * sean del grupo, y devuelve su unidad y su envase para forzar la
+ * unidad en el ingrediente al guardar (C-A2) y para el puente de
+ * envase de la v1.0.49 (unidades de 90 g frente a gramos). */
 async function productUnitsById(
   db: Db,
   householdId: number,
   productIds: Array<number | null | undefined>,
-): Promise<Map<number, string>> {
+): Promise<
+  Map<
+    number,
+    { unit: string; packageQuantity: number; packageUnit: string | null }
+  >
+> {
   const ids = [...new Set(productIds.filter((v): v is number => v != null))];
-  const map = new Map<number, string>();
+  const map = new Map<
+    number,
+    { unit: string; packageQuantity: number; packageUnit: string | null }
+  >();
   if (ids.length === 0) return map;
   const rows = await db
     .select({
       id: schema.products.id,
       unit: schema.products.unit,
+      packageQuantity: schema.products.packageQuantity,
+      packageUnit: schema.products.packageUnit,
       householdId: schema.products.householdId,
     })
     .from(schema.products)
@@ -1414,7 +1506,11 @@ async function productUnitsById(
       throw new Error("Un ingrediente usa un producto que no existe.");
     if (row.householdId !== householdId)
       throw new Error("Un ingrediente usa un producto de otro grupo.");
-    map.set(id, row.unit);
+    map.set(id, {
+      unit: row.unit,
+      packageQuantity: row.packageQuantity,
+      packageUnit: row.packageUnit,
+    });
   }
   return map;
 }
@@ -3793,7 +3889,13 @@ export const Actions = {
           const hid = await actingMemberHousehold(db, account, args.requestedBy);
         // S-8: como mucho 500 ítems en la lista por grupo.
         await assertHouseholdCap(db, "shopping_items", hid, 500, "productos en la lista de la compra");
-          let product: { id: number; name: string; unit: string } | null = null;
+          let product: {
+            id: number;
+            name: string;
+            unit: string;
+            packageQuantity: number;
+            packageUnit: string | null;
+          } | null = null;
           if (args.productId != null) {
             const row = await productRow(db, args.productId);
             if (row.householdId !== hid)
@@ -3813,10 +3915,13 @@ export const Actions = {
           const unit = product?.unit ?? args.unit;
           let quantity = args.quantity;
           if (product != null && args.unit !== product.unit) {
-            const converted = convertQty(
+            // v1.0.49: por el puente de envase si lo hay (faltan 45 g
+            // de pavo: a la compra van 0,5 unidades).
+            const converted = convertForProduct(
               args.quantity,
               args.unit,
               product.unit,
+              product,
             );
             if (converted == null) {
               throw new Error(
@@ -4366,7 +4471,10 @@ export const Actions = {
       // (antes se podía modificar un ingrediente de cualquier receta) y
       // cada productId debe ser un producto del mismo grupo (en una sola
       // consulta, P-H4; la unidad se guarda para forzarla, C-A2).
-      let productUnits = new Map<number, string>();
+      let productUnits = new Map<
+        number,
+        { unit: string; packageQuantity: number; packageUnit: string | null }
+      >();
       if (args.ingredients) {
         const existingForCheck = await db
           .select()
@@ -4671,16 +4779,27 @@ export const Actions = {
       let altUnit = chosen.unit;
       let altProductId = matchedProduct?.id ?? null;
       if (matchedProduct && chosen.unit !== matchedProduct.unit) {
-        const converted = convertQty(
-          chosen.quantity,
-          chosen.unit,
-          matchedProduct.unit,
-        );
-        if (converted == null) {
-          altProductId = null;
+        // v1.0.49: con puente de envase la alternativa en gramos se
+        // vincula tal cual (45 g de pavo en unidades de 90 g), como
+        // al guardar la receta.
+        const bridge = packageBridgeOf(matchedProduct);
+        if (
+          bridge &&
+          unitFamily(chosen.unit) === unitFamily(bridge.packageUnit)
+        ) {
+          // Se conserva cantidad y unidad; el descuento convierte.
         } else {
-          altQuantity = converted;
-          altUnit = matchedProduct.unit;
+          const converted = convertQty(
+            chosen.quantity,
+            chosen.unit,
+            matchedProduct.unit,
+          );
+          if (converted == null) {
+            altProductId = null;
+          } else {
+            altQuantity = converted;
+            altUnit = matchedProduct.unit;
+          }
         }
       }
       await inTransaction(db, [
@@ -5316,27 +5435,34 @@ export const Actions = {
                 .select({
                   id: schema.products.id,
                   unit: schema.products.unit,
+                  packageQuantity: schema.products.packageQuantity,
+                  packageUnit: schema.products.packageUnit,
                 })
                 .from(schema.products)
                 .where(inArray(schema.products.id, ingProductIds))
             : [];
-        const ingProductUnit = new Map(
-          ingProducts.map((p) => [p.id, p.unit]),
-        );
+        const ingProductById = new Map(ingProducts.map((p) => [p.id, p]));
         for (const ing of ingredients) {
           if (ing.productId == null) continue; // ingrediente sin producto: no se puede descontar
           let total = 0;
           for (const memberId of participantIds) {
             const perPerson =
               portionByKey.get(`${ing.id}:${memberId}`) ?? ing.baseQuantity;
-            const productUnit = ingProductUnit.get(ing.productId);
-            if (productUnit && productUnit !== ing.unit) {
+            const ingProduct = ingProductById.get(ing.productId);
+            if (ingProduct && ingProduct.unit !== ing.unit) {
               // Regla única (v1.0.44 fase 2, M1): entre familias
               // distintas no se inventa conversión ni se resta el
               // número tal cual (antes: 2 unidades de tomate
               // descontaban 2 g). No comparable: no se descuenta nada
               // de este ingrediente.
-              const converted = convertQty(perPerson, ing.unit, productUnit);
+              // v1.0.49: con puente de envase sí se convierte (45 g
+              // de pavo descuentan 0,5 unidades de 90 g).
+              const converted = convertForProduct(
+                perPerson,
+                ing.unit,
+                ingProduct.unit,
+                ingProduct,
+              );
               if (converted == null) continue;
               total += converted;
             } else {
@@ -5393,7 +5519,12 @@ export const Actions = {
         let qty = d.quantity;
         const prod = productById.get(d.productId);
         if (prod && d.unit != null && d.unit !== prod.unit) {
-          const converted = convertQty(d.quantity, d.unit, prod.unit);
+          const converted = convertForProduct(
+            d.quantity,
+            d.unit,
+            prod.unit,
+            prod,
+          );
           if (converted == null) {
             throw new Error(
               `La cantidad viene en «${d.unit}» y el producto se mide en «${prod.unit}»: no se pueden convertir. Cambia la unidad.`,

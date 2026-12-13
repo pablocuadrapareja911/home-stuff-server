@@ -108,7 +108,23 @@ function json(body: unknown, status = 200, req?: Request): Response {
     ...securityHeaders(),
   };
   if (req) Object.assign(headers, corsHeaders(req));
-  return new Response(JSON.stringify(body), { status, headers });
+  const text = JSON.stringify(body);
+  // v1.0.49: comprimir el JSON cuando el cliente lo acepta. El estado
+  // completo del hogar se pide tras cada guardado y sin comprimir
+  // puede pesar ~1 MB en hogares grandes; con el 4G lento de Rocío
+  // (47 KB/s en su captura) eso eran segundos de espera por guardado.
+  // El JSON de texto comprime ~10:1. Solo por encima de 1 KB (en
+  // respuestas pequeñas no compensa) y solo si el cliente anuncia
+  // gzip en Accept-Encoding (navegadores y WebView lo hacen siempre).
+  const acceptEncoding = req?.headers.get("accept-encoding") ?? "";
+  if (text.length > 1024 && /\bgzip\b/.test(acceptEncoding)) {
+    headers["Content-Encoding"] = "gzip";
+    headers["Vary"] = headers["Vary"]
+      ? `${headers["Vary"]}, Accept-Encoding`
+      : "Accept-Encoding";
+    return new Response(Bun.gzipSync(text), { status, headers });
+  }
+  return new Response(text, { status, headers });
 }
 
 // ---------- Cabeceras de seguridad (revisión 2026-12-10) ----------
