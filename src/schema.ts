@@ -329,6 +329,8 @@ export const shoppingItems = pgTable(
     quantity: doublePrecision("quantity").notNull(),
     unit: text("unit").notNull(),
     note: text("note"),
+    // v1.0.54: origen desde «Lo que falta» (JSON: receta/comida/día).
+    origin: text("origin"),
     requestedBy: integer("requested_by")
       .notNull()
       .references(() => members.id),

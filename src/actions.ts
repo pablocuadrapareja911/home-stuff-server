@@ -350,6 +350,10 @@ const shoppingItemOut = z.object({
   quantity: z.number(),
   unit: z.string(),
   note: z.string().nullable(),
+  // v1.0.54 (petición de Pablo): de qué receta/comida viene la fila
+  // cuando se añadió desde «Lo que falta» (JSON), para el desplegable
+  // «Ver en qué receta se usa» de la lista. Filas viejas: null.
+  origin: z.string().nullable(),
   requestedBy: z.number(),
   isNewProduct: z.boolean(),
   createdAt: z.string(),
@@ -594,6 +598,25 @@ interface PackageBridge {
   packageUnit: string;
 }
 
+/** v1.0.54 (kiwi de Pablo: envase 100 unidades y quedan 300 g, sin
+ * porcentaje ni barra): el envase y la cantidad actual deben poder
+ * compararse — misma familia (g/kg, ml/l), misma unidad de recuento
+ * o puente del pavo (cantidad en unidades, envase en gramos). Si no,
+ * error claro en vez de guardar un producto que no se entiende. */
+function assertPackageUnitsCompatible(unit: string, packageUnit: string) {
+  const bridgeOk =
+    unitFamily(unit) == null && unitFamily(packageUnit) != null;
+  if (
+    convertQty(1, unit, packageUnit) == null &&
+    unit.trim().toLowerCase() !== packageUnit.trim().toLowerCase() &&
+    !bridgeOk
+  ) {
+    throw new Error(
+      `El envase está en «${packageUnit}» y lo que hay ahora en «${unit}»: no se pueden comparar y no saldría el porcentaje. Pon unidades de la misma familia (por ejemplo envase en g y cantidad en g, o envase en ml y cantidad en ml).`,
+    );
+  }
+}
+
 function packageBridgeOf(product: {
   unit: string;
   packageQuantity: number;
@@ -698,6 +721,18 @@ function resolveIngredientInput(
     // también van en gramos. El descuento convierte por el puente.
     const bridge = packageBridgeOf(product);
     if (bridge && unitFamily(unit) === unitFamily(bridge.packageUnit))
+      return { quantity: qty, unit };
+    // v1.0.54 (precisión de Pablo: «que puedas cambiarlo a gramos de
+    // la receta por si viene mal»): si la dieta trae el ingrediente
+    // en ml y debe ir en gramos, se guarda en gramos tal cual se
+    // escribió. Mientras el producto siga en ml, el ingrediente sale
+    // «No comparable» (no se descuenta nada a ciegas); al corregir
+    // también el producto, todo vuelve a cuadrar.
+    if (
+      unitFamily(unit) != null &&
+      unitFamily(product.unit) != null &&
+      unitFamily(unit) !== unitFamily(product.unit)
+    )
       return { quantity: qty, unit };
     const converted = convertQty(qty, unit, product.unit);
     if (converted == null)
@@ -2525,9 +2560,10 @@ function parseAutoDeduction(raw: string | null): AutoDeduction {
 }
 
 /** Cantidades a descontar de una comida: suma de cantidades
- * personales de los comensales por ingrediente vinculado y
- * comparable (con puente unidades↔gramos). Lo no vinculado o
- * incomparable no se inventa: queda en `skipped`. */
+ * personales de los comensales por ingrediente vinculado (o con
+ * único producto registrado de ese nombre, v1.0.54) y comparable
+ * (con puente unidades↔gramos). Lo demás no se inventa: queda en
+ * `skipped`. */
 async function computeMealDeductions(
   db: Db,
   plan: typeof schema.mealPlans.$inferSelect,
@@ -2586,14 +2622,24 @@ async function computeMealDeductions(
       : [];
   const ingProductById = new Map(ingProducts.map((p) => [p.id, p]));
   for (const ing of ingredients) {
-    if (ing.productId == null) {
-      if (!skipped.includes(ing.ingredientName)) {
-        skipped.push(ing.ingredientName);
-      }
-      continue;
-    }
-    const product = ingProductById.get(ing.productId);
-    if (!product || product.householdId !== plan.householdId) {
+    // v1.0.54 (bloqueante QA): ingrediente principal sin vincular
+    // —como sale de la dieta importada— con UN ÚNICO producto
+    // registrado de ese nombre en el hogar: se descuenta de ese
+    // producto, igual que «Lo que falta» y el semáforo lo dan por
+    // registrado. Con varios del mismo nombre no se adivina.
+    const linked =
+      ing.productId != null ? ingProductById.get(ing.productId) : undefined;
+    const product =
+      linked && linked.householdId === plan.householdId
+        ? linked
+        : plan.householdId != null
+          ? await uniqueProductByName(
+              db,
+              plan.householdId,
+              ing.ingredientName,
+            )
+          : null;
+    if (!product) {
       if (!skipped.includes(ing.ingredientName)) {
         skipped.push(ing.ingredientName);
       }
@@ -2623,7 +2669,7 @@ async function computeMealDeductions(
       continue;
     }
     if (total > 0) {
-      totals.set(ing.productId, (totals.get(ing.productId) ?? 0) + total);
+      totals.set(product.id, (totals.get(product.id) ?? 0) + total);
     }
   }
   return { totals, skipped };
@@ -2780,6 +2826,123 @@ const productFields = {
   manufacturerInstructions: optText(4000),
   typicalDurationDays: z.number().positive().max(3650).nullable().optional(),
 };
+
+
+// v1.0.54 (fallo de Pablo, 2026-12-14): una fila de la compra creada
+// como pendiente de nombre libre («Avena de sabor» 420 g desde «Lo que
+// falta») seguía saliendo «Pendiente de registrar» aunque el producto
+// ya estaba registrado en el hogar con 1000 g. Regla general, para
+// cualquier ingrediente: si el nombre normalizado de una fila libre
+// coincide con UN ÚNICO producto registrado del hogar, la fila se
+// vincula a ese producto (cantidad, unidad, nota y solicitante se
+// conservan; no se borra ni se fusiona ninguna fila). Si hay varios
+// productos con el mismo nombre (dos marcas de leche) no se adivina:
+// la fila queda pendiente y al comprarla se elige o se registra.
+// Idempotente: se llama al leer el estado (arregla las filas viejas ya
+// guardadas al actualizar), al registrar/editar un producto y tras
+// comprar registrando uno nuevo.
+async function uniqueProductByName(
+  exec: DbLike,
+  householdId: number,
+  name: string,
+) {
+  const key = normalizeProductName(name);
+  if (!key) return null;
+  const rows = await exec
+    .select()
+    .from(schema.products)
+    .where(eq(schema.products.householdId, householdId))
+    .limit(1000);
+  const matches = rows.filter(
+    (p) => normalizeProductName(p.name) === key,
+  );
+  return matches.length === 1 ? matches[0]! : null;
+}
+
+// v1.0.54 (petición de Pablo): origen de una fila de la compra
+// añadida desde «Lo que falta»: en qué receta se utiliza y para qué
+// comida/día. Se guarda como JSON en la fila; al sumar a una fila que
+// ya estaba se unen los orígenes sin repetir (misma receta, día y
+// franja una sola vez), con tope para no crecer sin fin.
+type ShoppingOriginEntry = {
+  recipeName: string;
+  date?: string | null;
+  mealSlot?: string | null;
+};
+
+function mergeShoppingOrigin(
+  existingJson: string | null,
+  incoming: ShoppingOriginEntry[] | undefined,
+): string | null {
+  const entries: ShoppingOriginEntry[] = [];
+  const seen = new Set<string>();
+  const push = (e: ShoppingOriginEntry) => {
+    const recipeName = e.recipeName?.trim();
+    if (!recipeName) return;
+    const entry: ShoppingOriginEntry = {
+      recipeName: recipeName.slice(0, 120),
+      date: e.date ?? null,
+      mealSlot: e.mealSlot ?? null,
+    };
+    const key = `${entry.recipeName}|${entry.date ?? ""}|${entry.mealSlot ?? ""}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    entries.push(entry);
+  };
+  if (existingJson) {
+    try {
+      const parsed = JSON.parse(existingJson) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const e of parsed) {
+          if (e && typeof e === "object") push(e as ShoppingOriginEntry);
+        }
+      }
+    } catch {
+      // Origen viejo ilegible: se ignora, la fila sigue valiendo.
+    }
+  }
+  for (const e of incoming ?? []) push(e);
+  return entries.length > 0 ? JSON.stringify(entries.slice(0, 30)) : null;
+}
+
+async function linkPendingShoppingItems(
+  exec: DbLike,
+  householdId: number,
+): Promise<void> {
+  const freeRows = await exec
+    .select()
+    .from(schema.shoppingItems)
+    .where(
+      and(
+        eq(schema.shoppingItems.householdId, householdId),
+        isNull(schema.shoppingItems.productId),
+      ),
+    )
+    .limit(500);
+  if (freeRows.length === 0) return;
+  const productRows = await exec
+    .select()
+    .from(schema.products)
+    .where(eq(schema.products.householdId, householdId))
+    .limit(1000);
+  const byName = new Map<string, number[]>();
+  for (const p of productRows) {
+    const key = normalizeProductName(p.name);
+    if (!key) continue;
+    const list = byName.get(key);
+    if (list) list.push(p.id);
+    else byName.set(key, [p.id]);
+  }
+  for (const row of freeRows) {
+    if (!row.freeName) continue;
+    const matches = byName.get(normalizeProductName(row.freeName));
+    if (!matches || matches.length !== 1) continue;
+    await exec
+      .update(schema.shoppingItems)
+      .set({ productId: matches[0]!, freeName: null, isNewProduct: 0 })
+      .where(eq(schema.shoppingItems.id, row.id));
+  }
+}
 
 export const Actions = {
   // ---------- Estado completo ----------
@@ -2957,6 +3120,10 @@ export const Actions = {
       await resolveExpiredProposals(db, hid);
       // Descuento automático de comidas pasadas (v1.0.52).
       await autoDeductPastMeals(db, hid);
+      // v1.0.54: vincular filas pendientes cuyo nombre coincide
+      // con un único producto registrado (arregla el estado ya
+      // guardado de Pablo al actualizar, sin tocar cantidades).
+      await linkPendingShoppingItems(db, hid);
       // A-A4: antes, `mealPlans` y `proposals` se truncaban a los 200
       // más ANTIGUOS (`ORDER BY date ASC LIMIT 200`): con más de 200
       // comidas planificadas, los planes futuros se volvían invisibles
@@ -3331,6 +3498,7 @@ export const Actions = {
           quantity: s.quantity,
           unit: s.unit,
           note: s.note,
+          origin: s.origin ?? null,
           requestedBy: s.requestedBy,
           isNewProduct: s.isNewProduct === 1,
           createdAt: s.createdAt.toISOString(),
@@ -4295,6 +4463,7 @@ export const Actions = {
       if (args.lowStockMode === "amount" && args.lowStockAmount == null) {
         throw new Error("Indica la cantidad a partir de la que avisar.");
       }
+      assertPackageUnitsCompatible(args.unit, args.packageUnit ?? args.unit);
       // S-8: como mucho 1.000 productos por grupo.
       await assertHouseholdCap(db, "products", hid, 1000, "productos");
       const photoBlobKey = args.photo
@@ -4347,6 +4516,9 @@ export const Actions = {
             // v1.0.52: la ficha queda guardada en el catálogo de la
             // cuenta que lo registra, para reutilizarla en otro hogar.
             await syncAccountCatalog(tx, account.id, inserted);
+            // v1.0.54: si había filas pendientes con este nombre
+            // y es el único producto así, quedan vinculadas.
+            await linkPendingShoppingItems(tx, hid);
             if (args.currentQuantity > 0) {
               await tx.insert(schema.stockMovements).values({
                 productId: inserted.id,
@@ -4382,7 +4554,7 @@ export const Actions = {
 
   updateProduct: defineAction({
     description:
-      "Edita la ficha de un producto (datos, nutrición, umbral de aviso, duración típica y fotos). No cambia las existencias: para eso usa adjustStock.",
+      "Edita la ficha de un producto (datos, nutrición, umbral de aviso, duración típica y fotos). v1.0.54: también puede corregir la cantidad que hay ahora y su unidad (envase mal registrado), con movimiento en el historial.",
     request: z.object({
       id: z.number().int().positive(),
       name: nameField.optional(),
@@ -4390,6 +4562,9 @@ export const Actions = {
       category: z.string().trim().min(1).max(60).optional(),
       section: z.enum(["food", "home"]).optional(),
       packageQuantity: z.number().positive().max(1_000_000).optional(),
+      // v1.0.54 (fallo de Pablo): cantidad actual corregible al
+      // editar, en la unidad que mande `unit`.
+      currentQuantity: z.number().min(0).max(1_000_000).optional(),
       unit: unitField.optional(),
       packageUnit: unitField.optional(),
       lowThreshold: z.number().int().min(1).max(100).optional(),
@@ -4420,6 +4595,14 @@ export const Actions = {
       if (effMode === "amount" && effAmount == null) {
         throw new Error("Indica la cantidad a partir de la que avisar.");
       }
+      // v1.0.54: si la edición toca las unidades, envase y cantidad
+      // deben poder compararse (kiwi: 100 unidades contra 300 g).
+      if (args.unit != null || args.packageUnit != null) {
+        assertPackageUnitsCompatible(
+          args.unit ?? product.unit,
+          args.packageUnit ?? product.packageUnit ?? product.unit,
+        );
+      }
       const { id, photo, nutritionPhoto, ingredientsPhoto, sessionToken: _st, ...fields } =
         args;
       const set: Record<string, unknown> = { updatedAt: new Date() };
@@ -4439,8 +4622,12 @@ export const Actions = {
       // se recorta nada.
       const newPackageUnit =
         args.packageUnit ?? product.packageUnit ?? product.unit;
+      // v1.0.54: si la cantidad actual viene escrita en la edición
+      // (corrección de envase/unidad), manda lo escrito aunque pase
+      // del envase (ñoquis 1500 g de 500 g = 300 %): no se recorta.
+      // El recorte de abajo solo vale para clientes que no la mandan.
       const currentInPackageUnit =
-        args.packageQuantity != null
+        args.packageQuantity != null && args.currentQuantity == null
           ? convertQty(product.currentQuantity, product.unit, newPackageUnit)
           : null;
       const trimmed =
@@ -4509,6 +4696,27 @@ export const Actions = {
           householdId: product.householdId ?? null,
         });
       }
+      // v1.0.54: corrección de la cantidad actual al editar la ficha
+      // queda en el historial como movimiento manual (delta en la
+      // unidad nueva; si la familia cambia, p. ej. ml a g, el número
+      // se compara tal cual porque es una corrección de etiqueta).
+      if (args.currentQuantity != null) {
+        const newUnit = args.unit ?? product.unit;
+        const oldInNewUnit =
+          convertQty(product.currentQuantity, product.unit, newUnit) ??
+          product.currentQuantity;
+        const delta = args.currentQuantity - oldInNewUnit;
+        if (delta !== 0) {
+          await db.insert(schema.stockMovements).values({
+            productId: id,
+            delta,
+            reason: "manual",
+            note: `Cantidad corregida al editar la ficha: ${args.currentQuantity} ${newUnit}`,
+            memberId: null,
+            householdId: product.householdId ?? null,
+          });
+        }
+      }
       // v1.0.52: la ficha editada se guarda en el catálogo de la
       // cuenta que edita; las fotos viejas solo se borran si ya
       // nadie las referencia (el catálogo puede apuntar a ellas).
@@ -4519,6 +4727,11 @@ export const Actions = {
         .limit(1);
       if (updatedRows[0]) {
         await syncAccountCatalog(db, account.id, updatedRows[0]);
+        // v1.0.54: si el nombre nuevo coincide con filas
+        // pendientes y es único, quedan vinculadas.
+        if (product.householdId != null) {
+          await linkPendingShoppingItems(db, product.householdId);
+        }
       }
       await deleteBlobsIfUnreferenced(ctx, db, oldKeys);
       ctx.invalidateQueries();
@@ -4619,6 +4832,9 @@ export const Actions = {
           const inserted = rows[0];
           if (!inserted) throw new Error("No se pudo añadir el producto.");
           insertedId = inserted.id;
+          // v1.0.54: filas pendientes con este nombre quedan
+          // vinculadas si es el único producto así en el hogar.
+          await linkPendingShoppingItems(tx, args.householdId);
           if (args.currentQuantity > 0) {
             await tx.insert(schema.stockMovements).values({
               productId: inserted.id,
@@ -4824,6 +5040,18 @@ export const Actions = {
       note: optText(300),
       requestedBy: z.number().int().positive(),
       isNewProduct: z.boolean().default(false),
+      // v1.0.54: origen desde «Lo que falta» (receta y comida/día),
+      // para enseñar en la lista en qué receta se utiliza.
+      origin: z
+        .array(
+          z.object({
+            recipeName: z.string().trim().min(1).max(120),
+            date: z.string().trim().max(10).nullable().optional(),
+            mealSlot: z.string().trim().max(30).nullable().optional(),
+          }),
+        )
+        .max(30)
+        .optional(),
       /** Clave de idempotencia (C-A3): el cliente genera un UUID por
           envío y lo reutiliza al reintentar tras un fallo ambiguo;
           el servidor devuelve el resultado original sin sumar dos
@@ -4857,6 +5085,18 @@ export const Actions = {
             if (row.householdId !== hid)
               throw new Error("El producto no pertenece a tu grupo.");
             product = row;
+          }
+          // v1.0.54: si el nombre libre coincide con un único
+          // producto registrado del hogar, la fila es de ese
+          // producto (no «pendiente de registrar»), venga de
+          // «Lo que falta», de Recetas o añadida a mano. Con
+          // varios productos del mismo nombre no se adivina.
+          if (!product && args.freeName) {
+            product = await uniqueProductByName(
+              db,
+              hid,
+              args.freeName,
+            );
           }
           // La unidad es siempre la del producto registrado (si lo hay):
           // si el cliente manda otra (p. ej. "unidades" para un producto
@@ -4988,6 +5228,7 @@ export const Actions = {
                   quantity: existingInRowUnit + addedInRowUnit,
                   unit: rowUnit,
                   note: found.note ?? args.note ?? null,
+                  origin: mergeShoppingOrigin(found.origin, args.origin),
                   isNewProduct:
                     product == null &&
                     found.productId == null &&
@@ -5014,8 +5255,12 @@ export const Actions = {
                 quantity,
                 unit,
                 note: args.note ?? null,
+                origin: mergeShoppingOrigin(null, args.origin),
                 requestedBy: args.requestedBy,
-                isNewProduct: args.isNewProduct ? 1 : 0,
+                // v1.0.54: vinculado a un producto registrado
+                // nunca es «pendiente de registrar».
+                isNewProduct:
+                  product == null && args.isNewProduct ? 1 : 0,
                 householdId: hid,
               })
               .returning({ id: schema.shoppingItems.id });
@@ -5167,6 +5412,18 @@ export const Actions = {
       }
       let productId: number | null =
         linkedIds[0] ?? args.linkProductId ?? null;
+      // v1.0.54: fila libre cuyo nombre coincide con un único
+      // producto registrado: la compra suma a ese producto,
+      // aunque la fila se creara antes de registrarlo. Si se
+      // está registrando uno nuevo a propósito, manda eso.
+      if (productId == null && !args.createProduct && item.freeName) {
+        const unique = await uniqueProductByName(
+          db,
+          purchaseHouseholdId,
+          item.freeName,
+        );
+        if (unique) productId = unique.id;
+      }
 
       // Producto ya registrado (vinculado o elegido al comprar).
       let product: ProductRow | null = null;
@@ -5364,6 +5621,12 @@ export const Actions = {
             .delete(schema.shoppingItems)
             .where(inArray(schema.shoppingItems.id, partIds)),
       );
+      // v1.0.54: si al comprar se registró el producto, las
+      // demás filas pendientes con ese nombre quedan vinculadas
+      // en la misma transacción.
+      steps.push(async (tx) => {
+        await linkPendingShoppingItems(tx, purchaseHouseholdId);
+      });
       try {
         await inTransaction(db, steps);
       } catch (err) {
@@ -5652,6 +5915,34 @@ export const Actions = {
                 })
                 .where(eq(schema.recipeIngredients.id, ingredientId)),
             );
+            // v1.0.54: si la unidad del ingrediente cambia dentro de
+            // la misma familia (kg a g), las cantidades por persona
+            // se convierten para seguir significando lo mismo. Si
+            // cambia de familia (ml a g, corrección de la dieta), el
+            // número se queda: era la etiqueta la que estaba mal.
+            const oldRow = existing.find((e) => e.id === ingredientId);
+            if (oldRow && oldRow.unit !== resolved.unit) {
+              const factor = convertQty(1, oldRow.unit, resolved.unit);
+              if (factor != null && factor !== 1) {
+                steps.push(async (tx) => {
+                  const portions = await tx
+                    .select()
+                    .from(schema.memberPortions)
+                    .where(
+                      eq(
+                        schema.memberPortions.recipeIngredientId,
+                        ingredientId,
+                      ),
+                    );
+                  for (const portion of portions) {
+                    await tx
+                      .update(schema.memberPortions)
+                      .set({ quantity: portion.quantity * factor })
+                      .where(eq(schema.memberPortions.id, portion.id));
+                  }
+                });
+              }
+            }
           } else {
             steps.push((tx) =>
               tx.insert(schema.recipeIngredients).values({
@@ -6828,12 +7119,24 @@ export const Actions = {
             : [];
         const ingProductById = new Map(ingProducts.map((p) => [p.id, p]));
         for (const ing of ingredients) {
-          if (ing.productId == null) continue; // ingrediente sin producto: no se puede descontar
+          // v1.0.54: sin vincular pero con único producto registrado
+          // de ese nombre: se descuenta de él, como en la hoja.
+          const ingProduct =
+            (ing.productId != null
+              ? ingProductById.get(ing.productId)
+              : undefined) ??
+            (plan.householdId != null
+              ? await uniqueProductByName(
+                  db,
+                  plan.householdId,
+                  ing.ingredientName,
+                )
+              : null);
+          if (!ingProduct) continue; // sin producto: no se puede descontar
           let total = 0;
           for (const memberId of participantIds) {
             const perPerson =
               portionByKey.get(`${ing.id}:${memberId}`) ?? ing.baseQuantity;
-            const ingProduct = ingProductById.get(ing.productId);
             if (ingProduct && ingProduct.unit !== ing.unit) {
               // Regla única (v1.0.44 fase 2, M1): entre familias
               // distintas no se inventa conversión ni se resta el
@@ -6856,8 +7159,8 @@ export const Actions = {
           }
           if (total > 0) {
             computed.set(
-              ing.productId,
-              (computed.get(ing.productId) ?? 0) + total,
+              ingProduct.id,
+              (computed.get(ingProduct.id) ?? 0) + total,
             );
           }
         }

@@ -98,6 +98,13 @@
       "when": 1797200000000,
       "tag": "0014_account_products",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1797300000000,
+      "tag": "0015_shopping_origin",
+      "breakpoints": true
     }
   ],
   "version": "7"
