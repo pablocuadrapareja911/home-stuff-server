@@ -2188,7 +2188,12 @@ function cleanProductName(name: string): string {
       isNoteParenthetical(inner) ? "" : whole,
     )
     .replace(/\s+/g, " ")
-    .trim();
+    .trim()
+    // «Salsa yogurt:» de la dieta de Pablo es el ingrediente «Salsa
+    // yogur», distinto del yogur griego light (2026-12-14).
+    .replace(/:+$/, "")
+    .trim()
+    .replace(/\byogurt\b/gi, (w) => (w[0] === "Y" ? "Yogur" : "yogur"));
 }
 
 function normalizeProductName(name: string): string {
@@ -2622,6 +2627,11 @@ async function computeMealDeductions(
       : [];
   const ingProductById = new Map(ingProducts.map((p) => [p.id, p]));
   for (const ing of ingredients) {
+    // v1.0.55 (corrección de Pablo, 2026-12-14): «salsa yogurt:» es
+    // un ingrediente propio, distinto del yogur griego light. Se
+    // descuenta como cualquier otro si hay un producto «Salsa
+    // yogur» registrado; si no, se anuncia como saltado con su
+    // nombre limpio, sin desaparecer en silencio.
     // v1.0.54 (bloqueante QA): ingrediente principal sin vincular
     // —como sale de la dieta importada— con UN ÚNICO producto
     // registrado de ese nombre en el hogar: se descuenta de ese
@@ -2640,8 +2650,9 @@ async function computeMealDeductions(
             )
           : null;
     if (!product) {
-      if (!skipped.includes(ing.ingredientName)) {
-        skipped.push(ing.ingredientName);
+      const shownName = cleanProductName(ing.ingredientName);
+      if (!skipped.includes(shownName)) {
+        skipped.push(shownName);
       }
       continue;
     }
@@ -2663,8 +2674,9 @@ async function computeMealDeductions(
       total += converted;
     }
     if (!comparable) {
-      if (!skipped.includes(ing.ingredientName)) {
-        skipped.push(ing.ingredientName);
+      const shownName = cleanProductName(ing.ingredientName);
+      if (!skipped.includes(shownName)) {
+        skipped.push(shownName);
       }
       continue;
     }
@@ -5091,12 +5103,14 @@ export const Actions = {
           // producto (no «pendiente de registrar»), venga de
           // «Lo que falta», de Recetas o añadida a mano. Con
           // varios productos del mismo nombre no se adivina.
+          let matchedByName = false;
           if (!product && args.freeName) {
             product = await uniqueProductByName(
               db,
               hid,
               args.freeName,
             );
+            matchedByName = product != null;
           }
           // La unidad es siempre la del producto registrado (si lo hay):
           // si el cliente manda otra (p. ej. "unidades" para un producto
@@ -5108,7 +5122,7 @@ export const Actions = {
           // unidades son de familias distintas y no se pueden convertir,
           // se rechaza con un mensaje claro en vez de guardar un número
           // que significa otra cosa.
-          const unit = product?.unit ?? args.unit;
+          let unit = product?.unit ?? args.unit;
           let quantity = args.quantity;
           if (product != null && args.unit !== product.unit) {
             // v1.0.49: por el puente de envase si lo hay (faltan 45 g
@@ -5120,11 +5134,21 @@ export const Actions = {
               product,
             );
             if (converted == null) {
-              throw new Error(
-                `La cantidad viene en «${args.unit}» y el producto se mide en «${product.unit}»: no se pueden convertir. Cambia la unidad.`,
-              );
+              if (!matchedByName) {
+                throw new Error(
+                  `La cantidad viene en «${args.unit}» y el producto se mide en «${product.unit}»: no se pueden convertir. Cambia la unidad.`,
+                );
+              }
+              // v1.0.55: el aove de la salsa yogur (1 unidad contra
+              // un producto en ml) entra como fila libre con su
+              // unidad, como promete «Lo que falta», en vez de no
+              // entrar en la lista. La lista la enseña junto al
+              // producto por nombre.
+              product = null;
+              unit = args.unit;
+            } else {
+              quantity = converted;
             }
-            quantity = converted;
           }
           const freeName =
             product != null ? null : (args.freeName?.trim() ?? null);
