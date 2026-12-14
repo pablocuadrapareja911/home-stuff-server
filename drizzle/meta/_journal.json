@@ -91,6 +91,13 @@
       "when": 1797116292081,
       "tag": "0013_low_stock_mode_manufacturer_instructions",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1797200000000,
+      "tag": "0014_account_products",
+      "breakpoints": true
     }
   ],
   "version": "7"
