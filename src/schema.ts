@@ -154,6 +154,11 @@ export const households = pgTable("households", {
   createdByAccountId: integer("created_by_account_id").references(
     () => accounts.id,
   ),
+  // Corte del descuento automático (v1.0.52): fecha (YYYY-MM-DD)
+  // desde la que las comidas pasadas se descuentan solas. Se fija la
+  // primera vez que la versión nueva lee el hogar (ayer), para no
+  // descontar de golpe todo el histórico de 90 días.
+  autoDeductSince: text("auto_deduct_since"),
   createdAt: tsNotNull("created_at"),
 });
 
@@ -241,6 +246,58 @@ export const products = pgTable(
     updatedAt: tsNotNull("updated_at"),
   },
   (t) => [index("products_household_idx").on(t.householdId)],
+);
+
+// Catálogo de productos de la cuenta (v1.0.52, petición de Pablo:
+// «los productos registrados me gustaría que se guardasen en mi
+// cuenta, aunque cambie de un hogar a otro»). Copia de la ficha del
+// producto (sin cantidad de inventario: eso es de cada hogar) para
+// reutilizarla en otro hogar. Solo la ve su cuenta. Las fotos se
+// referencian por la misma clave que el producto de origen; al
+// borrar fotos se comprueba que nadie más las referencia.
+export const accountProducts = pgTable(
+  "account_products",
+  {
+    id: serial("id").primaryKey(),
+    accountId: integer("account_id")
+      .notNull()
+      .references(() => accounts.id),
+    // Producto de hogar del que salió la copia (para actualizarla al
+    // editarlo y no duplicarla). Sin FK: la copia sobrevive a que el
+    // producto del hogar se borre, que es justo lo que Pablo quiere.
+    sourceProductId: integer("source_product_id"),
+    name: text("name").notNull(),
+    brand: text("brand"),
+    category: text("category").notNull(),
+    section: text("section").notNull().default("food").$type<"food" | "home">(),
+    packageQuantity: doublePrecision("package_quantity").notNull(),
+    unit: text("unit").notNull(),
+    packageUnit: text("package_unit"),
+    lowThreshold: integer("low_threshold").notNull().default(20),
+    lowStockMode: text("low_stock_mode")
+      .notNull()
+      .default("percent")
+      .$type<"percent" | "amount">(),
+    lowStockAmount: doublePrecision("low_stock_amount"),
+    ingredients: text("ingredients"),
+    nutrition: text("nutrition"),
+    notes: text("notes"),
+    manufacturerInstructions: text("manufacturer_instructions"),
+    aiAnalysis: text("ai_analysis"),
+    photoBlobKey: text("photo_blob_key"),
+    nutritionPhotoBlobKey: text("nutrition_photo_blob_key"),
+    ingredientsPhotoBlobKey: text("ingredients_photo_blob_key"),
+    typicalDurationDays: doublePrecision("typical_duration_days"),
+    createdAt: tsNotNull("created_at"),
+    updatedAt: tsNotNull("updated_at"),
+  },
+  (t) => [
+    index("account_products_account_idx").on(t.accountId),
+    uniqueIndex("account_products_account_source_unique").on(
+      t.accountId,
+      t.sourceProductId,
+    ),
+  ],
 );
 
 export const productRatings = pgTable(
@@ -416,6 +473,13 @@ export const mealPlans = pgTable(
     videoUrl: text("video_url"),
     createdBy: integer("created_by").references(() => members.id),
     preparedAt: ts("prepared_at"),
+    // Descuento automático al pasar el día (v1.0.52): cuándo se
+    // descontó sola, qué se descontó (JSON con cantidades exactas
+    // para poder devolverlas con «No se hizo») y cuándo se marcó
+    // que no se hizo.
+    autoDeductedAt: ts("auto_deducted_at"),
+    autoDeduction: text("auto_deduction"),
+    notMadeAt: ts("not_made_at"),
     // Repetición (v1.0.34): las repeticiones se materializan en filas
     // (una por día), así el planificador, el anti-duplicado y el borrado
     // de una sola aparición funcionan sin cambios. Las filas de una misma
@@ -478,6 +542,18 @@ export const mealProposals = pgTable(
     proposedBy: integer("proposed_by")
       .notNull()
       .references(() => members.id),
+    // Límite para votar (v1.0.52, petición de Pablo): fecha y hora
+    // hasta la que se puede votar. NULL en propuestas viejas: se
+    // puede votar hasta el final del día de la comida.
+    voteDeadline: ts("vote_deadline"),
+    // Cierre de la votación (v1.0.52): al pasar el límite, getState
+    // resuelve la propuesta una sola vez (resolvedAt marca el
+    // reclamo) y, si hay más síes que noes, la pone en el
+    // planificador (resolvedMealPlanId). outcome: 'planned' o
+    // 'not_chosen' (empate o más noes: queda visible, no se pone).
+    resolvedAt: ts("resolved_at"),
+    outcome: text("outcome").$type<"planned" | "not_chosen">(),
+    resolvedMealPlanId: integer("resolved_meal_plan_id"),
     createdAt: tsNotNull("created_at"),
   },
   (t) => [index("meal_proposals_household_idx").on(t.householdId)],
@@ -493,6 +569,9 @@ export const proposalVotes = pgTable(
     memberId: integer("member_id")
       .notNull()
       .references(() => members.id),
+    // Voto sí/no (v1.0.52): antes votar era solo «me gusta» (fila
+    // presente); los votos viejos cuentan como sí.
+    vote: text("vote").notNull().default("yes").$type<"yes" | "no">(),
   },
   (t) => [
     index("proposal_votes_proposal_idx").on(t.proposalId),
