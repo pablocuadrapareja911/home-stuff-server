@@ -101,8 +101,8 @@ const health = await fetch(`${BASE}/health`).then((r) => r.json());
 eq(health.ok, true, "health.ok");
 eq(health.db, "postgres", "health.db = postgres");
 eq(health.storage, "disk", "health.storage = disk (sin credenciales Supabase)");
-eq(health.actions, 58, "health.actions = 58 (updateMealPlan, v1.0.38)");
-eq(health.version, "1.0.38", "health.version = 1.0.38 (desde package.json)");
+eq(health.actions, 60, "health.actions = 60 (createProductFromCatalog y setMealNotMade, v1.0.39)");
+eq(health.version, "1.0.39", "health.version = 1.0.39 (desde package.json)");
 const healthRes = await fetch(`${BASE}/health`);
 check("cabecera Strict-Transport-Security", (healthRes.headers.get("strict-transport-security") ?? "").startsWith("max-age=31536000"));
 eq(healthRes.headers.get("x-content-type-options"), "nosniff", "cabecera X-Content-Type-Options: nosniff");
@@ -1441,8 +1441,8 @@ const lentejas = state.products.find((p) => p.id === envaseProduct.id);
 eq(lentejas?.currentQuantity, 800, "envase 1000->800 ajusta lo que hay a 800");
 eq(lentejas?.packageQuantity, 800, "envase 1000->800 guarda el envase nuevo");
 
-// Borrar un producto con foto borra también el blob (antes quedaba
-// huérfano y público en Storage).
+// Borrar un producto con foto: sale del hogar, pero su ficha
+// queda en Mis productos de la cuenta (v1.0.52).
 const photoProduct = await call(
   "createProduct",
   {
@@ -1462,8 +1462,19 @@ state = await call("getState", { householdId: miHogarId }, pabloToken2);
 const photoUrl = state.products.find((p) => p.id === photoProduct.id).photoUrl;
 check("producto con foto: photoUrl presente", typeof photoUrl === "string" && photoUrl.startsWith(`${BASE}/blobs/products/`));
 await call("deleteProduct", { id: photoProduct.id }, pabloToken2);
-const goneRes = await fetch(photoUrl);
-eq(goneRes.status, 404, "deleteProduct: la foto ya no se sirve (404, blob borrado)");
+state = await call("getState", { householdId: miHogarId }, pabloToken2);
+check(
+  "deleteProduct: el producto ya no está en el hogar",
+  !state.products.some((p) => p.id === photoProduct.id),
+);
+// v1.0.52: la ficha queda guardada en Mis productos de la cuenta,
+// con su foto, aunque el producto del hogar se borre.
+check(
+  "deleteProduct: la ficha sigue en Mis productos con foto",
+  state.myProducts.some((p) => p.name === "Zumo" && p.photoUrl),
+);
+const keptRes = await fetch(photoUrl);
+eq(keptRes.status, 200, "deleteProduct: la foto del catálogo se sigue sirviendo");
 
 console.log("== Arreglos de las revisiones de la v1.0.36 ==");
 // S-1: enlaces `javascript:` rechazados al crear recetas y planes;

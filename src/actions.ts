@@ -150,7 +150,7 @@ import {
   type ActionsModule,
   type Ctx,
 } from "@hatch/space-sdk";
-import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { timingSafeEqual } from "node:crypto";
 import * as schema from "./schema";
 
@@ -268,6 +268,11 @@ const memberOut = z.object({
   // sin accountId) se puede reclamar con claimMember; el cliente lo usa
   // para enseñar la tarjeta "¿Este perfil eres tú?".
   linked: z.boolean(),
+  // Foto de perfil de la cuenta vinculada (v1.0.52, fallo de Pablo:
+  // en «Actividad reciente» salía la inicial verde aunque su foto se
+  // veía en la cabecera). Null si no tiene cuenta o no tiene foto:
+  // el cliente cae a la inicial con su color.
+  photoUrl: z.string().nullable(),
   preferences: z.string().nullable(),
   notes: z.string().nullable(),
 });
@@ -299,6 +304,31 @@ const productOut = z.object({
   typicalDurationDays: z.number().nullable(),
   lastPurchasedAt: z.string().nullable(),
   createdAt: z.string(),
+});
+
+// Producto del catálogo de la cuenta (v1.0.52): la ficha sin
+// cantidad de inventario, para reutilizarla en otro hogar.
+const myProductOut = z.object({
+  id: z.number(),
+  name: z.string(),
+  brand: z.string().nullable(),
+  category: z.string(),
+  section: z.enum(["food", "home"]),
+  packageQuantity: z.number(),
+  unit: z.string(),
+  packageUnit: z.string(),
+  lowThreshold: z.number(),
+  lowStockMode: z.enum(["percent", "amount"]),
+  lowStockAmount: z.number().nullable(),
+  ingredients: z.string().nullable(),
+  nutrition: nutritionSchema.nullable(),
+  notes: z.string().nullable(),
+  manufacturerInstructions: z.string().nullable(),
+  aiAnalysis: aiAnalysisSchema.nullable(),
+  photoUrl: z.string().nullable(),
+  nutritionPhotoUrl: z.string().nullable(),
+  ingredientsPhotoUrl: z.string().nullable(),
+  typicalDurationDays: z.number().nullable(),
 });
 
 const ratingOut = z.object({
@@ -411,6 +441,17 @@ const mealPlanOut = z.object({
   videoUrl: z.string().nullable(),
   createdBy: z.number().nullable(),
   preparedAt: z.string().nullable(),
+  autoDeductedAt: z.string().nullable(),
+  autoDeducted: z.array(
+    z.object({
+      productId: z.number(),
+      name: z.string(),
+      quantity: z.number(),
+      unit: z.string(),
+    }),
+  ),
+  autoSkipped: z.array(z.string()),
+  notMadeAt: z.string().nullable(),
   participantIds: z.array(z.number()),
   /** Serie de repetición (v1.0.34): grupo compartido por sus apariciones, o null. */
   repeatGroupId: z.string().nullable(),
@@ -428,6 +469,17 @@ const proposalOut = z.object({
   dishName: z.string(),
   proposedBy: z.number(),
   voterIds: z.array(z.number()),
+  // Votos sí/no (v1.0.52): voterIds son los síes (como siempre) y
+  // noVoterIds los noes; myVote es el voto del miembro activo no se
+  // conoce en el servidor, lo deduce el cliente de estas listas.
+  noVoterIds: z.array(z.number()),
+  /** Límite para votar (ISO), puesto o el fin del día de la comida. */
+  voteDeadline: z.string(),
+  /** ¿Ya pasó el límite? La votación está cerrada. */
+  votingClosed: z.boolean(),
+  /** Resultado al cerrarse: puesta en el planificador o no elegida. */
+  outcome: z.enum(["planned", "not_chosen"]).nullable(),
+  resolvedMealPlanId: z.number().nullable(),
   /** Comentarios en la propuesta (v1.0.34). */
   commentCount: z.number(),
 });
@@ -445,6 +497,8 @@ const chatMessageOut = z.object({
   memberId: z.number(),
   memberName: z.string(),
   memberColor: z.string(),
+  // Foto de perfil de la cuenta del autor (v1.0.52), o null.
+  memberPhotoUrl: z.string().nullable(),
   text: z.string().nullable(),
   recipe: z
     .object({
@@ -2071,6 +2125,635 @@ async function deleteUploadedBlobs(
   for (const key of keys) await deleteBlobBestEffort(ctx, key);
 }
 
+
+// ---------- Nombres de producto (v1.0.52) ----------
+// Espejo del cliente (lib.ts): dos nombres son el mismo producto si
+// solo difieren en notas entre paréntesis (cantidad, composición con
+// comas o frase larga: «Aove (no abusar en este plato)» = «AOVE»),
+// mayúsculas, acentos o espacios internos («ke fi r» = «kefir»).
+// Notas cortas que distinguen («Yogur (sin lactosa)») se quedan.
+function isNoteParenthetical(inner: string): boolean {
+  const text = inner.trim();
+  if (
+    /\b\d+(?:[.,]\d+)?\s*(?:gr|g|kg|mg|ml|cl|dl|l|unidades|unidad|uds|raciones|ración|cucharadas?|lonchas?|latas?)\b/i.test(
+      text,
+    )
+  ) {
+    return true;
+  }
+  if (text.includes(",")) return true;
+  return text.split(/\s+/).filter(Boolean).length >= 4;
+}
+
+function cleanProductName(name: string): string {
+  return name
+    .replace(/\s*\(([^()]*)\)/g, (whole, inner: string) =>
+      isNoteParenthetical(inner) ? "" : whole,
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function normalizeProductName(name: string): string {
+  return cleanProductName(name)
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/\s+/g, "");
+}
+
+function displayProductName(name: string): string {
+  const cleaned = cleanProductName(name);
+  const key = normalizeProductName(cleaned);
+  if (key === "kefir") return "Kefir";
+  if (key === "cornflakes") return "Corn flakes";
+  return cleaned;
+}
+
+// ---------- Catálogo de productos de la cuenta (v1.0.52) ----------
+
+type ProductRow = typeof schema.products.$inferSelect;
+type DbLike = Pick<Db, "select" | "insert" | "update" | "delete">;
+
+function catalogValues(accountId: number, p: ProductRow) {
+  return {
+    accountId,
+    sourceProductId: p.id,
+    name: p.name,
+    brand: p.brand,
+    category: p.category,
+    section: p.section,
+    packageQuantity: p.packageQuantity,
+    unit: p.unit,
+    packageUnit: p.packageUnit ?? p.unit,
+    lowThreshold: p.lowThreshold,
+    lowStockMode: p.lowStockMode ?? "percent",
+    lowStockAmount: p.lowStockAmount,
+    ingredients: p.ingredients,
+    nutrition: p.nutrition,
+    notes: p.notes,
+    manufacturerInstructions: p.manufacturerInstructions,
+    aiAnalysis: p.aiAnalysis,
+    photoBlobKey: p.photoBlobKey,
+    nutritionPhotoBlobKey: p.nutritionPhotoBlobKey,
+    ingredientsPhotoBlobKey: p.ingredientsPhotoBlobKey,
+    typicalDurationDays: p.typicalDurationDays,
+    updatedAt: new Date(),
+  };
+}
+
+/** Guarda o actualiza la copia del producto en el catálogo de la
+ * cuenta que lo registra o lo edita. Solo esa cuenta la ve. */
+async function syncAccountCatalog(
+  exec: DbLike,
+  accountId: number,
+  product: ProductRow,
+): Promise<void> {
+  const values = catalogValues(accountId, product);
+  await exec
+    .insert(schema.accountProducts)
+    .values(values)
+    .onConflictDoUpdate({
+      target: [
+        schema.accountProducts.accountId,
+        schema.accountProducts.sourceProductId,
+      ],
+      set: values,
+    });
+}
+
+/** Foto de perfil (URL) de cada miembro vinculado a una cuenta. */
+async function memberPhotoUrlById(
+  ctx: Ctx,
+  db: Db,
+  memberRows: Array<{ id: number; accountId: number | null }>,
+): Promise<Map<number, string | null>> {
+  const accountIds = [
+    ...new Set(
+      memberRows
+        .map((m) => m.accountId)
+        .filter((v): v is number => v != null),
+    ),
+  ];
+  const urlByAccount = new Map<number, string | null>();
+  if (accountIds.length > 0) {
+    const accountRows = await db
+      .select({ id: schema.accounts.id, photoBlobKey: schema.accounts.photoBlobKey })
+      .from(schema.accounts)
+      .where(inArray(schema.accounts.id, accountIds));
+    await Promise.all(
+      accountRows.map(async (a) => {
+        urlByAccount.set(a.id, await blobUrl(ctx, a.photoBlobKey));
+      }),
+    );
+  }
+  return new Map(
+    memberRows.map((m) => [
+      m.id,
+      m.accountId != null ? (urlByAccount.get(m.accountId) ?? null) : null,
+    ]),
+  );
+}
+
+/** Borra fotos solo si ya nadie las referencia: el catálogo de una
+ * cuenta (v1.0.52) y los productos de otros hogares pueden apuntar a
+ * la misma clave que el producto que se borra o edita. */
+async function deleteBlobsIfUnreferenced(
+  ctx: Ctx,
+  db: Db,
+  keys: Array<string | null>,
+): Promise<void> {
+  for (const key of [...new Set(keys.filter((k): k is string => !!k))]) {
+    const checks = await Promise.all([
+      db
+        .select({ id: schema.products.id })
+        .from(schema.products)
+        .where(
+          or(
+            eq(schema.products.photoBlobKey, key),
+            eq(schema.products.nutritionPhotoBlobKey, key),
+            eq(schema.products.ingredientsPhotoBlobKey, key),
+          ),
+        )
+        .limit(1),
+      db
+        .select({ id: schema.accountProducts.id })
+        .from(schema.accountProducts)
+        .where(
+          or(
+            eq(schema.accountProducts.photoBlobKey, key),
+            eq(schema.accountProducts.nutritionPhotoBlobKey, key),
+            eq(schema.accountProducts.ingredientsPhotoBlobKey, key),
+          ),
+        )
+        .limit(1),
+      db
+        .select({ id: schema.recipes.id })
+        .from(schema.recipes)
+        .where(eq(schema.recipes.photoBlobKey, key))
+        .limit(1),
+      db
+        .select({ id: schema.mealPlans.id })
+        .from(schema.mealPlans)
+        .where(eq(schema.mealPlans.photoBlobKey, key))
+        .limit(1),
+      db
+        .select({ id: schema.accounts.id })
+        .from(schema.accounts)
+        .where(eq(schema.accounts.photoBlobKey, key))
+        .limit(1),
+    ]);
+    if (checks.every((rows) => rows.length === 0)) {
+      await deleteBlobBestEffort(ctx, key);
+    }
+  }
+}
+
+// ---------- Propuestas: límite y colocación automática (v1.0.52) ----------
+
+/** Fin del día de la comida en Europe/Madrid: límite por defecto
+ * para votar cuando la propuesta no trae uno puesto. */
+function proposalDefaultDeadline(date: string): Date {
+  const [y, m, d] = date.split("-").map(Number);
+  const utcGuess = Date.UTC(y ?? 1970, (m ?? 1) - 1, d ?? 1, 23, 59, 59);
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Europe/Madrid",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(new Date(utcGuess));
+  const get = (type: string) =>
+    Number(parts.find((part) => part.type === type)?.value ?? 0);
+  const asUtc = Date.UTC(
+    get("year"),
+    get("month") - 1,
+    get("day"),
+    get("hour"),
+    get("minute"),
+    get("second"),
+  );
+  return new Date(utcGuess - (asUtc - utcGuess));
+}
+
+function proposalDeadline(p: {
+  date: string;
+  voteDeadline: Date | null;
+}): Date {
+  return p.voteDeadline ?? proposalDefaultDeadline(p.date);
+}
+
+/**
+ * Cierra las votaciones vencidas del hogar y coloca las ganadoras en
+ * el planificador (v1.0.52, petición de Pablo). No hay cron en el
+ * servidor: se resuelve al leer el estado (getState), de forma
+ * idempotente aunque se abra la app varias veces o la abran dos
+ * personas a la vez: cada propuesta se reclama en una transacción
+ * con `resolved_at IS NULL` y solo quien la reclama la resuelve; el
+ * resto ya la ve resuelta. Si hay más síes que noes se crea la
+ * comida planificada de ese día y franja con todos los miembros del
+ * hogar como comensales (comida compartida; se puede editar después
+ * como cualquier comida). Empate o más noes: no se pone y queda
+ * visible como no elegida. Si esa comida ya estaba planificada, se
+ * enlaza la existente y no se duplica.
+ */
+async function resolveExpiredProposals(
+  db: Db,
+  householdId: number,
+): Promise<void> {
+  const now = new Date();
+  const pending = await db
+    .select()
+    .from(schema.mealProposals)
+    .where(
+      and(
+        eq(schema.mealProposals.householdId, householdId),
+        isNull(schema.mealProposals.resolvedAt),
+      ),
+    )
+    .limit(1000);
+  for (const proposal of pending) {
+    if (proposalDeadline(proposal) > now) continue;
+    try {
+      await db.transaction(async (tx) => {
+        const claimed = await tx
+          .update(schema.mealProposals)
+          .set({ resolvedAt: now })
+          .where(
+            and(
+              eq(schema.mealProposals.id, proposal.id),
+              isNull(schema.mealProposals.resolvedAt),
+            ),
+          )
+          .returning({ id: schema.mealProposals.id });
+        if (claimed.length === 0) return;
+        const votes = await tx
+          .select()
+          .from(schema.proposalVotes)
+          .where(eq(schema.proposalVotes.proposalId, proposal.id));
+        const yes = votes.filter((v) => v.vote !== "no").length;
+        const no = votes.filter((v) => v.vote === "no").length;
+        if (yes <= no) {
+          await tx
+            .update(schema.mealProposals)
+            .set({ outcome: "not_chosen" })
+            .where(eq(schema.mealProposals.id, proposal.id));
+          return;
+        }
+        const existingPlans = await tx
+          .select()
+          .from(schema.mealPlans)
+          .where(
+            and(
+              eq(schema.mealPlans.householdId, householdId),
+              eq(schema.mealPlans.date, proposal.date),
+              eq(schema.mealPlans.mealSlot, proposal.mealSlot),
+            ),
+          );
+        const existing = existingPlans.find(
+          (plan) =>
+            (proposal.recipeId != null &&
+              plan.recipeId === proposal.recipeId) ||
+            normalizeProductName(plan.dishName) ===
+              normalizeProductName(proposal.dishName),
+        );
+        let mealPlanId = existing?.id ?? null;
+        if (mealPlanId == null) {
+          const inserted = await tx
+            .insert(schema.mealPlans)
+            .values({
+              householdId,
+              date: proposal.date,
+              mealSlot: proposal.mealSlot,
+              recipeId: proposal.recipeId,
+              dishName: proposal.dishName,
+              note: "Propuesta elegida por votación",
+              createdBy: proposal.proposedBy,
+            })
+            .returning({ id: schema.mealPlans.id });
+          mealPlanId = inserted[0]?.id ?? null;
+          if (mealPlanId == null) {
+            throw new Error("No se pudo poner la comida en el planificador.");
+          }
+          const memberRows = await tx
+            .select({ id: schema.members.id })
+            .from(schema.members)
+            .where(eq(schema.members.householdId, householdId));
+          if (memberRows.length > 0) {
+            await tx.insert(schema.mealParticipants).values(
+              memberRows.map((m) => ({
+                mealPlanId: mealPlanId as number,
+                memberId: m.id,
+              })),
+            );
+          }
+        }
+        await tx
+          .update(schema.mealProposals)
+          .set({ outcome: "planned", resolvedMealPlanId: mealPlanId })
+          .where(eq(schema.mealProposals.id, proposal.id));
+        await tx.insert(schema.activityLog).values({
+          householdId,
+          memberId: proposal.proposedBy,
+          type: "proposal",
+          description: `«${proposal.dishName}» ha ganado la votación (${yes} sí, ${no} no) y se ha puesto en el planificador`,
+        });
+      });
+    } catch (err) {
+      // Si choca con una comida creada a la vez, la transacción se
+      // deshace y la siguiente lectura lo resuelve enlazando la que
+      // ya existe. Un fallo aquí no debe tumbar getState.
+      console.error(
+        `[propuestas] no se pudo resolver la propuesta ${proposal.id}:`,
+        err instanceof Error ? err.message : err,
+      );
+    }
+  }
+}
+
+// ---------- Descuento automático al pasar el día (v1.0.52) ----------
+// Decisión de Pablo (2026-12-14): las comidas planificadas se restan
+// solas del inventario al pasar el día; en días anteriores puede
+// marcar «No se hizo» y se suma de vuelta (y «Sí se hizo» vuelve a
+// descontar). Sin cron: se resuelve al leer el estado (getState),
+// idempotente aunque se abra la app muchas veces o la abran dos
+// personas: cada comida se reclama marcando autoDeductedAt dentro de
+// la transacción que descuenta.
+//
+// Corte de arranque: el hogar guarda autoDeductSince, que se fija la
+// primera vez que la versión nueva lo lee a AYER (Europe/Madrid).
+// Así la comida de ayer se descuenta, pero el histórico de 90 días
+// no se toca y no se destroza el inventario. Si no abre la app en
+// semanas, al volver se descuentan las comidas desde el corte.
+
+interface AutoDeduction {
+  deducted: { productId: number; name: string; quantity: number; unit: string }[];
+  skipped: string[];
+}
+
+function madridToday(): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Madrid",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+}
+
+function addDaysKeyStr(key: string, days: number): string {
+  const d = new Date(`${key}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+function parseAutoDeduction(raw: string | null): AutoDeduction {
+  if (!raw) return { deducted: [], skipped: [] };
+  try {
+    const parsed = JSON.parse(raw) as Partial<AutoDeduction>;
+    return {
+      deducted: Array.isArray(parsed.deducted) ? parsed.deducted : [],
+      skipped: Array.isArray(parsed.skipped) ? parsed.skipped : [],
+    };
+  } catch {
+    return { deducted: [], skipped: [] };
+  }
+}
+
+/** Cantidades a descontar de una comida: suma de cantidades
+ * personales de los comensales por ingrediente vinculado y
+ * comparable (con puente unidades↔gramos). Lo no vinculado o
+ * incomparable no se inventa: queda en `skipped`. */
+async function computeMealDeductions(
+  db: Db,
+  plan: typeof schema.mealPlans.$inferSelect,
+): Promise<{ totals: Map<number, number>; skipped: string[] }> {
+  const totals = new Map<number, number>();
+  const skipped: string[] = [];
+  if (plan.recipeId == null) {
+    skipped.push(`${plan.dishName} (sin receta vinculada)`);
+    return { totals, skipped };
+  }
+  const ingredients = await db
+    .select()
+    .from(schema.recipeIngredients)
+    .where(eq(schema.recipeIngredients.recipeId, plan.recipeId));
+  const participantRows = await db
+    .select()
+    .from(schema.mealParticipants)
+    .where(eq(schema.mealParticipants.mealPlanId, plan.id));
+  let participantIds = participantRows.map((p) => p.memberId);
+  if (participantIds.length === 0 && plan.createdBy != null) {
+    participantIds = [plan.createdBy];
+  }
+  if (participantIds.length === 0) {
+    skipped.push(`${plan.dishName} (sin comensales)`);
+    return { totals, skipped };
+  }
+  const portionRows =
+    ingredients.length > 0
+      ? await db
+          .select()
+          .from(schema.memberPortions)
+          .where(
+            and(
+              eq(schema.memberPortions.recipeId, plan.recipeId),
+              inArray(schema.memberPortions.memberId, participantIds),
+            ),
+          )
+      : [];
+  const portionByKey = new Map<string, number>();
+  for (const p of portionRows) {
+    portionByKey.set(`${p.recipeIngredientId}:${p.memberId}`, p.quantity);
+  }
+  const ingProductIds = [
+    ...new Set(
+      ingredients
+        .map((i) => i.productId)
+        .filter((v): v is number => v != null),
+    ),
+  ];
+  const ingProducts =
+    ingProductIds.length > 0
+      ? await db
+          .select()
+          .from(schema.products)
+          .where(inArray(schema.products.id, ingProductIds))
+      : [];
+  const ingProductById = new Map(ingProducts.map((p) => [p.id, p]));
+  for (const ing of ingredients) {
+    if (ing.productId == null) {
+      if (!skipped.includes(ing.ingredientName)) {
+        skipped.push(ing.ingredientName);
+      }
+      continue;
+    }
+    const product = ingProductById.get(ing.productId);
+    if (!product || product.householdId !== plan.householdId) {
+      if (!skipped.includes(ing.ingredientName)) {
+        skipped.push(ing.ingredientName);
+      }
+      continue;
+    }
+    let total = 0;
+    let comparable = true;
+    for (const memberId of participantIds) {
+      const perPerson =
+        portionByKey.get(`${ing.id}:${memberId}`) ?? ing.baseQuantity;
+      const converted = convertForProduct(
+        perPerson,
+        ing.unit,
+        product.unit,
+        product,
+      );
+      if (converted == null) {
+        comparable = false;
+        break;
+      }
+      total += converted;
+    }
+    if (!comparable) {
+      if (!skipped.includes(ing.ingredientName)) {
+        skipped.push(ing.ingredientName);
+      }
+      continue;
+    }
+    if (total > 0) {
+      totals.set(ing.productId, (totals.get(ing.productId) ?? 0) + total);
+    }
+  }
+  return { totals, skipped };
+}
+
+async function autoDeductPastMeals(
+  db: Db,
+  householdId: number,
+): Promise<void> {
+  const today = madridToday();
+  const householdRows = await db
+    .select()
+    .from(schema.households)
+    .where(eq(schema.households.id, householdId))
+    .limit(1);
+  const household = householdRows[0];
+  if (!household) return;
+  let since = household.autoDeductSince;
+  if (!since) {
+    since = addDaysKeyStr(today, -1);
+    const claimed = await db
+      .update(schema.households)
+      .set({ autoDeductSince: since })
+      .where(
+        and(
+          eq(schema.households.id, householdId),
+          isNull(schema.households.autoDeductSince),
+        ),
+      )
+      .returning({ autoDeductSince: schema.households.autoDeductSince });
+    if (claimed.length === 0) {
+      const reread = await db
+        .select({ autoDeductSince: schema.households.autoDeductSince })
+        .from(schema.households)
+        .where(eq(schema.households.id, householdId))
+        .limit(1);
+      since = reread[0]?.autoDeductSince ?? since;
+    }
+  }
+  const plans = await db
+    .select()
+    .from(schema.mealPlans)
+    .where(
+      and(
+        eq(schema.mealPlans.householdId, householdId),
+        gte(schema.mealPlans.date, since),
+        lt(schema.mealPlans.date, today),
+        isNull(schema.mealPlans.preparedAt),
+        isNull(schema.mealPlans.autoDeductedAt),
+        isNull(schema.mealPlans.notMadeAt),
+      ),
+    )
+    .orderBy(schema.mealPlans.date)
+    .limit(1000);
+  for (const plan of plans) {
+    try {
+      const { totals, skipped } = await computeMealDeductions(db, plan);
+      await db.transaction(async (tx) => {
+        const claimed = await tx
+          .update(schema.mealPlans)
+          .set({ autoDeductedAt: new Date() })
+          .where(
+            and(
+              eq(schema.mealPlans.id, plan.id),
+              isNull(schema.mealPlans.preparedAt),
+              isNull(schema.mealPlans.autoDeductedAt),
+              isNull(schema.mealPlans.notMadeAt),
+            ),
+          )
+          .returning({ id: schema.mealPlans.id });
+        if (claimed.length === 0) return;
+        const deducted: AutoDeduction["deducted"] = [];
+        for (const [productId, wanted] of totals) {
+          const rows = await tx
+            .select()
+            .from(schema.products)
+            .where(eq(schema.products.id, productId))
+            .limit(1);
+          const product = rows[0];
+          if (!product) continue;
+          const quantity = Math.min(wanted, product.currentQuantity);
+          if (quantity <= 0) continue;
+          await tx
+            .update(schema.products)
+            .set({
+              currentQuantity: sql`GREATEST(0, ${schema.products.currentQuantity} - ${quantity})`,
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.products.id, productId));
+          await tx.insert(schema.stockMovements).values({
+            productId,
+            delta: -quantity,
+            reason: "consumption",
+            note: `Descuento automático de «${plan.dishName}»`,
+            memberId: plan.createdBy,
+            householdId,
+          });
+          deducted.push({
+            productId,
+            name: product.name,
+            quantity,
+            unit: product.unit,
+          });
+        }
+        await tx
+          .update(schema.mealPlans)
+          .set({
+            autoDeduction: JSON.stringify({ deducted, skipped }),
+          })
+          .where(eq(schema.mealPlans.id, plan.id));
+        const label =
+          deducted.length > 0
+            ? deducted
+                .map((d) => `${d.name} −${d.quantity} ${d.unit}`)
+                .join(", ")
+            : "sin ingredientes vinculados que descontar";
+        await tx.insert(schema.activityLog).values({
+          householdId,
+          memberId: plan.createdBy,
+          type: "meal",
+          description: `«${plan.dishName}» se ha descontado automáticamente del inventario (${label})`,
+        });
+      });
+    } catch (err) {
+      console.error(
+        `[descuento-automático] no se pudo descontar la comida ${plan.id}:`,
+        err instanceof Error ? err.message : err,
+      );
+    }
+  }
+}
+
 // Campos de producto reutilizados al crear (también desde la compra).
 const productFields = {
   name: nameField,
@@ -2121,6 +2804,9 @@ export const Actions = {
         }),
       ),
       products: z.array(productOut),
+      // Catálogo de productos de la cuenta (v1.0.52): solo lo ve la
+      // cuenta con sesión, para reutilizarlos en otro hogar.
+      myProducts: z.array(myProductOut),
       ratings: z.array(ratingOut),
       shoppingItems: z.array(shoppingItemOut),
       purchases: z.array(purchaseOut),
@@ -2261,6 +2947,14 @@ export const Actions = {
       }));
       const household = households.find((h) => h.id === hid);
       if (!household) throw new Error("No hay ningún grupo creado.");
+      // Propuestas vencidas (v1.0.52): antes de leer planes y
+      // propuestas se cierran las votaciones cuyo límite pasó y las
+      // ganadoras se ponen en el planificador (idempotente, ver
+      // resolveExpiredProposals). Así esta misma lectura ya enseña
+      // la comida puesta y el resultado.
+      await resolveExpiredProposals(db, hid);
+      // Descuento automático de comidas pasadas (v1.0.52).
+      await autoDeductPastMeals(db, hid);
       // A-A4: antes, `mealPlans` y `proposals` se truncaban a los 200
       // más ANTIGUOS (`ORDER BY date ASC LIMIT 200`): con más de 200
       // comidas planificadas, los planes futuros se volvían invisibles
@@ -2406,10 +3100,12 @@ export const Actions = {
         else participantsByPlan.set(x.mealPlanId, [x.memberId]);
       }
       const votersByProposal = new Map<number, number[]>();
+      const noVotersByProposal = new Map<number, number[]>();
       for (const v of voteRows) {
-        const list = votersByProposal.get(v.proposalId);
+        const map = v.vote === "no" ? noVotersByProposal : votersByProposal;
+        const list = map.get(v.proposalId);
         if (list) list.push(v.memberId);
-        else votersByProposal.set(v.proposalId, [v.memberId]);
+        else map.set(v.proposalId, [v.memberId]);
       }
       const commentCountByProposal = new Map<number, number>();
       for (const c of commentRows) {
@@ -2488,6 +3184,114 @@ export const Actions = {
       // Miembro propio de la cuenta en este grupo (o null): ver
       // myMemberId en la respuesta.
       const myMember = await myMemberIn(db, account, hid);
+      // Catálogo de la cuenta (v1.0.52): al registrar o editar un
+      // producto se guarda su copia (createProduct/updateProduct/
+      // markPurchased). Los productos que ya tenía en hogares donde
+      // es la única cuenta vinculada (su hogar personal) se incorporan
+      // aquí la primera vez, para que no tenga que registrarlos otra
+      // vez; los de hogares compartidos NO se copian solos: el
+      // catálogo de otro miembro no se llena con lo tuyo ni al revés.
+      const linkedMemberships = await db
+        .select({
+          householdId: schema.members.householdId,
+          accountId: schema.members.accountId,
+        })
+        .from(schema.members)
+        .where(
+          and(
+            inArray(schema.members.householdId, accessibleIds),
+            isNotNull(schema.members.accountId),
+          ),
+        );
+      const linkedByHousehold = new Map<number, number[]>();
+      for (const m of linkedMemberships) {
+        if (m.householdId == null || m.accountId == null) continue;
+        const list = linkedByHousehold.get(m.householdId) ?? [];
+        list.push(m.accountId);
+        linkedByHousehold.set(m.householdId, list);
+      }
+      const soleHouseholdIds = accessibleIds.filter((id) => {
+        const linked = linkedByHousehold.get(id) ?? [];
+        return linked.length === 1 && linked[0] === account.id;
+      });
+      if (soleHouseholdIds.length > 0) {
+        const soleProducts = await db
+          .select()
+          .from(schema.products)
+          .where(inArray(schema.products.householdId, soleHouseholdIds))
+          .limit(1000);
+        const existingCatalog = await db
+          .select({ sourceProductId: schema.accountProducts.sourceProductId })
+          .from(schema.accountProducts)
+          .where(eq(schema.accountProducts.accountId, account.id));
+        const knownSources = new Set(
+          existingCatalog.map((c) => c.sourceProductId),
+        );
+        for (const product of soleProducts) {
+          if (!knownSources.has(product.id)) {
+            await syncAccountCatalog(db, account.id, product);
+          }
+        }
+      }
+      const catalogRows = await db
+        .select()
+        .from(schema.accountProducts)
+        .where(eq(schema.accountProducts.accountId, account.id))
+        .orderBy(schema.accountProducts.name)
+        .limit(1000);
+      // Sin repetidos a la vista: la misma ficha copiada desde dos
+      // hogares sale una sola vez (la más reciente).
+      const catalogByKey = new Map<string, (typeof catalogRows)[number]>();
+      for (const row of catalogRows) {
+        const key = [
+          normalizeProductName(row.name),
+          normalizeProductName(row.brand ?? ""),
+          row.packageQuantity,
+          row.packageUnit ?? row.unit,
+          row.unit,
+        ].join("|");
+        const prev = catalogByKey.get(key);
+        if (!prev || row.updatedAt > prev.updatedAt) {
+          catalogByKey.set(key, row);
+        }
+      }
+      const myProducts = await Promise.all(
+        [...catalogByKey.values()]
+          .sort((a, b) => a.name.localeCompare(b.name, "es"))
+          .map(async (row) => ({
+            id: row.id,
+            name: row.name,
+            brand: row.brand,
+            category: row.category,
+            section: row.section,
+            packageQuantity: row.packageQuantity,
+            unit: row.unit,
+            packageUnit: row.packageUnit ?? row.unit,
+            lowThreshold: row.lowThreshold,
+            lowStockMode: row.lowStockMode ?? "percent",
+            lowStockAmount: row.lowStockAmount,
+            ingredients: row.ingredients,
+            nutrition: parseJson<z.infer<typeof nutritionSchema>>(
+              row.nutrition,
+            ),
+            notes: row.notes,
+            manufacturerInstructions: row.manufacturerInstructions,
+            aiAnalysis: parseJson<z.infer<typeof aiAnalysisSchema>>(
+              row.aiAnalysis,
+            ),
+            photoUrl: await blobUrl(ctx, row.photoBlobKey),
+            nutritionPhotoUrl: await blobUrl(
+              ctx,
+              row.nutritionPhotoBlobKey,
+            ),
+            ingredientsPhotoUrl: await blobUrl(
+              ctx,
+              row.ingredientsPhotoBlobKey,
+            ),
+            typicalDurationDays: row.typicalDurationDays,
+          })),
+      );
+      const memberPhotoUrls = await memberPhotoUrlById(ctx, db, memberRows);
       return {
         households,
         household,
@@ -2498,6 +3302,7 @@ export const Actions = {
           color: m.color,
           role: m.role,
           linked: m.accountId != null,
+          photoUrl: memberPhotoUrls.get(m.id) ?? null,
           preferences: m.preferences,
           notes: m.notes,
         })),
@@ -2507,6 +3312,7 @@ export const Actions = {
           section: c.section,
         })),
         products,
+        myProducts,
         ratings: ratingRows.filter((r) => productIdSet.has(r.productId) && memberIdSet.has(r.memberId)).map((r) => ({
           id: r.id,
           productId: r.productId,
@@ -2567,22 +3373,36 @@ export const Actions = {
             videoUrl: p.videoUrl,
             createdBy: p.createdBy,
             preparedAt: p.preparedAt ? p.preparedAt.toISOString() : null,
+            autoDeductedAt: p.autoDeductedAt
+              ? p.autoDeductedAt.toISOString()
+              : null,
+            autoDeducted: parseAutoDeduction(p.autoDeduction).deducted,
+            autoSkipped: parseAutoDeduction(p.autoDeduction).skipped,
+            notMadeAt: p.notMadeAt ? p.notMadeAt.toISOString() : null,
             participantIds: participantsByPlan.get(p.id) ?? [],
             repeatGroupId: p.repeatGroupId,
             repeatRule: p.repeatRule,
             repeatUntil: p.repeatUntil,
           })),
         ),
-        proposals: proposalRows.map((p) => ({
-          id: p.id,
-          date: p.date,
-          mealSlot: p.mealSlot,
-          recipeId: p.recipeId,
-          dishName: p.dishName,
-          proposedBy: p.proposedBy,
-          voterIds: votersByProposal.get(p.id) ?? [],
-          commentCount: commentCountByProposal.get(p.id) ?? 0,
-        })),
+        proposals: proposalRows.map((p) => {
+          const deadline = proposalDeadline(p);
+          return {
+            id: p.id,
+            date: p.date,
+            mealSlot: p.mealSlot,
+            recipeId: p.recipeId,
+            dishName: p.dishName,
+            proposedBy: p.proposedBy,
+            voterIds: votersByProposal.get(p.id) ?? [],
+            noVoterIds: noVotersByProposal.get(p.id) ?? [],
+            voteDeadline: deadline.toISOString(),
+            votingClosed: deadline <= new Date(),
+            outcome: p.outcome ?? null,
+            resolvedMealPlanId: p.resolvedMealPlanId ?? null,
+            commentCount: commentCountByProposal.get(p.id) ?? 0,
+          };
+        }),
         activity: activityRows.map((a) => ({
           id: a.id,
           memberId: a.memberId,
@@ -3198,6 +4018,7 @@ export const Actions = {
         .from(schema.members)
         .where(eq(schema.members.householdId, args.householdId));
       const memberById = new Map(memberRows.map((m) => [m.id, m]));
+      const chatPhotoUrls = await memberPhotoUrlById(ctx, db, memberRows);
       const recipeIds = [...new Set(page.map((m) => m.recipeId).filter((v): v is number => v != null))];
       const recipeById = new Map<number, typeof schema.recipes.$inferSelect>();
       if (recipeIds.length > 0) {
@@ -3225,6 +4046,9 @@ export const Actions = {
             memberId: m.memberId,
             memberName: author?.name ?? "Miembro eliminado",
             memberColor: author?.color ?? "#94a3b8",
+            memberPhotoUrl: author
+              ? (chatPhotoUrls.get(author.id) ?? null)
+              : null,
             text: m.text,
             recipe: recipe
               ? {
@@ -3514,10 +4338,13 @@ export const Actions = {
                 ingredientsPhotoBlobKey,
                 householdId: hid,
               })
-              .returning({ id: schema.products.id });
+              .returning();
             const inserted = rows[0];
             if (!inserted) throw new Error("No se pudo registrar el producto.");
             insertedId = inserted.id;
+            // v1.0.52: la ficha queda guardada en el catálogo de la
+            // cuenta que lo registra, para reutilizarla en otro hogar.
+            await syncAccountCatalog(tx, account.id, inserted);
             if (args.currentQuantity > 0) {
               await tx.insert(schema.stockMovements).values({
                 productId: inserted.id,
@@ -3680,9 +4507,137 @@ export const Actions = {
           householdId: product.householdId ?? null,
         });
       }
-      await deleteUploadedBlobs(ctx, oldKeys);
+      // v1.0.52: la ficha editada se guarda en el catálogo de la
+      // cuenta que edita; las fotos viejas solo se borran si ya
+      // nadie las referencia (el catálogo puede apuntar a ellas).
+      const updatedRows = await db
+        .select()
+        .from(schema.products)
+        .where(eq(schema.products.id, id))
+        .limit(1);
+      if (updatedRows[0]) {
+        await syncAccountCatalog(db, account.id, updatedRows[0]);
+      }
+      await deleteBlobsIfUnreferenced(ctx, db, oldKeys);
       ctx.invalidateQueries();
       return { ok: true as const };
+    },
+  }),
+
+  // Añade a un hogar un producto del catálogo de la cuenta (v1.0.52):
+  // copia la ficha con la cantidad que haya en ESTE hogar; la del
+  // otro hogar no se toca.
+  createProductFromCatalog: defineAction({
+    description:
+      "Añade a un hogar un producto guardado en el catálogo de tu cuenta, con la cantidad que indiques para este hogar.",
+    request: z.object({
+      catalogId: z.number().int().positive(),
+      householdId: z.number().int().positive(),
+      currentQuantity: z.number().min(0).max(1_000_000),
+      memberId: z.number().int().positive().nullable().optional(),
+      ...sessionField,
+    }),
+    response: idOut,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const account = await requireSession(db, args.sessionToken);
+      await assertHouseholdAccess(db, account, args.householdId);
+      if (args.memberId != null) {
+        await assertActingMember(db, account, args.householdId, args.memberId);
+      }
+      const catalogRows = await db
+        .select()
+        .from(schema.accountProducts)
+        .where(
+          and(
+            eq(schema.accountProducts.id, args.catalogId),
+            eq(schema.accountProducts.accountId, account.id),
+          ),
+        )
+        .limit(1);
+      const catalog = catalogRows[0];
+      if (!catalog) {
+        throw new Error("Ese producto no está en tus productos guardados.");
+      }
+      await assertHouseholdCap(
+        db,
+        "products",
+        args.householdId,
+        1000,
+        "productos",
+      );
+      let insertedId: number | null = null;
+      await inTransaction(db, [
+        async (tx) => {
+          // La categoría de la ficha puede no existir en este hogar:
+          // se crea para que el producto salga en su sitio.
+          const existingCategory = await tx
+            .select()
+            .from(schema.categories)
+            .where(
+              and(
+                eq(schema.categories.householdId, args.householdId),
+                eq(schema.categories.name, catalog.category),
+              ),
+            )
+            .limit(1);
+          if (existingCategory.length === 0) {
+            await tx.insert(schema.categories).values({
+              name: catalog.category,
+              section: catalog.section,
+              householdId: args.householdId,
+            });
+          }
+          const rows = await tx
+            .insert(schema.products)
+            .values({
+              name: catalog.name,
+              brand: catalog.brand,
+              category: catalog.category,
+              section: catalog.section,
+              packageQuantity: catalog.packageQuantity,
+              currentQuantity: args.currentQuantity,
+              unit: catalog.unit,
+              packageUnit: catalog.packageUnit ?? catalog.unit,
+              lowThreshold: catalog.lowThreshold,
+              lowStockMode: catalog.lowStockMode ?? "percent",
+              lowStockAmount: catalog.lowStockAmount,
+              ingredients: catalog.ingredients,
+              nutrition: catalog.nutrition,
+              notes: catalog.notes,
+              manufacturerInstructions: catalog.manufacturerInstructions,
+              aiAnalysis: catalog.aiAnalysis,
+              typicalDurationDays: catalog.typicalDurationDays,
+              photoBlobKey: catalog.photoBlobKey,
+              nutritionPhotoBlobKey: catalog.nutritionPhotoBlobKey,
+              ingredientsPhotoBlobKey: catalog.ingredientsPhotoBlobKey,
+              householdId: args.householdId,
+            })
+            .returning({ id: schema.products.id });
+          const inserted = rows[0];
+          if (!inserted) throw new Error("No se pudo añadir el producto.");
+          insertedId = inserted.id;
+          if (args.currentQuantity > 0) {
+            await tx.insert(schema.stockMovements).values({
+              productId: inserted.id,
+              delta: args.currentQuantity,
+              reason: "initial",
+              note: "Añadido desde tus productos guardados",
+              memberId: args.memberId ?? null,
+              householdId: args.householdId,
+            });
+          }
+        },
+      ]);
+      if (insertedId == null) throw new Error("No se pudo añadir el producto.");
+      await logActivityBestEffort(
+        db,
+        args.memberId ?? null,
+        "product",
+        `${await memberNameBestEffort(db, args.memberId ?? null)} ha registrado «${catalog.name}» en ${catalog.category}`,
+      );
+      ctx.invalidateQueries();
+      return { id: insertedId };
     },
   }),
 
@@ -3728,9 +4683,10 @@ export const Actions = {
             .where(eq(schema.recipeIngredients.productId, args.id)),
         (tx) => tx.delete(schema.products).where(eq(schema.products.id, args.id)),
       ]);
-      // Solo tras borrar la fila: sus fotos ya no las referencia nadie.
-      // (Antes quedaban huérfanas y públicas en Storage.)
-      await deleteUploadedBlobs(ctx, [
+      // Solo tras borrar la fila: sus fotos se borran si ya nadie
+      // las referencia (el catálogo de la cuenta las conserva,
+      // v1.0.52: el producto sigue guardado en la cuenta).
+      await deleteBlobsIfUnreferenced(ctx, db, [
         product.photoBlobKey,
         product.nutritionPhotoBlobKey,
         product.ingredientsPhotoBlobKey,
@@ -3887,8 +4843,6 @@ export const Actions = {
             throw new Error("Indica qué producto hay que comprar.");
           }
           const hid = await actingMemberHousehold(db, account, args.requestedBy);
-        // S-8: como mucho 500 ítems en la lista por grupo.
-        await assertHouseholdCap(db, "shopping_items", hid, 500, "productos en la lista de la compra");
           let product: {
             id: number;
             name: string;
@@ -3932,50 +4886,123 @@ export const Actions = {
           }
           const freeName =
             product != null ? null : (args.freeName?.trim() ?? null);
-          // Fusionar duplicados: si el mismo producto (o el mismo nombre
-          // libre) ya está pendiente en la lista, se suma la cantidad a
-          // esa fila en vez de crear otra idéntica. La búsqueda y la
-          // escritura van en transacción para que dos añadidos a la vez
-          // no creen dos filas.
+          // Fusionar duplicados (v1.0.52, regla de Pablo: que no pase
+          // con ningún producto): si el mismo producto ya está
+          // pendiente —vinculado o con nombre libre que es el mismo
+          // tras normalizar («Aove (no abusar en este plato)» =
+          // «AOVE», «ke fi r» = «kefir»)— se suma a esa fila en vez de
+          // crear otra que parece otro producto. Solo se suma si las
+          // unidades se pueden convertir: 60 ml + 2 unidades de AOVE
+          // no son 62 de nada, así que esa parte queda en su fila y
+          // la lista las enseña juntas en una sola entrada con ambas
+          // cantidades. Búsqueda y escritura en transacción.
           let itemId: number | null = null;
           await db.transaction(async (tx) => {
-            const existing = await tx
+            const pending = await tx
               .select()
               .from(schema.shoppingItems)
-              .where(
-                product != null
-                  ? and(
-                      eq(schema.shoppingItems.householdId, hid),
-                      eq(schema.shoppingItems.productId, product.id),
-                    )
-                  : and(
-                      eq(schema.shoppingItems.householdId, hid),
-                      isNull(schema.shoppingItems.productId),
-                      eq(
-                        sql`lower(trim(${schema.shoppingItems.freeName}))`,
-                        (freeName ?? "").toLowerCase(),
-                      ),
-                    ),
-              )
-              .limit(1);
-            const found = existing[0];
-            if (found) {
+              .where(eq(schema.shoppingItems.householdId, hid))
+              .limit(500);
+            const linkedIds = [
+              ...new Set(
+                pending
+                  .map((s) => s.productId)
+                  .filter((v): v is number => v != null),
+              ),
+            ];
+            const linkedProducts =
+              linkedIds.length > 0
+                ? await tx
+                    .select()
+                    .from(schema.products)
+                    .where(inArray(schema.products.id, linkedIds))
+                : [];
+            const linkedNameById = new Map(
+              linkedProducts.map((row) => [row.id, row.name]),
+            );
+            const targetKey = normalizeProductName(
+              product?.name ?? freeName ?? "",
+            );
+            const candidates = pending.filter((s) => {
+              if (product != null && s.productId === product.id) return true;
+              const rowName =
+                s.productId != null
+                  ? linkedNameById.get(s.productId)
+                  : s.freeName;
+              return (
+                rowName != null &&
+                normalizeProductName(rowName) === targetKey
+              );
+            });
+            // Fila a la que sumar: primero la vinculada al producto,
+            // luego cualquier candidata cuya unidad convierta.
+            const ordered = [...candidates].sort((a, b) => {
+              const score = (s: (typeof candidates)[number]) =>
+                product != null && s.productId === product.id
+                  ? 0
+                  : s.productId != null
+                    ? 1
+                    : 2;
+              return score(a) - score(b);
+            });
+            for (const found of ordered) {
+              const foundProduct =
+                found.productId != null
+                  ? (linkedProducts.find((row) => row.id === found.productId) ??
+                    null)
+                  : null;
+              // Unidad en la que queda la fila tras sumar: la del
+              // producto vinculado si lo hay (o si la fila libre pasa
+              // a vincularse ahora), si no la de la fila.
+              const rowUnit = product?.unit ?? foundProduct?.unit ?? found.unit;
+              const existingInRowUnit =
+                found.unit === rowUnit
+                  ? found.quantity
+                  : foundProduct
+                    ? convertForProduct(
+                        found.quantity,
+                        found.unit,
+                        rowUnit,
+                        foundProduct,
+                      )
+                    : convertQty(found.quantity, found.unit, rowUnit);
+              const addedInRowUnit =
+                unit === rowUnit
+                  ? quantity
+                  : product
+                    ? convertForProduct(quantity, unit, rowUnit, product)
+                    : convertQty(quantity, unit, rowUnit);
+              if (existingInRowUnit == null || addedInRowUnit == null) {
+                continue;
+              }
               await tx
                 .update(schema.shoppingItems)
                 .set({
-                  // Incremento en SQL, no lectura+escritura. La cantidad
-                  // ya viene convertida a la unidad del producto (v1.0.44).
-                  quantity: sql`${schema.shoppingItems.quantity} + ${quantity}`,
-                  // Normaliza la unidad de filas viejas creadas antes
-                  // de que la unidad quedara fijada al producto.
-                  unit,
+                  productId: product?.id ?? found.productId,
+                  freeName:
+                    product != null || found.productId != null
+                      ? null
+                      : found.freeName,
+                  quantity: existingInRowUnit + addedInRowUnit,
+                  unit: rowUnit,
                   note: found.note ?? args.note ?? null,
                   isNewProduct:
-                    found.isNewProduct === 1 || args.isNewProduct ? 1 : 0,
+                    product == null &&
+                    found.productId == null &&
+                    (found.isNewProduct === 1 || args.isNewProduct)
+                      ? 1
+                      : 0,
                 })
                 .where(eq(schema.shoppingItems.id, found.id));
               itemId = found.id;
               return;
+            }
+            // S-8: como mucho 500 ítems en la lista por grupo (solo
+            // al crear fila nueva; sumar a una existente no crea).
+            if (pending.length >= 500) {
+              throw new Error(
+                "Este grupo ya tiene 500 productos en la lista de la compra.",
+              );
             }
             const rows = await tx
               .insert(schema.shoppingItems)
@@ -4013,24 +5040,36 @@ export const Actions = {
   }),
 
   removeShoppingItem: defineAction({
-    description: "Quita un producto pendiente de la lista de la compra.",
-    request: z.object({ id: z.number().int().positive(), ...sessionField }),
+    description:
+      "Quita un producto pendiente de la lista de la compra. Con `ids`, quita de una vez todas las filas de la misma entrada (v1.0.52: un producto puede tener varias filas viejas y se enseña una sola vez).",
+    request: z.object({
+      id: z.number().int().positive(),
+      ids: z.array(z.number().int().positive()).max(50).optional(),
+      ...sessionField,
+    }),
     response: okOut,
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
+      const ids = [...new Set([args.id, ...(args.ids ?? [])])];
       const itemRows = await db
         .select()
         .from(schema.shoppingItems)
-        .where(eq(schema.shoppingItems.id, args.id))
-        .limit(1);
-      const itemRow = itemRows[0];
-      if (!itemRow) throw new Error("Ese producto ya no está en la lista.");
-      if (itemRow.householdId != null)
-        await assertHouseholdAccess(db, account, itemRow.householdId);
+        .where(inArray(schema.shoppingItems.id, ids));
+      if (itemRows.length === 0)
+        throw new Error("Ese producto ya no está en la lista.");
+      for (const hid of [
+        ...new Set(
+          itemRows
+            .map((r) => r.householdId)
+            .filter((v): v is number => v != null),
+        ),
+      ]) {
+        await assertHouseholdAccess(db, account, hid);
+      }
       await db
         .delete(schema.shoppingItems)
-        .where(eq(schema.shoppingItems.id, args.id));
+        .where(inArray(schema.shoppingItems.id, ids));
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -4038,12 +5077,23 @@ export const Actions = {
 
   markPurchased: defineAction({
     description:
-      "Marca un producto de la lista como comprado: lo saca de pendientes, suma la cantidad al inventario, guarda la compra en el historial y registra el movimiento. Un mismo producto de la lista no puede comprarse dos veces.",
+      "Marca un producto de la lista como comprado: lo saca de pendientes, suma la cantidad al inventario, guarda la compra en el historial y registra el movimiento. Un mismo producto de la lista no puede comprarse dos veces. Con `alsoItems` se compran de una vez todas las filas de la misma entrada (v1.0.52: «AOVE» 60 ml + 2 unidades en una sola entrada), cada cantidad editable con su unidad y registrada en el historial sin perder ninguna.",
     request: z.object({
       shoppingItemId: z.number().int().positive(),
       boughtBy: z.number().int().positive(),
       price: z.number().min(0).max(100_000).nullable().optional(),
       quantity: z.number().positive().max(1_000_000).optional(),
+      quantityUnit: unitField.optional(),
+      alsoItems: z
+        .array(
+          z.object({
+            shoppingItemId: z.number().int().positive(),
+            quantity: z.number().positive().max(1_000_000),
+            quantityUnit: unitField.optional(),
+          }),
+        )
+        .max(50)
+        .optional(),
       linkProductId: z.number().int().positive().nullable().optional(),
       createProduct: z
         .object({
@@ -4060,14 +5110,36 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
-      const items = await db
+      const partInputs = [
+        {
+          shoppingItemId: args.shoppingItemId,
+          quantity: args.quantity,
+          quantityUnit: args.quantityUnit,
+        },
+        ...(args.alsoItems ?? []),
+      ];
+      const partIds = partInputs.map((x) => x.shoppingItemId);
+      if (new Set(partIds).size !== partIds.length) {
+        throw new Error("Hay cantidades repetidas en la compra.");
+      }
+      const itemRows = await db
         .select()
         .from(schema.shoppingItems)
-        .where(eq(schema.shoppingItems.id, args.shoppingItemId))
-        .limit(1);
-      const item = items[0];
-      if (!item) {
+        .where(inArray(schema.shoppingItems.id, partIds));
+      const itemById = new Map(itemRows.map((r) => [r.id, r]));
+      const items = partIds.map((id) => itemById.get(id));
+      if (items.some((r) => r == null)) {
         throw new Error("Ese producto ya no está en la lista de la compra.");
+      }
+      const rows = items as Array<(typeof itemRows)[number]>;
+      const item = rows[0]!;
+      const householdIds = [
+        ...new Set(
+          rows.map((r) => r.householdId).filter((v): v is number => v != null),
+        ),
+      ];
+      if (householdIds.length > 1) {
+        throw new Error("Esas cantidades no son del mismo grupo.");
       }
       if (item.householdId != null)
         await assertHouseholdAccess(db, account, item.householdId);
@@ -4077,50 +5149,79 @@ export const Actions = {
       const already = await db
         .select()
         .from(schema.purchases)
-        .where(eq(schema.purchases.shoppingItemId, args.shoppingItemId))
+        .where(inArray(schema.purchases.shoppingItemId, partIds))
         .limit(1);
       if (already.length > 0) {
         throw new Error("Este producto ya se marcó como comprado.");
       }
-      const qty = args.quantity ?? item.quantity;
-      // Cantidad en la unidad actual del producto (v1.0.44, Alcance C):
-      // al comprar se suma al inventario y se registra en esa unidad.
-      // `qty` viene en la unidad del ítem de la lista; la unidad del
-      // producto (vinculado o recién registrado) puede ser otra, así
-      // que se convierte antes de sumar (v1.0.44 fase 2, A1/M2).
-      let purchaseQty = qty;
       const purchaseHouseholdId: number = item.householdId ?? buyerHid;
-      // La unidad de la compra es la del producto vinculado (o la del
-      // producto que se registra ahora): nunca la del ítem de la lista,
-      // que podía ser otra (filas viejas creadas antes de la v1.0.32,
-      // cuando la unidad se podía cambiar al añadir).
-      let purchaseUnit = item.unit;
-
+      const linkedIds = [
+        ...new Set(
+          rows.map((r) => r.productId).filter((v): v is number => v != null),
+        ),
+      ];
+      if (linkedIds.length > 1) {
+        throw new Error("Esas cantidades son de productos distintos.");
+      }
       let productId: number | null =
-        item.productId ?? args.linkProductId ?? null;
+        linkedIds[0] ?? args.linkProductId ?? null;
 
-      // A1 (v1.0.44 fase 2): si el producto se registra ahora, la
-      // cantidad comprada viene en la unidad del ítem de la lista y la
-      // unidad del producto nuevo la elige el usuario en el formulario
-      // de registro: se convierte ANTES de subir las fotos y de
-      // insertar, para no dejar blobs huérfanos si se rechaza. Si no
-      // se puede convertir entre familias, se rechaza con el mismo
-      // mensaje claro que addShoppingItem (antes se guardaba el número
-      // tal cual: 1 l quedaba como 1 g).
-      let createdQty: number | null = null;
-      if (productId == null && args.createProduct) {
-        const cpUnit = args.createProduct.unit;
-        createdQty =
-          item.unit === cpUnit
-            ? qty
-            : convertQty(qty, item.unit, cpUnit);
-        if (createdQty == null) {
+      // Producto ya registrado (vinculado o elegido al comprar).
+      let product: ProductRow | null = null;
+      if (productId != null) {
+        const prods = await db
+          .select()
+          .from(schema.products)
+          .where(eq(schema.products.id, productId))
+          .limit(1);
+        product = prods[0] ?? null;
+        if (!product) throw new Error("El producto vinculado no existe.");
+        if (product.householdId !== purchaseHouseholdId)
+          throw new Error("El producto vinculado no pertenece a tu grupo.");
+      }
+
+      // Cantidades compradas por fila, con su unidad. Sin unidad
+      // explícita manda la de la fila, salvo fila vinculada vieja:
+      // ahí manda la del producto (como siempre, v1.0.32).
+      const parts = partInputs.map((input, i) => {
+        const row = rows[i]!;
+        return {
+          row,
+          quantity: input.quantity ?? row.quantity,
+          unit:
+            input.quantityUnit ??
+            (row.productId != null && product ? product.unit : row.unit),
+        };
+      });
+
+      // Conversión a la unidad del producto (existente o recién
+      // registrado) ANTES de subir fotos: si una cantidad no se puede
+      // convertir (2 unidades de AOVE contra un producto en ml) se
+      // rechaza todo con mensaje claro y no se pierde ni se registra
+      // nada a medias; en el diálogo se puede cambiar la unidad.
+      const targetUnit = product?.unit ?? args.createProduct?.unit ?? null;
+      const convertedParts = parts.map((part) => {
+        if (targetUnit == null) {
+          return { ...part, purchaseQty: part.quantity, purchaseUnit: part.unit };
+        }
+        const converted = product
+          ? convertForProduct(part.quantity, part.unit, targetUnit, product)
+          : convertForProduct(part.quantity, part.unit, targetUnit, {
+              unit: targetUnit,
+              packageQuantity: args.createProduct!.packageQuantity,
+              packageUnit: args.createProduct!.packageUnit ?? targetUnit,
+            });
+        if (converted == null) {
           throw new Error(
-            `La cantidad viene en «${item.unit}» y el producto se mide en «${cpUnit}»: no se pueden convertir. Cambia la unidad.`,
+            `La cantidad viene en «${part.unit}» y el producto se mide en «${targetUnit}»: no se pueden convertir. Cambia la unidad.`,
           );
         }
-        purchaseQty = createdQty;
-      }
+        return { ...part, purchaseQty: converted, purchaseUnit: targetUnit };
+      });
+      const totalPurchaseQty = convertedParts.reduce(
+        (sum, part) => sum + part.purchaseQty,
+        0,
+      );
 
       // Fotos del producto nuevo: se suben antes (no se pueden subir
       // dentro de una transacción de base de datos); si la transacción
@@ -4151,12 +5252,15 @@ export const Actions = {
         );
       }
 
-      let displayName = item.freeName ?? "Producto";
+      let displayName =
+        product?.name ??
+        args.createProduct?.name ??
+        displayProductName(item.freeName ?? "Producto");
       const steps: Array<(tx: Tx) => Promise<unknown>> = [];
 
       // Producto nuevo: se registra dentro de la misma transacción que
-      // la compra (antes se insertaba fuera: si la compra fallaba, el
-      // producto quedaba creado con existencias pero sin compra).
+      // la compra, con la suma de todas las cantidades convertidas, y
+      // su ficha queda en el catálogo de la cuenta (v1.0.52).
       if (productId == null && args.createProduct) {
         const cp = args.createProduct;
         const photoKeys = newPhotoKeys ?? {
@@ -4165,9 +5269,8 @@ export const Actions = {
           ingredientsPhotoBlobKey: null,
         };
         displayName = cp.name;
-        purchaseUnit = cp.unit;
         steps.push(async (tx) => {
-          const rows = await tx
+          const insertedRows = await tx
             .insert(schema.products)
             .values({
               name: cp.name,
@@ -4175,10 +5278,7 @@ export const Actions = {
               category: cp.category,
               section: cp.section,
               packageQuantity: cp.packageQuantity,
-              // A1: la cantidad registrada es la convertida a la
-              // unidad del producto nuevo (`createdQty`), no `qty`
-              // (que viene en la unidad del ítem de la lista).
-              currentQuantity: createdQty ?? qty,
+              currentQuantity: totalPurchaseQty,
               unit: cp.unit,
               packageUnit: cp.packageUnit ?? cp.unit,
               lowThreshold: cp.lowThreshold,
@@ -4195,94 +5295,72 @@ export const Actions = {
               ingredientsPhotoBlobKey: photoKeys.ingredientsPhotoBlobKey,
               householdId: purchaseHouseholdId,
             })
-            .returning({ id: schema.products.id });
-          const inserted = rows[0];
+            .returning();
+          const inserted = insertedRows[0];
           if (!inserted) throw new Error("No se pudo registrar el producto.");
           productId = inserted.id;
+          await syncAccountCatalog(tx, account.id, inserted);
           await tx.insert(schema.stockMovements).values({
             productId: inserted.id,
-            delta: createdQty ?? qty,
+            delta: totalPurchaseQty,
             reason: "initial",
             note: "Registro al comprarlo por primera vez",
             memberId: args.boughtBy,
             householdId: purchaseHouseholdId,
           });
         });
-      }
-
-      if (productId != null) {
-        // Copia a const: `productId` se reasigna dentro de la transacción
-        // (creación del producto) y TS no estrecha un `let` capturado en
-        // closures posteriores.
-        const linkedProductId = productId;
-        const prods = await db
-          .select()
-          .from(schema.products)
-          .where(eq(schema.products.id, linkedProductId))
-          .limit(1);
-        const product = prods[0];
-        if (!product) throw new Error("El producto vinculado no existe.");
-        if (product.householdId !== purchaseHouseholdId)
-          throw new Error("El producto vinculado no pertenece a tu grupo.");
+      } else if (product != null) {
+        const linkedProductId = product.id;
         displayName = product.name;
-        purchaseUnit = product.unit;
-        const createdByThisPurchase =
-          args.createProduct != null && item.productId == null;
-        if (!createdByThisPurchase) {
-          // La cantidad comprada viene en la unidad del ítem de la
-          // lista (o en la del producto si ya estaba vinculado); al
-          // sumarla se convierte a la unidad actual del producto.
-          // Sin conversión posible (familias distintas), se rechaza
-          // con el mismo mensaje claro que addShoppingItem (v1.0.44
-          // fase 2, M2): antes se sumaba el número tal cual.
-          const fromUnit =
-            item.productId != null ? product.unit : item.unit;
-          const converted = convertQty(qty, fromUnit, product.unit);
-          if (converted == null) {
-            throw new Error(
-              `La cantidad viene en «${fromUnit}» y el producto se mide en «${product.unit}»: no se pueden convertir. Cambia la unidad.`,
-            );
-          }
-          purchaseQty = converted;
-          steps.push(
-            (tx) =>
-              tx
-                .update(schema.products)
-                .set({
-                  // Incremento en SQL, no lectura+escritura: dos compras
-                  // simultáneas del mismo producto ya no pierden una suma.
-                  currentQuantity: sql`${schema.products.currentQuantity} + ${purchaseQty}`,
-                  updatedAt: new Date(),
-                })
-                .where(eq(schema.products.id, linkedProductId)),
-            (tx) =>
+        steps.push(
+          (tx) =>
+            tx
+              .update(schema.products)
+              .set({
+                // Incremento en SQL, no lectura+escritura: dos compras
+                // simultáneas del mismo producto ya no pierden una suma.
+                currentQuantity: sql`${schema.products.currentQuantity} + ${totalPurchaseQty}`,
+                updatedAt: new Date(),
+              })
+              .where(eq(schema.products.id, linkedProductId)),
+          ...convertedParts.map(
+            (part) => (tx: Tx) =>
               tx.insert(schema.stockMovements).values({
                 productId: linkedProductId,
-                delta: purchaseQty,
+                delta: part.purchaseQty,
                 reason: "purchase",
                 note: "Compra desde la lista de la compra",
                 memberId: args.boughtBy,
                 householdId: purchaseHouseholdId,
               }),
-          );
-        }
+          ),
+        );
       }
+
+      // Historial: una compra por cantidad, sin perder ninguna; el
+      // precio (si lo hay) va solo en la primera para no contarlo
+      // dos veces.
       steps.push(
-        (tx) =>
-          tx.insert(schema.purchases).values({
-            productId,
-            name: displayName,
-            quantity: purchaseQty,
-            unit: purchaseUnit,
-            price: args.price ?? null,
-            boughtBy: args.boughtBy,
-            shoppingItemId: args.shoppingItemId,
-            householdId: purchaseHouseholdId,
-          }),
+        ...convertedParts.map(
+          (part, i) => (tx: Tx) =>
+            tx.insert(schema.purchases).values({
+              productId,
+              name:
+                product?.name ??
+                args.createProduct?.name ??
+                displayProductName(part.row.freeName ?? "Producto"),
+              quantity: part.purchaseQty,
+              unit: part.purchaseUnit,
+              price: i === 0 ? (args.price ?? null) : null,
+              boughtBy: args.boughtBy,
+              shoppingItemId: part.row.id,
+              householdId: purchaseHouseholdId,
+            }),
+        ),
         (tx) =>
           tx
             .delete(schema.shoppingItems)
-            .where(eq(schema.shoppingItems.id, args.shoppingItemId)),
+            .where(inArray(schema.shoppingItems.id, partIds)),
       );
       try {
         await inTransaction(db, steps);
@@ -4298,11 +5376,14 @@ export const Actions = {
       }
       // Best-effort (C-M4): la compra ya está guardada; si el
       // registro de actividad falla, no se devuelve un error.
+      const partsLabel = convertedParts
+        .map((part) => `${part.purchaseQty} ${part.purchaseUnit}`)
+        .join(" + ");
       await logActivityBestEffort(
         db,
         args.boughtBy,
         "purchase",
-        `${await memberNameBestEffort(db, args.boughtBy)} ha comprado «${displayName}» (${purchaseQty} ${purchaseUnit})`,
+        `${await memberNameBestEffort(db, args.boughtBy)} ha comprado «${displayName}» (${partsLabel})`,
       );
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -5901,6 +6982,11 @@ export const Actions = {
           "Esta comida ya se marcó como preparada y su consumo ya se descontó.",
         );
       }
+      if (plan.autoDeductedAt && !plan.notMadeAt) {
+        throw new Error(
+          "Esta comida ya se descontó automáticamente del inventario.",
+        );
+      }
       const steps: Array<(tx: Tx) => Promise<unknown>> = [
         // Guarda atómica anti-doble-descuento: solo la primera llamada
         // consigue marcar preparedAt (preparedAt IS NULL en el WHERE);
@@ -5978,6 +7064,147 @@ export const Actions = {
     },
   }),
 
+  setMealNotMade: defineAction({
+    description:
+      "Marca una comida pasada descontada automáticamente como «no se hizo» (las cantidades vuelven al inventario) o deshace eso con «sí se hizo» (se vuelve a descontar). Nunca suma ni descuenta dos veces.",
+    request: z.object({
+      mealPlanId: z.number().int().positive(),
+      notMade: z.boolean(),
+      memberId: z.number().int().positive().nullable().optional(),
+      ...sessionField,
+    }),
+    response: okOut,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const account = await requireSession(db, args.sessionToken);
+      const plans = await db
+        .select()
+        .from(schema.mealPlans)
+        .where(eq(schema.mealPlans.id, args.mealPlanId))
+        .limit(1);
+      const plan = plans[0];
+      if (!plan) throw new Error("La comida planificada no existe.");
+      if (plan.householdId != null)
+        await assertHouseholdAccess(db, account, plan.householdId);
+      if (args.memberId != null && plan.householdId != null) {
+        await assertActingMember(
+          db,
+          account,
+          plan.householdId,
+          args.memberId,
+        );
+      }
+      if (plan.autoDeductedAt == null) {
+        throw new Error(
+          "Esta comida no se descontó automáticamente, así que no hay nada que devolver.",
+        );
+      }
+      const stored = parseAutoDeduction(plan.autoDeduction);
+      await db.transaction(async (tx) => {
+        if (args.notMade) {
+          const claimed = await tx
+            .update(schema.mealPlans)
+            .set({ notMadeAt: new Date() })
+            .where(
+              and(
+                eq(schema.mealPlans.id, plan.id),
+                isNotNull(schema.mealPlans.autoDeductedAt),
+                isNull(schema.mealPlans.notMadeAt),
+              ),
+            )
+            .returning({ id: schema.mealPlans.id });
+          if (claimed.length === 0) return;
+          for (const d of stored.deducted) {
+            const rows = await tx
+              .select()
+              .from(schema.products)
+              .where(eq(schema.products.id, d.productId))
+              .limit(1);
+            if (!rows[0]) continue;
+            await tx
+              .update(schema.products)
+              .set({
+                currentQuantity: sql`${schema.products.currentQuantity} + ${d.quantity}`,
+                updatedAt: new Date(),
+              })
+              .where(eq(schema.products.id, d.productId));
+            await tx.insert(schema.stockMovements).values({
+              productId: d.productId,
+              delta: d.quantity,
+              reason: "manual",
+              note: `No se hizo «${plan.dishName}»: devuelto al inventario`,
+              memberId: args.memberId ?? null,
+              householdId: plan.householdId,
+            });
+          }
+          await tx.insert(schema.activityLog).values({
+            householdId: plan.householdId,
+            memberId: args.memberId ?? null,
+            type: "meal",
+            description: `«${plan.dishName}» no se hizo: las cantidades han vuelto al inventario`,
+          });
+        } else {
+          const claimed = await tx
+            .update(schema.mealPlans)
+            .set({ notMadeAt: null })
+            .where(
+              and(
+                eq(schema.mealPlans.id, plan.id),
+                isNotNull(schema.mealPlans.notMadeAt),
+              ),
+            )
+            .returning({ id: schema.mealPlans.id });
+          if (claimed.length === 0) return;
+          const deducted: AutoDeduction["deducted"] = [];
+          for (const d of stored.deducted) {
+            const rows = await tx
+              .select()
+              .from(schema.products)
+              .where(eq(schema.products.id, d.productId))
+              .limit(1);
+            const product = rows[0];
+            if (!product) continue;
+            const quantity = Math.min(d.quantity, product.currentQuantity);
+            if (quantity <= 0) continue;
+            await tx
+              .update(schema.products)
+              .set({
+                currentQuantity: sql`GREATEST(0, ${schema.products.currentQuantity} - ${quantity})`,
+                updatedAt: new Date(),
+              })
+              .where(eq(schema.products.id, d.productId));
+            await tx.insert(schema.stockMovements).values({
+              productId: d.productId,
+              delta: -quantity,
+              reason: "consumption",
+              note: `Sí se hizo «${plan.dishName}»: descuento automático`,
+              memberId: args.memberId ?? null,
+              householdId: plan.householdId,
+            });
+            deducted.push({ ...d, quantity });
+          }
+          await tx
+            .update(schema.mealPlans)
+            .set({
+              autoDeduction: JSON.stringify({
+                deducted,
+                skipped: stored.skipped,
+              }),
+            })
+            .where(eq(schema.mealPlans.id, plan.id));
+          await tx.insert(schema.activityLog).values({
+            householdId: plan.householdId,
+            memberId: args.memberId ?? null,
+            type: "meal",
+            description: `«${plan.dishName}» sí se hizo: se ha vuelto a descontar del inventario`,
+          });
+        }
+      });
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
   // ---------- Propuestas y votos ----------
   proposeMeal: defineAction({
     description:
@@ -5988,6 +7215,9 @@ export const Actions = {
       recipeId: z.number().int().positive().nullable().optional(),
       dishName: nameField,
       proposedBy: z.number().int().positive(),
+      // Límite para votar (v1.0.52): fecha y hora ISO; sin límite se
+      // puede votar hasta el final del día de la comida.
+      voteDeadline: z.string().datetime().nullable().optional(),
       ...sessionField,
     }),
     response: idOut,
@@ -5995,6 +7225,13 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
       const proposalHouseholdId = await actingMemberHousehold(db, account, args.proposedBy);
+      const voteDeadline =
+        args.voteDeadline != null ? new Date(args.voteDeadline) : null;
+      if (voteDeadline != null && voteDeadline <= new Date()) {
+        throw new Error(
+          "La fecha límite para votar ya ha pasado. Pon una fecha y hora futuras.",
+        );
+      }
       if (args.recipeId != null) {
         const recipe = await assertRecipeAccess(db, account, args.recipeId);
         if (recipe.householdId !== proposalHouseholdId)
@@ -6009,6 +7246,7 @@ export const Actions = {
           dishName: args.dishName,
           proposedBy: args.proposedBy,
           householdId: proposalHouseholdId,
+          voteDeadline,
         })
         .returning({ id: schema.mealProposals.id });
       const inserted = rows[0];
@@ -6071,10 +7309,14 @@ export const Actions = {
   }),
 
   voteProposal: defineAction({
-    description: "Vota o retira el voto de un miembro en una propuesta de comida.",
+    description:
+      "Vota sí o no (o retira el voto) en una propuesta de comida, antes de su fecha límite.",
     request: z.object({
       proposalId: z.number().int().positive(),
       memberId: z.number().int().positive(),
+      // 'yes'/'no' pone o cambia el voto; null lo retira; sin campo
+      // (clientes viejos) alterna el sí como siempre.
+      vote: z.enum(["yes", "no"]).nullable().optional(),
       ...sessionField,
     }),
     response: okOut,
@@ -6095,6 +7337,17 @@ export const Actions = {
       } else {
         await actingMemberHousehold(db, account, args.memberId);
       }
+      // Pasado el límite la votación está cerrada (v1.0.52). Si la
+      // propuesta aún no se resolvió, se resuelve ahora para que el
+      // resultado y la comida puesta queden como toca.
+      if (proposalDeadline(propRow2) <= new Date()) {
+        if (propRow2.householdId != null) {
+          await resolveExpiredProposals(db, propRow2.householdId);
+        }
+        throw new Error(
+          "La votación ya está cerrada: pasó la fecha límite para votar.",
+        );
+      }
       const existing = await db
         .select()
         .from(schema.proposalVotes)
@@ -6106,21 +7359,49 @@ export const Actions = {
         )
         .limit(1);
       const prev = existing[0];
-      if (prev) {
+      if (args.vote === undefined) {
+        // Cliente viejo: alternar el sí.
+        if (prev) {
+          await db
+            .delete(schema.proposalVotes)
+            .where(eq(schema.proposalVotes.id, prev.id));
+        } else {
+          await db
+            .insert(schema.proposalVotes)
+            .values({
+              proposalId: args.proposalId,
+              memberId: args.memberId,
+              vote: "yes",
+            })
+            .onConflictDoNothing();
+        }
+      } else if (args.vote === null) {
+        if (prev) {
+          await db
+            .delete(schema.proposalVotes)
+            .where(eq(schema.proposalVotes.id, prev.id));
+        }
+      } else if (prev) {
         await db
-          .delete(schema.proposalVotes)
+          .update(schema.proposalVotes)
+          .set({ vote: args.vote })
           .where(eq(schema.proposalVotes.id, prev.id));
       } else {
-        // C-M5: dos votos a la vez ya no rompen con un 23505 (el
-        // índice único nuevo lo rechazaba); onConflictDoNothing
-        // deja el voto puesto, que es el resultado correcto.
+        // C-M5: dos votos a la vez no rompen con un 23505.
         await db
           .insert(schema.proposalVotes)
           .values({
             proposalId: args.proposalId,
             memberId: args.memberId,
+            vote: args.vote,
           })
-          .onConflictDoNothing();
+          .onConflictDoUpdate({
+            target: [
+              schema.proposalVotes.proposalId,
+              schema.proposalVotes.memberId,
+            ],
+            set: { vote: args.vote },
+          });
       }
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -6185,6 +7466,7 @@ export const Actions = {
           memberId: z.number(),
           memberName: z.string(),
           memberColor: z.string(),
+          memberPhotoUrl: z.string().nullable(),
           text: z.string(),
           createdAt: z.string(),
         }),
@@ -6217,6 +7499,7 @@ export const Actions = {
               .where(inArray(schema.members.id, memberIds))
           : [];
       const byId = new Map(memberRows.map((m) => [m.id, m]));
+      const commentPhotoUrls = await memberPhotoUrlById(ctx, db, memberRows);
       return {
         comments: rows.map((c) => {
           const m = byId.get(c.memberId);
@@ -6225,6 +7508,9 @@ export const Actions = {
             memberId: c.memberId,
             memberName: m?.name ?? "Miembro",
             memberColor: m?.color ?? "#059669",
+            memberPhotoUrl: m
+              ? (commentPhotoUrls.get(m.id) ?? null)
+              : null,
             text: c.text,
             createdAt: c.createdAt.toISOString(),
           };
@@ -6514,7 +7800,10 @@ export const Actions = {
       // borrar una cuenta (ver deleteHouseholdContents), incluido el
       // grupo en sí.
       await inTransaction(db, [(tx) => deleteHouseholdContents(tx, args.id)]);
-      await deleteUploadedBlobs(ctx, photoKeys);
+      // v1.0.52: las fotos que el catálogo de alguna cuenta sigue
+      // referenciando no se borran (el producto sigue guardado en
+      // esa cuenta aunque el hogar desaparezca).
+      await deleteBlobsIfUnreferenced(ctx, db, photoKeys);
       ctx.invalidateQueries();
       return { ok: true as const, switchedToHouseholdId: others[0] as number };
     },
@@ -6679,6 +7968,17 @@ export const Actions = {
       const memberRows = await db.select().from(schema.members).where(eq(schema.members.accountId, args.accountId));
       const memberIds = memberRows.map((m) => m.id);
       const photoBlobKey = acc.photoBlobKey;
+      // Catálogo de la cuenta (v1.0.52): se borra con la cuenta; sus
+      // fotos se recogen para borrarlas si nadie más las referencia.
+      const catalogRows = await db
+        .select()
+        .from(schema.accountProducts)
+        .where(eq(schema.accountProducts.accountId, args.accountId));
+      const catalogPhotoKeys = catalogRows.flatMap((r) => [
+        r.photoBlobKey,
+        r.nutritionPhotoBlobKey,
+        r.ingredientsPhotoBlobKey,
+      ]);
       // Grupos que quedarían huérfanos (sin ningún miembro de otra
       // cuenta) al borrar esta: se borran enteros con todos sus datos
       // (ver deleteHouseholdContents). Un grupo con miembros sin cuenta
@@ -6774,13 +8074,23 @@ export const Actions = {
             .update(schema.households)
             .set({ createdByAccountId: null })
             .where(eq(schema.households.createdByAccountId, args.accountId)),
+        // El catálogo de productos de la cuenta (v1.0.52).
+        (tx) =>
+          tx
+            .delete(schema.accountProducts)
+            .where(eq(schema.accountProducts.accountId, args.accountId)),
         // La cuenta en sí.
         (tx) => tx.delete(schema.accounts).where(eq(schema.accounts.id, args.accountId)),
       ]);
-      // Solo tras borrar la cuenta: su foto de perfil ya no la
-      // referencia nadie.
-      await deleteBlobBestEffort(ctx, photoBlobKey);
-      await deleteUploadedBlobs(ctx, orphanPhotoKeys);
+      // Solo tras borrar la cuenta: su foto de perfil y las del
+      // catálogo/grupos huérfanos se borran si ya nadie las
+      // referencia (otra cuenta puede tener la misma foto en su
+      // catálogo si editó el mismo producto compartido).
+      await deleteBlobsIfUnreferenced(ctx, db, [
+        photoBlobKey,
+        ...catalogPhotoKeys,
+        ...orphanPhotoKeys,
+      ]);
       ctx.invalidateQueries();
       return { ok: true as const };
     },
