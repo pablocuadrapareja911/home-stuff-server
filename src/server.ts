@@ -30,7 +30,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { lt, sql } from "drizzle-orm";
+import { and, lt, or, sql } from "drizzle-orm";
 import { isAction } from "@hatch/space-sdk";
 import { Actions } from "./actions";
 import { createBlobStore, storageConfigFromEnv } from "./blobs";
@@ -194,6 +194,7 @@ const purgedSessions = await db
   .delete(schema.sessions)
   .where(lt(schema.sessions.expiresAt, new Date()))
   .returning({ id: schema.sessions.id });
+await db.delete(schema.authRateLimits).where(and(lt(schema.authRateLimits.windowStart, Date.now() - 7 * 24 * 3600_000), or(sql`${schema.authRateLimits.lockedUntil} IS NULL`, lt(schema.authRateLimits.lockedUntil, Date.now()))));
 if (purgedSessions.length > 0) {
   console.log(
     `[home-stuff] sesiones caducadas purgadas al arrancar: ${purgedSessions.length}`,
@@ -351,15 +352,19 @@ async function handleActions(req: Request, ip: string | null): Promise<Response>
     // mensaje genérico.
     const code = (err as { code?: unknown })?.code;
     const causeCode = (err as { cause?: { code?: unknown } })?.cause?.code;
+    const dbCode = typeof code === "string" ? code : typeof causeCode === "string" ? causeCode : "";
     if (
-      code === "23505" ||
-      causeCode === "23505" ||
+      ["23505", "23503", "23514", "22P02", "22001", "57014"].includes(dbCode) ||
       message.startsWith("Failed query:") ||
-      message.includes("duplicate key value")
+      message.includes("duplicate key value") ||
+      message.includes("violates foreign key") ||
+      message.includes("violates check constraint") ||
+      message.includes("invalid input syntax") ||
+      message.includes("value too long")
     ) {
-      console.error(`[actions:${actionName}] conflicto de base de datos (23505 o consulta fallida)`);
+      console.error(`[actions:${actionName}] error de base de datos (${dbCode || "consulta fallida"})`);
       return json(
-        { error: "Ese registro ya existe o la operación ya se hizo. Inténtalo de nuevo." },
+        { error: dbCode === "23505" || message.includes("duplicate key value") ? "Ese registro ya existe o la operación ya se hizo. Inténtalo de nuevo." : "No se ha podido guardar ese cambio. Revisa los datos e inténtalo de nuevo." },
         400,
         req,
       );
@@ -381,12 +386,12 @@ async function handleActions(req: Request, ip: string | null): Promise<Response>
 // ---------- Página de invitación ----------
 function joinPage(code: string | null): Response {
   const esc = (s: string) =>
-    s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   const body = code
     ? `<h1>Invitación a Home Stuff</h1>
        <p>Abre la app de Home Stuff en tu móvil, ve a <strong>Grupos familiares → Unirse con invitación</strong> y pega este código:</p>
        <p style="font-size:2rem;font-weight:bold;letter-spacing:.2rem">${esc(code)}</p>
-       <p>Si aún no tienes la app, <a href="https://pablocuadrapareja911.github.io/home-stuff/?code=${esc(code)}">abre Home Stuff en la web</a> y el código ya vendrá puesto.</p>`
+       <p>Si aún no tienes la app, <a href="https://pablocuadrapareja911.github.io/home-stuff/?code=${encodeURIComponent(code)}">abre Home Stuff en la web</a> y el código ya vendrá puesto.</p>`
     : `<h1>Invitación a Home Stuff</h1><p>Falta el código de invitación en el enlace.</p>`;
   return new Response(
     `<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Invitación a Home Stuff</title></head><body style="font-family:system-ui,sans-serif;max-width:560px;margin:2rem auto;padding:0 1rem">${body}</body></html>`,
@@ -455,8 +460,13 @@ const server = Bun.serve({
       } else if (url.pathname === "/join" && req.method === "GET") {
         res = joinPage(url.searchParams.get("code"));
       } else if (url.pathname.startsWith("/blobs/") && req.method === "GET") {
-        const key = decodeURIComponent(url.pathname.slice("/blobs/".length));
-        const found = await blobs.read(key);
+        let found = null;
+        try {
+          const key = decodeURIComponent(url.pathname.slice("/blobs/".length));
+          found = await blobs.read(key);
+        } catch {
+          found = null;
+        }
         if (!found) {
           res = json({ error: "Foto no encontrada." }, 404, req);
         } else {

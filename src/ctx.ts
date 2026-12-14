@@ -15,7 +15,7 @@
 //   PATCH-1 en actions.ts). Solo existe si hay proveedor de email.
 
 import type { BlobClient, Ctx } from "@hatch/space-sdk";
-import { emailConfigFromEnv, sendPasswordResetCode } from "./email";
+import { emailConfigFromEnv, sendPasswordResetCode, sendSecurityNotice } from "./email";
 import type { AppDb } from "./db";
 
 export const AI_UNAVAILABLE_MESSAGE =
@@ -79,6 +79,16 @@ export function createCtx(opts: {
               // uno nuevo. No se registra el código en ningún caso.
               console.error(
                 "[email] no se pudo enviar el código de recuperación:",
+                err instanceof Error ? err.message : err,
+              );
+            }
+          },
+          onSecurityNotice: async (email: string, what: string) => {
+            try {
+              await sendSecurityNotice(emailConfig, email, what);
+            } catch (err) {
+              console.error(
+                "[email] no se pudo enviar el aviso de seguridad:",
                 err instanceof Error ? err.message : err,
               );
             }

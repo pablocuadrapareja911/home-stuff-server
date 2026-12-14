@@ -72,5 +72,34 @@ function escapeHtml(s: string): string {
   return s
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/** Aviso de cambio de seguridad. Sin códigos ni secretos. */
+export async function sendSecurityNotice(
+  config: EmailConfig,
+  email: string,
+  what: string,
+): Promise<void> {
+  const res = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${config.apiKey}`,
+      "Content-Type": "application/json",
+    },
+    signal: AbortSignal.timeout(15_000),
+    body: JSON.stringify({
+      from: config.from,
+      to: [email],
+      subject: "Aviso de seguridad de Home Stuff",
+      text: `Te avisamos de que ${what}.\n\nSi no has sido tú, cambia tu contraseña cuanto antes y revisa la verificación en dos pasos.`,
+      html: `<p>Te avisamos de que ${escapeHtml(what)}.</p><p>Si no has sido tú, cambia tu contraseña cuanto antes y revisa la verificación en dos pasos.</p>`,
+    }),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    throw new Error(`Resend rechazó el envío (${res.status}): ${detail.slice(0, 200)}`);
+  }
 }

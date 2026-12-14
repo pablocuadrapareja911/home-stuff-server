@@ -83,6 +83,11 @@ export const accounts = pgTable("accounts", {
   twoFactorLastCounter: bigint("two_factor_last_counter", { mode: "number" }),
   // Caducidad del secreto pendiente de 2FA (15 min desde beginTwoFactorSetup).
   twoFactorPendingExpiresAt: ts("two_factor_pending_expires_at"),
+  // 1.0.56: el secreto pendiente solo se puede confirmar si al
+  // iniciarlo se verificó el factor actual (cuando ya había 2FA).
+  twoFactorPendingVerified: integer("two_factor_pending_verified")
+    .notNull()
+    .default(0),
   backupCodes: text("backup_codes"),
   resetCodeHash: text("reset_code_hash"),
   resetAttempts: integer("reset_attempts").notNull().default(0),
@@ -135,6 +140,9 @@ export const idempotencyKeys = pgTable(
       .references(() => accounts.id),
     action: text("action").notNull(),
     key: text("key").notNull(),
+    // 1.0.56: huella de los argumentos; la misma clave con datos
+    // distintos ya no devuelve el resultado viejo en silencio.
+    fingerprint: text("fingerprint"),
     result: text("result"),
     createdAt: tsNotNull("created_at"),
   },
@@ -198,7 +206,14 @@ export const categories = pgTable(
     section: text("section").notNull().$type<"food" | "home">(),
     createdAt: tsNotNull("created_at"),
   },
-  (t) => [index("categories_household_idx").on(t.householdId)],
+  (t) => [
+    index("categories_household_idx").on(t.householdId),
+    uniqueIndex("categories_household_name_section_unique").on(
+      t.householdId,
+      t.name,
+      t.section,
+    ),
+  ],
 );
 
 export const products = pgTable(
@@ -316,7 +331,13 @@ export const productRatings = pgTable(
     buyAgain: integer("buy_again"),
     createdAt: tsNotNull("created_at"),
   },
-  (t) => [index("product_ratings_product_idx").on(t.productId)],
+  (t) => [
+    index("product_ratings_product_idx").on(t.productId),
+    uniqueIndex("product_ratings_product_member_unique").on(
+      t.productId,
+      t.memberId,
+    ),
+  ],
 );
 
 export const shoppingItems = pgTable(
@@ -481,6 +502,10 @@ export const mealPlans = pgTable(
     // que no se hizo.
     autoDeductedAt: ts("auto_deducted_at"),
     autoDeduction: text("auto_deduction"),
+    // 1.0.56: registro del descuento vigente (automático o manual)
+    // en JSON {deducted, skipped, shortfall, wanted}: permite
+    // devolverlo al borrar/mover y ajustar al cambiar comensales.
+    deduction: text("deduction"),
     notMadeAt: ts("not_made_at"),
     // Repetición (v1.0.34): las repeticiones se materializan en filas
     // (una por día), así el planificador, el anti-duplicado y el borrado
@@ -663,4 +688,21 @@ export const chatReads = pgTable(
     index("chat_reads_member_idx").on(t.memberId),
     primaryKey({ columns: [t.householdId, t.memberId] }),
   ],
+);
+
+// Fotos subidas por cuenta (1.0.56, cuota): clave, cuenta que la
+// subió y tamaño tras quitar metadatos. La cuota cuenta estas filas
+// más las claves del catálogo de la cuenta que no estén aquí
+// (fotos anteriores a esta tabla). Sin FK a la clave: es texto.
+export const photoBlobs = pgTable(
+  "photo_blobs",
+  {
+    key: text("key").primaryKey(),
+    accountId: integer("account_id")
+      .notNull()
+      .references(() => accounts.id),
+    sizeBytes: bigint("size_bytes", { mode: "number" }).notNull(),
+    createdAt: tsNotNull("created_at"),
+  },
+  (t) => [index("photo_blobs_account_idx").on(t.accountId)],
 );
