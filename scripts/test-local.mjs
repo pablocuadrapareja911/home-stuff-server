@@ -102,7 +102,7 @@ eq(health.ok, true, "health.ok");
 eq(health.db, "postgres", "health.db = postgres");
 eq(health.storage, "disk", "health.storage = disk (sin credenciales Supabase)");
 eq(health.actions, 60, "health.actions = 60 (createProductFromCatalog y setMealNotMade, v1.0.39)");
-eq(health.version, "1.0.39", "health.version = 1.0.39 (desde package.json)");
+eq(health.version, "1.0.40", "health.version = 1.0.40 (desde package.json)");
 const healthRes = await fetch(`${BASE}/health`);
 check("cabecera Strict-Transport-Security", (healthRes.headers.get("strict-transport-security") ?? "").startsWith("max-age=31536000"));
 eq(healthRes.headers.get("x-content-type-options"), "nosniff", "cabecera X-Content-Type-Options: nosniff");
