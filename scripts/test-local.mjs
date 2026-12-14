@@ -102,7 +102,7 @@ eq(health.ok, true, "health.ok");
 eq(health.db, "postgres", "health.db = postgres");
 eq(health.storage, "disk", "health.storage = disk (sin credenciales Supabase)");
 eq(health.actions, 60, "health.actions = 60 (createProductFromCatalog y setMealNotMade, v1.0.39)");
-eq(health.version, "1.0.42", "health.version = 1.0.42 (desde package.json)");
+eq(health.version, "1.0.43", "health.version = 1.0.43 (desde package.json)");
 const healthRes = await fetch(`${BASE}/health`);
 check("cabecera Strict-Transport-Security", (healthRes.headers.get("strict-transport-security") ?? "").startsWith("max-age=31536000"));
 eq(healthRes.headers.get("x-content-type-options"), "nosniff", "cabecera X-Content-Type-Options: nosniff");
@@ -116,10 +116,12 @@ await expectError(
 );
 
 console.log("== Registro y login ==");
+await expectError("contraseña de menos de 10 se rechaza", () => call("registerAccount", { name: "Débil", email: `debil-${stamp}@test.local`, password: "corta123" }), "no son válidos");
+await expectError("contraseña típica se rechaza", () => call("registerAccount", { name: "Típica", email: `tipica-${stamp}@test.local`, password: "1234567890" }), "demasiado típica");
 const reg = await call("registerAccount", {
   name: "Pablo",
   email: emailPablo,
-  password: "Segura123",
+  password: "Segura1234",
   photo: { dataBase64: PNG_1X1, mimeType: "image/png" },
 });
 check("registro devuelve token", typeof reg.sessionToken === "string" && reg.sessionToken.length > 10);
@@ -133,12 +135,12 @@ const pabloId = reg.account.id;
 // Registro sin enumeración (revisión 2026-12-10): con un email que ya
 // existe NO se crea nada y se devuelve la misma respuesta 200 genérica
 // (account/sessionToken en null), sin decir que ya existe.
-const dup = await call("registerAccount", { name: "Pablo 2", email: emailPablo, password: "OtraSegura123" });
+const dup = await call("registerAccount", { name: "Pablo 2", email: emailPablo, password: "OtraSegura1234" });
 eq(dup.account, null, "registro con email existente: respuesta genérica (account null)");
 eq(dup.sessionToken, null, "registro con email existente: respuesta genérica (sin token)");
 await expectError(
   "el intento duplicado no crea cuenta (su contraseña no entra)",
-  () => call("loginAccount", { email: emailPablo, password: "OtraSegura123" }),
+  () => call("loginAccount", { email: emailPablo, password: "OtraSegura1234" }),
   "incorrectos",
 );
 // Foto que dice ser PNG pero no lo es (magic bytes): se rechaza.
@@ -148,7 +150,7 @@ await expectError(
     call("registerAccount", {
       name: "Falso",
       email: `falso-${stamp}@test.local`,
-      password: "Segura123",
+      password: "Segura1234",
       photo: { dataBase64: Buffer.from("hola, no soy una imagen").toString("base64"), mimeType: "image/png" },
     }),
   "JPEG, PNG o WebP",
@@ -158,23 +160,28 @@ await expectError(
   () => call("loginAccount", { email: emailPablo, password: "mala" }),
   "incorrectos",
 );
-const login = await call("loginAccount", { email: emailPablo, password: "Segura123" });
+const login = await call("loginAccount", { email: emailPablo, password: "Segura1234" });
 check("login correcto devuelve token", typeof login.sessionToken === "string");
 eq(login.requiresTwoFactor, false, "sin 2FA no exige segundo paso");
 
 console.log("== Estado inicial ==");
-const state0 = await call("getState", {}, pabloToken);
+let state0 = await call("getState", {}, pabloToken);
+eq(state0.household, null, "cuenta nueva: getState no auto-crea hogar");
+eq(state0.households.length, 0, "cuenta nueva: sin hogares");
+eq(state0.categories.length, 0, "cuenta nueva: sin categorías de hogar");
+const miHogar = await call("createHousehold", { name: "Mi hogar", memberName: "Pablo" }, pabloToken);
+const miHogarId = miHogar.id;
+state0 = await call("getState", { householdId: miHogarId }, pabloToken);
 eq(state0.categories.length, 13, "13 categorías iniciales");
-eq(state0.household.name, "Mi hogar", "grupo inicial «Mi hogar»");
+eq(state0.household.name, "Mi hogar", "grupo creado «Mi hogar»");
 eq(state0.products.length, 0, "inventario vacío");
-const miHogarId = state0.household.id;
 
 console.log("== Grupos e invitación ==");
 const suegra = await call("createHousehold", { name: "Casa de la suegra" }, pabloToken);
 check("crear grupo devuelve inviteCode", typeof suegra.inviteCode === "string" && suegra.inviteCode.length >= 6);
 const suegraId = suegra.id;
 
-const regLucia = await call("registerAccount", { name: "Lucía", email: emailLucia, password: "Segura456" });
+const regLucia = await call("registerAccount", { name: "Lucía", email: emailLucia, password: "Segura4564" });
 const luciaToken = regLucia.sessionToken;
 const joined = await call(
   "joinHousehold",
@@ -207,7 +214,6 @@ const suegraAsPablo = pabloHouseholds.households.find((h) => h.id === suegraId);
 check("el propietario sí ve su inviteCode", suegraAsPablo.inviteCode === suegra.inviteCode);
 
 console.log("== Roles y actuar como ==");
-// Pablo (propietario del grupo de la suegra) crea su propio miembro admin.
 const pabloSuegraMember = await call(
   "createMember",
   { name: "Pablo", color: "#1e6b4f", role: "admin", householdId: suegraId, accountId: pabloId },
@@ -347,40 +353,34 @@ const suegraState3 = await call("getState", { householdId: suegraId }, pabloToke
 check("el admin sí puede borrar un miembro", !suegraState3.members.some((m) => m.id === tempMember.id));
 
 console.log("== Reclamar perfil (claimMember, v1.0.39) ==");
-// Caso real de Rocío: un perfil creado a mano queda sin vincular (sin
-// accountId) y su cuenta no puede hablar en el chat. Ni crear otro
-// perfil (salen dos) ni unirse (joinHousehold solo adopta perfiles
-// `member`, nunca `admin`) lo arreglan: la cuenta reclama el perfil
-// que ya existe. Aquí lo ejerce Lucía en un grupo nuevo suyo sin
-// miembro (createHousehold sin memberName no crea perfil): tiene
-// acceso como propietaria pero ningún perfil. No se registra otra
-// cuenta (la suite ya hace 10 registros y el límite por IP es 10/h)
-// ni se crea el grupo con Pablo (ya lleva 3 grupos creados y el tope
-// por cuenta es 5, y las secciones de después crean más).
+// Decisión 18: sin memberName no hay perfil, pero la cuenta creadora
+// sigue siendo admin real; no se puede crear un admin fantasma.
 const rocioHouse = await call("createHousehold", { name: "Casa de Rocío" }, luciaToken);
 const rocioHouseId = rocioHouse.id;
 const rocioState0 = await call("getState", { householdId: rocioHouseId }, luciaToken);
 eq(rocioState0.members.length, 0, "crear grupo sin memberName no crea perfil");
 eq(rocioState0.myMemberId, null, "getState dice myMemberId null sin perfil propio");
-// El perfil creado a mano queda sin vincular (sin accountId), admin y
-// sin cuenta, como le pasó a Rocío en la app antes de la 1.0.39.
-const rocioPerfil = await call("createMember", { name: "Rocío", color: "#db2777", role: "admin", householdId: rocioHouseId }, luciaToken);
+await expectError(
+  "crear admin sin cuenta se rechaza",
+  () => call("createMember", { name: "Fantasma", color: "#db2777", role: "admin", householdId: rocioHouseId }, luciaToken),
+  "sin cuenta no puede ser administrador",
+);
+const rocioPerfil = await call("createMember", { name: "Rocío", color: "#db2777", role: "member", householdId: rocioHouseId }, luciaToken);
 const rocioState1 = await call("getState", { householdId: rocioHouseId }, luciaToken);
 eq(rocioState1.members.find((m) => m.id === rocioPerfil.id)?.linked, false, "el perfil creado a mano sale sin vincular (linked false)");
 eq(rocioState1.myMemberId, null, "sin vincular, myMemberId sigue null");
-// Nadie sin acceso al grupo puede reclamarlo.
 await expectError(
   "sin acceso al grupo no se puede reclamar",
   () => call("claimMember", { id: rocioPerfil.id }, pabloToken),
   "No tienes acceso",
 );
-// Reclamarlo: el rol admin se mantiene y el chat ya funciona.
+// Reclamarlo: queda vinculado como member y el chat ya funciona.
 const claimed = await call("claimMember", { id: rocioPerfil.id }, luciaToken);
 eq(claimed.id, rocioPerfil.id, "claimMember devuelve el perfil reclamado");
 const rocioState2 = await call("getState", { householdId: rocioHouseId }, luciaToken);
 eq(rocioState2.myMemberId, rocioPerfil.id, "tras reclamar, myMemberId es el perfil");
 eq(rocioState2.members.find((m) => m.id === rocioPerfil.id)?.linked, true, "tras reclamar, linked true");
-eq(rocioState2.members.find((m) => m.id === rocioPerfil.id)?.role, "admin", "tras reclamar, el rol admin se mantiene");
+eq(rocioState2.members.find((m) => m.id === rocioPerfil.id)?.role, "member", "tras reclamar, el rol member se mantiene");
 const chatMsg = await call("sendChatMessage", { householdId: rocioHouseId, memberId: rocioPerfil.id, text: "Hola" }, luciaToken);
 check("tras reclamar, el chat acepta su mensaje", typeof chatMsg.id === "number");
 // El chat solo deja un mensaje por segundo por cuenta: esperar a que
@@ -520,7 +520,7 @@ const chatM4 = await call(
 const chatDelAdmin = await call("deleteChatMessage", { id: chatM4.id }, pabloToken);
 eq(chatDelAdmin.ok, true, "Pablo (admin) borra un mensaje de otro miembro");
 const emailAislado = `aislado-${stamp}@test.local`;
-const regAislado = await call("registerAccount", { name: "Aislado", email: emailAislado, password: "Segura000" });
+const regAislado = await call("registerAccount", { name: "Aislado", email: emailAislado, password: "Segura0004" });
 const aisladoToken = regAislado.sessionToken;
 await call("getState", {}, aisladoToken);
 await expectError(
@@ -595,7 +595,7 @@ await expectError(
   () => call("beginTwoFactorSetup", { accountId: pabloId }, pabloToken),
   "contraseña actual",
 );
-const setup = await call("beginTwoFactorSetup", { accountId: pabloId, currentPassword: "Segura123" }, pabloToken);
+const setup = await call("beginTwoFactorSetup", { accountId: pabloId, currentPassword: "Segura1234" }, pabloToken);
 check("2FA: secreto generado", typeof setup.secret === "string" && setup.secret.length >= 16);
 await expectError(
   "confirmar la 2FA sin la contraseña actual se rechaza",
@@ -604,20 +604,22 @@ await expectError(
 );
 const { backupCodes } = await call(
   "confirmTwoFactor",
-  { accountId: pabloId, code: totp(setup.secret), currentPassword: "Segura123" },
+  { accountId: pabloId, code: totp(setup.secret), currentPassword: "Segura1234" },
   pabloToken,
 );
 eq(backupCodes.length, 8, "2FA: 8 códigos de respaldo");
-const loginNoCode = await call("loginAccount", { email: emailPablo, password: "Segura123" });
+const loginNoCode = await call("loginAccount", { email: emailPablo, password: "Segura1234" });
 eq(loginNoCode.requiresTwoFactor, true, "login con 2FA exige segundo paso sin código");
 eq(loginNoCode.sessionToken, null, "sin código no hay token");
+const loginWrongNoCode = await call("loginAccount", { email: emailPablo, password: "mala" });
+eq(loginWrongNoCode.requiresTwoFactor, true, "con 2FA, pedir código no revela si la contraseña era correcta");
 // El código usado para confirmar ya está "gastado" (anti-replay): se
 // entra con el código de la ventana siguiente (válido por la tolerancia
 // de ±30 s) y ese mismo código no vale dos veces seguidas.
 const totpCodeOnce = totp(setup.secret, Date.now() + 30000);
 const loginTotp = await call("loginAccount", {
   email: emailPablo,
-  password: "Segura123",
+  password: "Segura1234",
   twoFactorCode: totpCodeOnce,
 });
 check("login con TOTP devuelve token", typeof loginTotp.sessionToken === "string");
@@ -626,7 +628,7 @@ await expectError(
   () =>
     call("loginAccount", {
       email: emailPablo,
-      password: "Segura123",
+      password: "Segura1234",
       twoFactorCode: totpCodeOnce,
     }),
   "incorrecto",
@@ -635,7 +637,7 @@ const pabloToken2 = loginTotp.sessionToken;
 const backupCode = backupCodes[0];
 const loginBackup = await call("loginAccount", {
   email: emailPablo,
-  password: "Segura123",
+  password: "Segura1234",
   twoFactorCode: backupCode,
 });
 check("login con código de respaldo devuelve token", typeof loginBackup.sessionToken === "string");
@@ -644,7 +646,7 @@ await expectError(
   () =>
     call("loginAccount", {
       email: emailPablo,
-      password: "Segura123",
+      password: "Segura1234",
       twoFactorCode: backupCode,
     }),
   "incorrecto",
@@ -654,8 +656,8 @@ await expectError(
 // fila y ya no encuentra el hash).
 const backupCode2 = backupCodes[1];
 const [firstTry, secondTry] = await Promise.allSettled([
-  call("loginAccount", { email: emailPablo, password: "Segura123", twoFactorCode: backupCode2 }),
-  call("loginAccount", { email: emailPablo, password: "Segura123", twoFactorCode: backupCode2 }),
+  call("loginAccount", { email: emailPablo, password: "Segura1234", twoFactorCode: backupCode2 }),
+  call("loginAccount", { email: emailPablo, password: "Segura1234", twoFactorCode: backupCode2 }),
 ]);
 eq(
   [firstTry, secondTry].filter((r) => r.status === "fulfilled").length,
@@ -663,12 +665,21 @@ eq(
   "uso simultáneo del mismo código de respaldo: solo uno entra",
 );
 
+await expectError(
+  "sustituir 2FA sin código actual se rechaza",
+  () => call("beginTwoFactorSetup", { accountId: pabloId, currentPassword: "Segura1234" }, pabloToken),
+  "código actual",
+);
+const setup2 = await call("beginTwoFactorSetup", { accountId: pabloId, currentPassword: "Segura1234", twoFactorCode: backupCodes[2] }, pabloToken);
+const confirm2 = await call("confirmTwoFactor", { accountId: pabloId, code: totp(setup2.secret), currentPassword: "Segura1234" }, pabloToken);
+eq(confirm2.backupCodes.length, 8, "sustituir 2FA con código actual genera respaldos nuevos");
+
 console.log("== Compra → inventario ==");
-// El primer getState ya creó el perfil de Pablo en su grupo (semilla,
+// Al crear «Mi hogar» ya quedó el perfil de Pablo (semilla,
 // admin, con su cuenta): crear otro con la misma cuenta chocaría con
 // el único (householdId, accountId) de S-12. Se usa el perfil semilla.
 const member = state0.members[0];
-check("el perfil semilla de Pablo existe", member != null && member.name === "Pablo");
+check("el perfil de Pablo existe", member != null && member.name === "Pablo");
 await expectError(
   "S-12: crear otro perfil con la misma cuenta en el mismo grupo se rechaza con mensaje claro",
   () =>
@@ -1643,11 +1654,11 @@ check(
   "C-A4: las apariciones que quedan conservan la foto",
   serieFotoRestante.every((p) => typeof p.photoUrl === "string" && p.photoUrl.startsWith(`${BASE}/blobs/`)),
 );
-// S-2: unirse con el nombre de un perfil admin pre-creado NO da admin.
-const victorAdmin = await call(
-  "createMember",
-  { name: "Víctor", color: "#7c3aed", role: "admin", householdId: miHogarId },
-  pabloToken2,
+// S-2/decisión 18: ya no se puede pre-crear un admin sin cuenta.
+await expectError(
+  "crear admin fantasma Víctor se rechaza",
+  () => call("createMember", { name: "Víctor", color: "#7c3aed", role: "admin", householdId: miHogarId }, pabloToken2),
+  "sin cuenta no puede ser administrador",
 );
 state = await call("getState", { householdId: miHogarId }, pabloToken2);
 const miHogarInvite = state.household.inviteCode;
@@ -1658,15 +1669,11 @@ const luciaJoinVictor = await call(
 );
 state = await call("getState", { householdId: miHogarId }, pabloToken2);
 const luciaVictor = state.members.find((m) => m.id === luciaJoinVictor.memberId);
-eq(luciaVictor.role, "member", "S-2: al unirse con el nombre de un admin se entra como miembro");
+eq(luciaVictor.role, "member", "S-2: al unirse se entra como miembro");
 eq(
   state.members.filter((m) => m.name === "Víctor").length,
-  2,
-  "S-2: el perfil admin pre-creado sigue aparte, sin adoptar",
-);
-check(
-  "S-2: el perfil admin pre-creado sigue siendo admin",
-  state.members.some((m) => m.name === "Víctor" && m.role === "admin" && m.id === victorAdmin.id),
+  1,
+  "S-2: no queda ningún admin fantasma Víctor",
 );
 // C-M2: el primer día que choca no aborta la serie; C-B2: la respuesta
 // trae created/skipped/failed y el repeatUntil efectivo.
@@ -1833,7 +1840,7 @@ const ingAltDespues = state.recipes.find((r) => r.id === recetaAlt.id).ingredien
 eq(ingAltDespues.name, "Arroz QA", "C6: la alternativa elegida pasa a ser el nombre");
 eq(ingAltDespues.productId, arrozQa.id, "C6: la alternativa elegida se auto-vincula al producto Arroz QA");
 eq(ingAltDespues.baseQuantity, 40, "C6: la cantidad es la de la alternativa elegida (40 g)");
-// S-8: tope de 5 grupos por cuenta (Pablo ya tiene 2: «Mi hogar» y
+// S-8: tope de 5 grupos por cuenta (Pablo ya creó «Mi hogar» y
 // «Casa de la suegra»).
 await call("createHousehold", { name: "Grupo extra 1" }, pabloToken2);
 await call("createHousehold", { name: "Grupo extra 2" }, pabloToken2);
@@ -1846,7 +1853,7 @@ await expectError(
 
 console.log("== Seguridad: bloqueo por intentos y revocación de sesión ==");
 const emailCarlos = `carlos-${stamp}@test.local`;
-await call("registerAccount", { name: "Carlos", email: emailCarlos, password: "Segura789" });
+await call("registerAccount", { name: "Carlos", email: emailCarlos, password: "Segura7894" });
 for (let i = 0; i < 5; i++) {
   await expectError(`intento fallido ${i + 1}/5`, () =>
     call("loginAccount", { email: emailCarlos, password: "mala" }),
@@ -1854,7 +1861,7 @@ for (let i = 0; i < 5; i++) {
 }
 await expectError(
   "tras 5 fallos, incluso la contraseña correcta queda bloqueada 15 min",
-  () => call("loginAccount", { email: emailCarlos, password: "Segura789" }),
+  () => call("loginAccount", { email: emailCarlos, password: "Segura7894" }),
   "Demasiados intentos",
 );
 await call("logoutAccount", {}, pabloToken2);
@@ -1866,11 +1873,12 @@ await expectError(
 
 console.log("== Borrar cuenta (deleteAccount) ==");
 const emailBorrar = `borrar-${stamp}@test.local`;
-const regBorrar = await call("registerAccount", { name: "Borrar", email: emailBorrar, password: "Segura000" });
+const regBorrar = await call("registerAccount", { name: "Borrar", email: emailBorrar, password: "Segura0004" });
 const borrarToken = regBorrar.sessionToken;
 const borrarId = regBorrar.account.id;
-// La primera getState crea su grupo propio y su miembro.
-await call("getState", {}, borrarToken);
+const borrarState0 = await call("getState", {}, borrarToken);
+eq(borrarState0.household, null, "Borrar empieza sin hogar auto-creado");
+await call("createHousehold", { name: "Mi hogar", memberName: "Borrar" }, borrarToken);
 await expectError(
   "deleteAccount con contraseña incorrecta se rechaza",
   () => call("deleteAccount", { accountId: borrarId, password: "mala" }, borrarToken),
@@ -1878,14 +1886,14 @@ await expectError(
 );
 await expectError(
   "nadie puede borrar la cuenta de otro",
-  () => call("deleteAccount", { accountId: borrarId, password: "Segura000" }, pabloToken),
+  () => call("deleteAccount", { accountId: borrarId, password: "Segura0004" }, pabloToken),
   "No tienes acceso",
 );
-const del = await call("deleteAccount", { accountId: borrarId, password: "Segura000" }, borrarToken);
+const del = await call("deleteAccount", { accountId: borrarId, password: "Segura0004" }, borrarToken);
 eq(del.ok, true, "deleteAccount ok con contraseña correcta");
 await expectError(
   "tras borrarla, el login ya no funciona",
-  () => call("loginAccount", { email: emailBorrar, password: "Segura000" }),
+  () => call("loginAccount", { email: emailBorrar, password: "Segura0004" }),
   "incorrectos",
 );
 await expectError(
@@ -1896,15 +1904,15 @@ await expectError(
 
 console.log("== changePassword rota la sesión actual y revoca las demás ==");
 const emailCambio = `cambio-${stamp}@test.local`;
-const regCambio = await call("registerAccount", { name: "Cambio", email: emailCambio, password: "Segura111" });
+const regCambio = await call("registerAccount", { name: "Cambio", email: emailCambio, password: "Segura1114" });
 const cambioTokenA = regCambio.sessionToken;
 const cambioId = regCambio.account.id;
-const loginCambio = await call("loginAccount", { email: emailCambio, password: "Segura111" });
+const loginCambio = await call("loginAccount", { email: emailCambio, password: "Segura1114" });
 const cambioTokenB = loginCambio.sessionToken;
-const cambioRes = await call("changePassword", { accountId: cambioId, currentPassword: "Segura111", newPassword: "Segura222" }, cambioTokenA);
+const cambioRes = await call("changePassword", { accountId: cambioId, currentPassword: "Segura1114", newPassword: "Segura2224" }, cambioTokenA);
 check("changePassword devuelve un token nuevo", typeof cambioRes.sessionToken === "string" && cambioRes.sessionToken !== cambioTokenA);
 const cambioState = await call("getState", {}, cambioRes.sessionToken);
-check("tras changePassword, el token nuevo sigue dentro", cambioState.household != null);
+check("tras changePassword, el token nuevo sigue dentro", cambioState.households.length === 0);
 await expectError(
   "tras changePassword, la sesión vieja usada queda revocada",
   () => call("getState", {}, cambioTokenA),
@@ -1917,19 +1925,21 @@ await expectError(
 );
 await expectError(
   "tras changePassword, la contraseña vieja ya no entra",
-  () => call("loginAccount", { email: emailCambio, password: "Segura111" }),
+  () => call("loginAccount", { email: emailCambio, password: "Segura1114" }),
   "incorrectos",
 );
-const loginCambio2 = await call("loginAccount", { email: emailCambio, password: "Segura222" });
+const loginCambio2 = await call("loginAccount", { email: emailCambio, password: "Segura2224" });
 check("tras changePassword, la contraseña nueva sí entra", typeof loginCambio2.sessionToken === "string");
+await call("createHousehold", { name: "Mi hogar", memberName: "Cambio" }, loginCambio2.sessionToken);
 
 console.log("== Grupo huérfano con datos no se reclama ==");
 const emailHuerfano = `huerfano-${stamp}@test.local`;
-const regHuerfano = await call("registerAccount", { name: "Huérfano", email: emailHuerfano, password: "Segura333" });
+const regHuerfano = await call("registerAccount", { name: "Huérfano", email: emailHuerfano, password: "Segura3334" });
 const huerfanoToken = regHuerfano.sessionToken;
 const huerfanoId = regHuerfano.account.id;
-const huerfanoState = await call("getState", {}, huerfanoToken);
-const huerfanoHid = huerfanoState.household.id;
+const huerfanoHouse = await call("createHousehold", { name: "Mi hogar", memberName: "Huérfano" }, huerfanoToken);
+const huerfanoHid = huerfanoHouse.id;
+const huerfanoState = await call("getState", { householdId: huerfanoHid }, huerfanoToken);
 const huerfanoMember = huerfanoState.members.find((m) => m.name === "Huérfano");
 await call(
   "createProduct",
@@ -1945,26 +1955,23 @@ await call(
   },
   huerfanoToken,
 );
-await call("deleteAccount", { accountId: huerfanoId, password: "Segura333" }, huerfanoToken);
+await call("deleteAccount", { accountId: huerfanoId, password: "Segura3334" }, huerfanoToken);
 const emailNuevo = `nuevo-${stamp}@test.local`;
-const regNuevo = await call("registerAccount", { name: "Nuevo", email: emailNuevo, password: "Segura444" });
+const regNuevo = await call("registerAccount", { name: "Nuevo", email: emailNuevo, password: "Segura4444" });
 const nuevoState = await call("getState", {}, regNuevo.sessionToken);
-check("una cuenta nueva no hereda el grupo huérfano con datos", nuevoState.household.id !== huerfanoHid);
+eq(nuevoState.household, null, "una cuenta nueva no hereda el grupo huérfano ni auto-crea otro");
 eq(nuevoState.products.length, 0, "la cuenta nueva empieza con inventario vacío");
+await call("createHousehold", { name: "Mi hogar", memberName: "Nuevo" }, regNuevo.sessionToken);
 const nuevoHouseholds = await call("listHouseholds", {}, regNuevo.sessionToken);
 check(
   "el grupo huérfano borrado no aparece en listHouseholds",
   !nuevoHouseholds.households.some((h) => h.id === huerfanoHid),
 );
 
-console.log("== Una cuenta nueva queda con UN grupo y SU miembro (1.0.40) ==");
-// Antes, una cuenta nueva reclamaba los grupos huérfanos vacíos y se
-// quedaba sin miembro (la suite solo pasaba en base limpia con parche
-// de siembra). Ahora getState le crea UN grupo propio con SU miembro.
-// Se reutilizan dos cuentas ya registradas en la suite (el límite S-3
-// es de 10 registros por IP): "Nuevo" y "Cambio". El caso del grupo
-// semilla vacío lo cubre el primer getState de la suite en base limpia:
-// state0 ya exige members[0].
+console.log("== Tras crear su grupo, una cuenta queda con UN grupo y SU miembro ==");
+// Decisión 12: getState ya no crea grupo; al crearlo explícitamente
+// queda UN grupo propio con SU miembro. Se reutilizan cuentas ya
+// registradas (límite de 10 registros por IP).
 const stateNuevo2 = await call("getState", {}, regNuevo.sessionToken);
 eq(stateNuevo2.members.length, 1, "la cuenta nueva tiene exactamente 1 miembro");
 eq(stateNuevo2.members[0].name, "Nuevo", "el miembro es el suyo");
@@ -1976,7 +1983,7 @@ eq(stateCambio2.members.length, 1, "otra cuenta nueva también tiene 1 miembro s
 eq(stateCambio2.members[0].name, "Cambio", "el miembro de la otra cuenta es el suyo");
 check("dos cuentas nuevas quedan en grupos distintos", stateCambio2.household.id !== stateNuevo2.household.id);
 
-console.log("== Borrar hogar (deleteHousehold, v1.0.42) ==");
+console.log("== Borrar hogar (deleteHousehold) ==");
 // Lucía crea un grupo solo para borrarlo (la suite ya hace 10 registros
 // y el tope por IP es 10/h: no se registra otra cuenta). El grupo de la
 // suegra no se puede borrar aquí: las secciones de después lo usan.
@@ -1993,7 +2000,8 @@ eq(pabloList.households.find((h) => h.id === suegraId)?.isAdmin, true, "el propi
 // Datos sembrados en el grupo a borrar: producto, receta, mensaje de
 // chat y elemento de la lista. También un producto en el grupo propio
 // de Lucía, para comprobar que el borrado no toca a los demás.
-const luciaSeedId = luciaList.households.find((h) => h.name === "Mi hogar")?.id;
+const luciaSeedHouse = await call("createHousehold", { name: "Mi hogar", memberName: "Lucía" }, luciaToken);
+const luciaSeedId = luciaSeedHouse.id;
 const luciaSeedState = await call("getState", { householdId: luciaSeedId }, luciaToken);
 const luciaSeedMember = luciaSeedState.members.find((m) => m.id === luciaSeedState.myMemberId) ?? luciaSeedState.members[0];
 const prodBorrar = await call("createProduct", { name: "Arroz para borrar", category: "Despensa", section: "food", packageQuantity: 1000, currentQuantity: 1000, unit: "g", householdId: borrarHouseId, memberId: luciaBorrarMember }, luciaToken);
@@ -2039,6 +2047,126 @@ await expectError(
   () => call("deleteHousehold", { id: cambioStateFinal.household.id }, loginCambio2.sessionToken),
   "único",
 );
+
+
+console.log("== 1.0.56: altos S-H1..S-H6 y decisiones ==");
+const madridDay = (offset) => {
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Madrid", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+  const d = new Date(`${today}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + offset);
+  return d.toISOString().slice(0, 10);
+};
+const yesterday56 = madridDay(-1);
+const tomorrow56 = madridDay(1);
+const lucia56State = await call("getState", { householdId: luciaSeedId }, luciaToken);
+const lucia56Member = lucia56State.members.find((m) => m.id === lucia56State.myMemberId);
+const mkProduct56 = (name, qty, unit) => call("createProduct", { name, category: "Despensa", section: "food", packageQuantity: qty || 500, currentQuantity: qty, unit, householdId: luciaSeedId, memberId: lucia56Member.id }, luciaToken);
+const stock56 = async (id) => (await call("getState", { householdId: luciaSeedId }, luciaToken)).products.find((p) => p.id === id)?.currentQuantity;
+// S-H6: cambiar solo la unidad convierte.
+const avena56 = await mkProduct56("Avena QA56", 500, "g");
+await call("updateProduct", { id: avena56.id, unit: "kg" }, luciaToken);
+eq(await stock56(avena56.id), 0.5, "S-H6: 500 g al pasar a kg son 0,5 kg, no 500 kg");
+await call("updateProduct", { id: avena56.id, unit: "g" }, luciaToken);
+// S-H1 + paréntesis: filas incompatibles o con nota quedan libres.
+const aove56 = await mkProduct56("AOVE QA56", 500, "ml");
+await call("addShoppingItem", { freeName: "AOVE QA56", quantity: 1, unit: "unidades", requestedBy: lucia56Member.id }, luciaToken);
+let state56 = await call("getState", { householdId: luciaSeedId }, luciaToken);
+const aoveRow = state56.shoppingItems.find((i) => i.freeName === "AOVE QA56");
+check("S-H1: fila 1 unidades contra producto ml no se vincula", aoveRow != null && aoveRow.productId == null && aoveRow.unit === "unidades");
+await call("markPurchased", { shoppingItemId: aoveRow.id, boughtBy: lucia56Member.id }, luciaToken);
+eq(await stock56(aove56.id), 500, "S-H1: comprar 1 unidades no suma 1 ml");
+const yogur56 = await mkProduct56("Yogur QA56", 4, "unidades");
+await call("addShoppingItem", { freeName: "Yogur QA56 (griego, light)", quantity: 1, unit: "unidades", requestedBy: lucia56Member.id }, luciaToken);
+state56 = await call("getState", { householdId: luciaSeedId }, luciaToken);
+check("decisión 8: la nota entre paréntesis distingue el producto", state56.shoppingItems.some((i) => i.freeName === "Yogur QA56 (griego, light)" && i.productId == null));
+// Catálogo: editar producto ajeno no lo copia.
+const ajeno56 = await call("createProduct", { name: "Secreto QA56", category: "Despensa", section: "food", packageQuantity: 100, currentQuantity: 100, unit: "g", householdId: suegraId, memberId: pabloSuegraMember.id }, pabloToken);
+await call("updateProduct", { id: ajeno56.id, notes: "editado por Lucía" }, luciaToken);
+state56 = await call("getState", { householdId: luciaSeedId }, luciaToken);
+check("decisión 19: editar producto ajeno no lo copia a mi catálogo", !state56.myProducts.some((p) => p.name === "Secreto QA56"));
+// Proponente cuenta como sí.
+const propuesta56 = await call("proposeMeal", { date: tomorrow56, mealSlot: "cena", dishName: "Propuesta QA56", proposedBy: lucia56Member.id }, luciaToken);
+state56 = await call("getState", { householdId: luciaSeedId }, luciaToken);
+check("decisión 11: el proponente cuenta como sí", state56.proposals.find((p) => p.id === propuesta56.id)?.voterIds.includes(lucia56Member.id));
+// Porción 0.
+const recetaAvena56 = await call("createRecipe", { name: "Avena QA56 receta", householdId: luciaSeedId, createdBy: lucia56Member.id, ingredients: [{ productId: avena56.id, name: "Avena QA56", quantity: 100, unit: "g" }] }, luciaToken);
+state56 = await call("getState", { householdId: luciaSeedId }, luciaToken);
+const ingAvena56 = state56.recipes.find((r) => r.id === recetaAvena56.id).ingredients[0];
+await call("setPortion", { recipeId: recetaAvena56.id, recipeIngredientId: ingAvena56.id, memberId: lucia56Member.id, quantity: 0 }, luciaToken);
+await call("planMeal", { date: yesterday56, mealSlot: "desayuno", recipeId: recetaAvena56.id, dishName: "Avena QA56 receta", participantIds: [lucia56Member.id], createdBy: lucia56Member.id, householdId: luciaSeedId }, luciaToken);
+eq(await stock56(avena56.id), 500, "decisión 6: porción 0 no descuenta");
+// S-H2 + S-H3.
+const arroz56 = await mkProduct56("Arroz QA56", 200, "g");
+const recetaArroz56 = await call("createRecipe", { name: "Arroz QA56 receta", householdId: luciaSeedId, createdBy: lucia56Member.id, ingredients: [{ productId: arroz56.id, name: "Arroz QA56", quantity: 500, unit: "g" }] }, luciaToken);
+const planArroz56 = await call("planMeal", { date: yesterday56, mealSlot: "almuerzo", recipeId: recetaArroz56.id, dishName: "Arroz QA56 receta", participantIds: [lucia56Member.id], createdBy: lucia56Member.id, householdId: luciaSeedId }, luciaToken);
+state56 = await call("getState", { householdId: luciaSeedId }, luciaToken);
+const planArrozState = state56.mealPlans.find((p) => p.id === planArroz56.id);
+eq(await stock56(arroz56.id), 0, "S-H2: automático descuenta lo que hay (200 g)");
+eq(planArrozState.autoShortfall[0]?.quantity, 300, "S-H2: quedan visibles los 300 g que faltaron");
+await call("updateProduct", { id: arroz56.id, currentQuantity: 1000 }, luciaToken);
+const noSeHizo56 = await call("setMealNotMade", { mealPlanId: planArroz56.id, notMade: true, memberId: lucia56Member.id }, luciaToken);
+eq(noSeHizo56.returned[0]?.quantity, 200, "no se hizo devuelve lo descontado");
+eq(await stock56(arroz56.id), 1200, "no se hizo suma de vuelta");
+const preparado56 = await call("markMealPrepared", { mealPlanId: planArroz56.id, memberId: lucia56Member.id, deductions: [{ productId: arroz56.id, quantity: 500, unit: "g" }] }, luciaToken);
+eq(preparado56.deducted[0]?.quantity, 500, "preparar tras no-se-hizo descuenta una vez");
+eq(await stock56(arroz56.id), 700, "preparar descuenta 500 g");
+await expectError("S-H3: sí-se-hizo tras preparar no re-descuenta", () => call("setMealNotMade", { mealPlanId: planArroz56.id, notMade: false, memberId: lucia56Member.id }, luciaToken), "preparó a mano");
+eq(await stock56(arroz56.id), 700, "S-H3: sin doble descuento");
+// Comensales, mover y borrar devuelven/ajustan.
+const pasta56 = await mkProduct56("Pasta QA56", 1000, "g");
+const recetaPasta56 = await call("createRecipe", { name: "Pasta QA56 receta", householdId: luciaSeedId, createdBy: lucia56Member.id, ingredients: [{ productId: pasta56.id, name: "Pasta QA56", quantity: 100, unit: "g" }] }, luciaToken);
+const planPasta56 = await call("planMeal", { date: yesterday56, mealSlot: "cena", recipeId: recetaPasta56.id, dishName: "Pasta QA56 receta", participantIds: [lucia56Member.id], createdBy: lucia56Member.id, householdId: luciaSeedId }, luciaToken);
+eq(await stock56(pasta56.id), 900, "automático descuenta 100 g de pasta");
+const invitado56 = await call("createMember", { name: "Invitado QA56", householdId: luciaSeedId }, luciaToken);
+const addComensal56 = await call("setMealParticipant", { mealPlanId: planPasta56.id, memberId: invitado56.id, joined: true }, luciaToken);
+eq(addComensal56.deducted[0]?.quantity, 100, "decisión 4: añadir comensal descuenta solo su parte");
+eq(await stock56(pasta56.id), 800, "delta de comensal aplicado");
+const removeComensal56 = await call("setMealParticipant", { mealPlanId: planPasta56.id, memberId: invitado56.id, joined: false }, luciaToken);
+eq(removeComensal56.returned[0]?.quantity, 100, "decisión 4: quitar comensal devuelve su parte");
+const mover56 = await call("updateMealPlan", { mealPlanId: planPasta56.id, scope: "single", date: tomorrow56 }, luciaToken);
+eq(mover56.returned[0]?.quantity, 100, "decisión 3: mover comida descontada devuelve");
+eq(await stock56(pasta56.id), 1000, "mover devuelve todo al inventario");
+const borrar56 = await call("deleteMealPlan", { id: planPasta56.id }, luciaToken);
+eq(borrar56.returned.length, 0, "borrar comida ya devuelta no devuelve dos veces");
+// S-H4: regenerar serie no re-descuenta la aparición pasada.
+const planSerie56 = await call("planMeal", { date: yesterday56, mealSlot: "merienda", recipeId: recetaPasta56.id, dishName: "Pasta QA56 receta", participantIds: [lucia56Member.id], createdBy: lucia56Member.id, householdId: luciaSeedId, repeat: { kind: "daily", until: tomorrow56 } }, luciaToken);
+eq(await stock56(pasta56.id), 900, "serie: ayer se descuenta una vez");
+state56 = await call("getState", { householdId: luciaSeedId }, luciaToken);
+const serie56 = state56.mealPlans.filter((p) => p.dishName === "Pasta QA56 receta" && p.mealSlot === "merienda");
+const allDays56 = [0, 1, 2, 3, 4, 5, 6];
+await call("updateMealPlan", { mealPlanId: serie56[0].id, scope: "series", repeatDays: allDays56, repeatUntil: tomorrow56 }, luciaToken);
+state56 = await call("getState", { householdId: luciaSeedId }, luciaToken);
+eq(await stock56(pasta56.id), 900, "S-H4: regenerar la serie no vuelve a descontar ayer");
+eq(state56.mealPlans.filter((p) => p.dishName === "Pasta QA56 receta" && p.mealSlot === "merienda" && p.date === yesterday56).length, 1, "S-H4: ayer no se duplica");
+// S-H5: receta en chat y miembro con propuesta votada se pueden borrar.
+const recetaChat56 = await call("createRecipe", { name: "Receta chat QA56", householdId: luciaSeedId, createdBy: lucia56Member.id, ingredients: [] }, luciaToken);
+await sleep(1100);
+await call("sendChatMessage", { householdId: luciaSeedId, memberId: lucia56Member.id, recipeId: recetaChat56.id }, luciaToken);
+const delReceta56 = await call("deleteRecipe", { id: recetaChat56.id }, luciaToken);
+eq(delReceta56.ok, true, "S-H5: borrar receta enlazada en chat funciona");
+const propuestaInvitado56 = await call("proposeMeal", { date: tomorrow56, mealSlot: "almuerzo", dishName: "Propuesta invitado QA56", proposedBy: invitado56.id }, luciaToken);
+await call("voteProposal", { proposalId: propuestaInvitado56.id, memberId: lucia56Member.id, vote: "yes" }, luciaToken);
+await call("addProposalComment", { proposalId: propuestaInvitado56.id, memberId: lucia56Member.id, text: "vale" }, luciaToken);
+const delMiembro56 = await call("deleteMember", { id: invitado56.id }, luciaToken);
+eq(delMiembro56.ok, true, "S-H5: borrar miembro con propuesta votada/comentada funciona");
+// EXIF: JPEG con APP1 de prueba se sirve sin ese segmento.
+const jpegExif = Buffer.concat([
+  Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0x00, 0x12]),
+  Buffer.from("Exif\0\0GPSQA56\0\0\0", "latin1"),
+  Buffer.from([0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0xfb, 0xd2, 0xff, 0xd9]),
+]);
+const fotoExif56 = await mkProduct56("Foto QA56", 1, "unidades");
+await call("updateProduct", { id: fotoExif56.id, photo: { dataBase64: jpegExif.toString("base64"), mimeType: "image/jpeg" } }, luciaToken);
+state56 = await call("getState", { householdId: luciaSeedId }, luciaToken);
+const fotoUrl56 = state56.products.find((p) => p.id === fotoExif56.id)?.photoUrl;
+const fotoBytes56 = Buffer.from(await (await fetch(fotoUrl56)).arrayBuffer());
+check("decisión 13: EXIF/GPS no se guarda en la foto", !fotoBytes56.includes(Buffer.from("GPSQA56")));
+// Idempotencia con huella.
+const idem56 = `qa56-${stamp}`;
+const compraIdem1 = await call("addShoppingItem", { freeName: "Idempotente QA56", quantity: 1, unit: "unidades", requestedBy: lucia56Member.id, idempotencyKey: idem56 }, luciaToken);
+const compraIdem2 = await call("addShoppingItem", { freeName: "Idempotente QA56", quantity: 1, unit: "unidades", requestedBy: lucia56Member.id, idempotencyKey: idem56 }, luciaToken);
+eq(compraIdem2.id, compraIdem1.id, "idempotencia: reintento devuelve la misma fila");
+await expectError("idempotencia: misma clave con otros datos se rechaza", () => call("addShoppingItem", { freeName: "Otra QA56", quantity: 2, unit: "unidades", requestedBy: lucia56Member.id, idempotencyKey: idem56 }, luciaToken), "otro cambio distinto");
 
 console.log(`\nResultado: ${passed} OK, ${failed} fallos`);
 process.exit(failed ? 1 : 0);
