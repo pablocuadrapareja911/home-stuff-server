@@ -464,7 +464,7 @@ export const mealPlans = pgTable(
     id: serial("id").primaryKey(),
     householdId: integer("household_id").references(() => households.id),
     date: text("date").notNull(), // YYYY-MM-DD, día civil del usuario
-    mealSlot: text("meal_slot").notNull().$type<"desayuno" | "media_mañana" | "almuerzo" | "merienda" | "cena">(),
+    mealSlot: text("meal_slot").notNull().$type<"desayuno" | "media_mañana" | "almuerzo" | "merienda" | "cena" | "comida_extra">(),
     recipeId: integer("recipe_id").references(() => recipes.id),
     dishName: text("dish_name").notNull(),
     note: text("note"),
@@ -536,7 +536,7 @@ export const mealProposals = pgTable(
     id: serial("id").primaryKey(),
     householdId: integer("household_id").references(() => households.id),
     date: text("date").notNull(),
-    mealSlot: text("meal_slot").notNull().$type<"desayuno" | "media_mañana" | "almuerzo" | "merienda" | "cena">(),
+    mealSlot: text("meal_slot").notNull().$type<"desayuno" | "media_mañana" | "almuerzo" | "merienda" | "cena" | "comida_extra">(),
     recipeId: integer("recipe_id").references(() => recipes.id),
     dishName: text("dish_name").notNull(),
     proposedBy: integer("proposed_by")

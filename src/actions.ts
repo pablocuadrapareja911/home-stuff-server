@@ -235,6 +235,8 @@ const mealSlotField = z.enum([
   "almuerzo",
   "merienda",
   "cena",
+  // v1.0.53 (petición de Pablo): sexta franja debajo de Cena.
+  "comida_extra",
 ]);
 
 // ---------- Salidas ----------
@@ -5400,7 +5402,7 @@ export const Actions = {
       instructions: optText(6000),
       prepMinutes: z.number().int().min(0).max(100_000).nullable().optional(),
       difficulty: z.enum(["fácil", "media", "difícil"]).nullable().optional(),
-      mealCategories: z.array(z.string().max(40)).max(5).default([]),
+      mealCategories: z.array(z.string().max(40)).max(6).default([]),
       tags: z.array(z.string().max(40)).max(12).default([]),
       externalUrl: optHttpsUrl(500),
       videoUrl: optHttpsUrl(500),
@@ -5527,7 +5529,7 @@ export const Actions = {
       instructions: optText(6000),
       prepMinutes: z.number().int().min(0).max(100_000).nullable().optional(),
       difficulty: z.enum(["fácil", "media", "difícil"]).nullable().optional(),
-      mealCategories: z.array(z.string().max(40)).max(5).optional(),
+      mealCategories: z.array(z.string().max(40)).max(6).optional(),
       tags: z.array(z.string().max(40)).max(12).optional(),
       externalUrl: optHttpsUrl(500),
       videoUrl: optHttpsUrl(500),
