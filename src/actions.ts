@@ -202,6 +202,7 @@ import {
 } from "@hatch/space-sdk";
 import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { timingSafeEqual } from "node:crypto";
+import { convertToJpeg, imageMetadata } from "./imageEncoder";
 import * as schema from "./schema";
 
 type Db = ReturnType<Ctx["db"]>;
@@ -872,6 +873,8 @@ function resolveIngredientInput(
     alternatives: string | null;
     selectedAlternative: number;
     productId: number | null;
+    linkConfirmed?: number;
+    linkConfirmedProductName?: string | null;
   } | null,
 ): {
   productId: number | null;
@@ -937,11 +940,85 @@ function resolveIngredientInput(
   // exacto normalizado vale; cualquier otro exige confirmación
   // expresa (confirmDifferentName) o la ya guardada para este
   // vínculo, y queda guardada en linkConfirmed.
-  const chosenName =
-    alts.length > 0
-      ? (alts[i.selectedAlternative ?? 0]?.name ?? i.name)
-      : i.name;
+  // M2 (1.0.61): dos opciones con el mismo nombre en el mismo
+  // ingrediente hacen ambiguas las cantidades personales por
+  // nombre al reordenar (pueden cruzarse entre ellas). Se rechaza
+  // crear esa ambigüedad; si ya venía guardada de antes y el
+  // conjunto no cambia, editar la receta sigue siendo posible.
+  if (alts.length > 1) {
+    const keys = alts.map((alt) => normalizeProductName(alt.name));
+    const duplicated = keys.find(
+      (key, idx) => key.length > 0 && keys.indexOf(key) !== idx,
+    );
+    if (duplicated != null) {
+      const prevKeys = prev
+        ? parseAlternatives(prev.alternatives).map((alt) =>
+            normalizeProductName(alt.name),
+          )
+        : [];
+      const sameLegacySet =
+        prevKeys.length === keys.length &&
+        [...prevKeys].sort().join("\u0000") ===
+          [...keys].sort().join("\u0000");
+      if (!sameLegacySet) {
+        const dupName =
+          alts[keys.indexOf(duplicated)]?.name ?? duplicated;
+        throw new Error(
+          `Hay dos opciones con el mismo nombre («${dupName}») en un ingrediente: las cantidades personales se cruzarían al reordenar. Deja una sola opción con ese nombre o distingue las dos en el nombre.`,
+        );
+      }
+    }
+  }
+  let selectedIdx = i.selectedAlternative ?? 0;
+  let chosenName =
+    alts.length > 0 ? (alts[selectedIdx]?.name ?? i.name) : i.name;
   let effectiveProductId = i.productId ?? null;
+  // Decisión 3 (1.0.61): reordenar las opciones sin cambiar el
+  // conjunto («patata o ñoquis» -> «ñoquis o patata») no es cambiar
+  // de opción ni renombrar: la elegida y su vínculo siguen a su
+  // opción por nombre, sin pregunta ni paso manual. Si el cliente
+  // manda el índice viejo (ahora otra comida) pero el mismo
+  // vínculo de la elegida de antes, la elegida pasa a ser el nuevo
+  // índice de esa misma comida. Cambiar de verdad de opción
+  // (mandando el producto de la nueva o ninguno) sigue el camino
+  // de abajo, y renombrar sigue preguntando: la salsa yogur no se
+  // junta con el yogur griego light tampoco al reordenar.
+  if (
+    alts.length > 0 &&
+    prev != null &&
+    effectiveProductId != null &&
+    prev.productId === effectiveProductId &&
+    !sameNormalizedName(chosenName, prev.ingredientName)
+  ) {
+    const prevAlts = parseAlternatives(prev.alternatives);
+    const prevKeys = prevAlts.map((alt) => normalizeProductName(alt.name));
+    const newKeys = alts.map((alt) => normalizeProductName(alt.name));
+    const pureReorder =
+      prevAlts.length === alts.length &&
+      new Set(prevKeys).size === prevKeys.length &&
+      [...prevKeys].sort().join("\u0000") ===
+        [...newKeys].sort().join("\u0000") &&
+      prevKeys.join("\u0000") !== newKeys.join("\u0000");
+    const followedIdx = newKeys.indexOf(
+      normalizeProductName(prev.ingredientName),
+    );
+    const linkBelongsToPrevChosen =
+      product?.name != null &&
+      (sameNormalizedName(product.name, prev.ingredientName) ||
+        previouslyConfirmed ||
+        // Vínculo confirmado a propósito con otro nombre para la
+        // elegida de antes: también sigue a su opción.
+        (prev.linkConfirmed === 1 &&
+          (prev.linkConfirmedProductName == null ||
+            sameNormalizedName(
+              prev.linkConfirmedProductName,
+              product.name,
+            ))));
+    if (pureReorder && followedIdx >= 0 && linkBelongsToPrevChosen) {
+      selectedIdx = followedIdx;
+      chosenName = alts[followedIdx]!.name;
+    }
+  }
   let linkConfirmed = 0;
   let linkDroppedWarning: string | null = null;
   if (product?.name && effectiveProductId != null) {
@@ -1002,7 +1079,7 @@ function resolveIngredientInput(
       linkDroppedWarning,
     };
   }
-  const idx = i.selectedAlternative ?? 0;
+  const idx = selectedIdx;
   if (idx < 0 || idx >= alts.length)
     throw new Error("La alternativa elegida no existe.");
   const chosen = alts[idx];
@@ -1190,6 +1267,18 @@ function validateProvidedAlternatives(
     if (!(a.quantity >= 0) || a.quantity > 100_000) {
       throw new Error("Una alternativa tiene una cantidad no válida.");
     }
+  }
+  // M2 (1.0.61): dos opciones con el mismo nombre cruzarían las
+  // cantidades personales al reordenar.
+  const seenKeys = new Set<string>();
+  for (const a of list) {
+    const key = normalizeProductName(a.name);
+    if (key && seenKeys.has(key)) {
+      throw new Error(
+        `Hay dos opciones con el mismo nombre («${a.name}») en un ingrediente: deja una sola o distingue las dos en el nombre.`,
+      );
+    }
+    seenKeys.add(key);
   }
   return list;
 }
@@ -2101,6 +2190,26 @@ async function actingMemberHousehold(
   return hid;
 }
 
+/**
+ * M3 (1.0.61): patrón único dentro de la transacción — bloquear
+ * el hogar y revalidar acceso de la cuenta y, si viene, el miembro
+ * actor. Quien salió del grupo (o fue quitado) mientras su
+ * petición subía fotos ya no crea, edita, valora, propone ni vota
+ * a nombre de un antiguo. Orden de bloqueos: hogar primero.
+ */
+async function lockHouseholdAndAssert(
+  tx: Tx,
+  account: AccountRow,
+  hid: number,
+  memberId?: number | null,
+): Promise<void> {
+  await lockHousehold(tx, hid);
+  await assertHouseholdAccess(tx as unknown as Db, account, hid);
+  if (memberId != null) {
+    await assertActingMember(tx as unknown as Db, account, hid, memberId);
+  }
+}
+
 async function memberHouseholdId(db: Db, memberId: number): Promise<number> {
   const rows = await db
     .select()
@@ -2184,6 +2293,52 @@ async function productUnitsById(
     });
   }
   return map;
+}
+
+/**
+ * M3 (1.0.61): el producto vinculado se leyó antes de la
+ * transacción (a veces antes de subir una foto, segundos). Dentro,
+ * con el hogar bloqueado, se relee y se compara nombre, unidad y
+ * envase con lo leído: si cambió entre medias, se pide reintento
+ * en vez de guardar un vínculo confirmado con el nombre viejo
+ * (la salsa yogur no hereda la confirmación del yogur) o fallar
+ * con el error genérico de base si el producto se borró.
+ */
+async function assertLinkedProductsUnchanged(
+  tx: Tx,
+  householdId: number,
+  snapshot: Map<
+    number,
+    { unit: string; packageQuantity: number; packageUnit: string | null; name: string }
+  >,
+): Promise<void> {
+  if (snapshot.size === 0) return;
+  let now: typeof snapshot;
+  try {
+    now = await productUnitsById(
+      tx as unknown as Db,
+      householdId,
+      [...snapshot.keys()],
+    );
+  } catch {
+    throw new Error(
+      "Un producto vinculado acaba de cambiar o ya no está. Vuelve a intentarlo.",
+    );
+  }
+  for (const [id, before] of snapshot) {
+    const after = now.get(id);
+    if (
+      !after ||
+      after.name !== before.name ||
+      after.unit !== before.unit ||
+      after.packageQuantity !== before.packageQuantity ||
+      (after.packageUnit ?? null) !== (before.packageUnit ?? null)
+    ) {
+      throw new Error(
+        "Un producto vinculado acaba de cambiar de nombre, unidad o envase. Vuelve a intentarlo para vincularlo con sus datos de ahora.",
+      );
+    }
+  }
 }
 
 async function assertProductAccess(
@@ -2808,45 +2963,224 @@ function looksLikeSvg(bytes: Uint8Array): boolean {
   return head.startsWith("<svg") || (head.startsWith("<?xml") && head.includes("<svg"));
 }
 
-type BunImageClass = new (bytes: Uint8Array) => {
-  metadata(): Promise<{ width: number; height: number; format: string }>;
-  resize(width: number, height: number): {
-    jpeg(opts: { quality: number }): { bytes(): Promise<Uint8Array> };
-  };
-  jpeg(opts: { quality: number }): { bytes(): Promise<Uint8Array> };
-};
+/**
+ * Decisión 3 (1.0.60) + decisión 5 (1.0.61): convierte un formato
+ * raro a JPEG fijo con el codificador de Bun o, si el runtime no
+ * lo trae, con la alternativa gratuita (sharp). M6 (1.0.61): el
+ * JPEG resultante también respeta el tope de 8 MB de foto: si se
+ * pasa (un TIFF muy comprimido), se reduce de tamaño/calidad
+ * hasta caber, en vez de guardar una foto por encima del tope.
+ */
 async function convertRarePhotoToJpeg(
   bytes: Uint8Array,
   format: string,
 ): Promise<Uint8Array> {
-  const bun = (globalThis as { Bun?: { Image?: unknown } }).Bun;
-  const Image = typeof bun?.Image === "function" ? (bun.Image as BunImageClass) : null;
-  if (!Image) {
+  const meta = await imageMetadata(bytes);
+  if (!meta) {
     throw new Error(
       `Esa foto viene en formato ${format} y este servidor no puede convertirla ahora mismo. Súbela desde la app, que la convierte a JPEG, o guarda la foto como JPEG, PNG o WebP y vuelve a intentarlo.`,
     );
-  }
-  let meta: { width: number; height: number; format: string };
-  try {
-    meta = await new Image(bytes).metadata();
-  } catch {
-    throw new Error("Esa foto no se ha podido leer. Prueba con otra foto.");
   }
   const maxSide = Math.max(meta.width, meta.height);
   if (!Number.isFinite(maxSide) || maxSide <= 0) {
     throw new Error("Esa foto no se ha podido leer. Prueba con otra foto.");
   }
-  if (maxSide > 8000 || meta.width * meta.height > 40_000_000) {
+  if (maxSide > MAX_IMAGE_SIDE_PX || meta.width * meta.height > MAX_IMAGE_PIXELS) {
     throw new Error(
       "Esa foto es demasiado grande en píxeles. Reduce su tamaño y vuelve a intentarlo.",
     );
   }
-  try {
-    const jpeg = await new Image(bytes).jpeg({ quality: 88 }).bytes();
-    if (detectImageMime(jpeg) !== "image/jpeg") throw new Error("no jpeg");
-    return jpeg;
-  } catch {
+  const jpeg = await convertToJpeg(bytes, { quality: 88 });
+  if (!jpeg || detectImageMime(jpeg) !== "image/jpeg") {
     throw new Error("Esa foto no se ha podido convertir. Prueba con otra foto.");
+  }
+  if (jpeg.byteLength <= MAX_IMAGE_BYTES) return jpeg;
+  for (const [side, quality] of [
+    [2048, 82],
+    [1600, 78],
+    [1200, 72],
+    [800, 65],
+  ] as const) {
+    if (maxSide <= side) continue;
+    const scale = side / maxSide;
+    const reduced = await convertToJpeg(bytes, {
+      quality,
+      width: Math.max(1, Math.round(meta.width * scale)),
+      height: Math.max(1, Math.round(meta.height * scale)),
+    });
+    if (
+      reduced &&
+      detectImageMime(reduced) === "image/jpeg" &&
+      reduced.byteLength <= MAX_IMAGE_BYTES
+    ) {
+      return reduced;
+    }
+  }
+  throw new Error(
+    "Esa foto es demasiado grande (máximo 8 MB). Reduce su tamaño y vuelve a intentarlo.",
+  );
+}
+
+/**
+ * M6 (1.0.61): dimensiones de una foto normal (JPEG/PNG/WebP)
+ * leídas de su cabecera, sin decodificarla. Null si la cabecera no
+ * se puede leer (la validación de siempre decide entonces).
+ */
+function imageDimensions(
+  bytes: Uint8Array,
+  mime: string,
+): { width: number; height: number } | null {
+  if (mime === "image/png") {
+    if (bytes.length < 24) return null;
+    const width =
+      ((bytes[16] ?? 0) << 24) |
+      ((bytes[17] ?? 0) << 16) |
+      ((bytes[18] ?? 0) << 8) |
+      (bytes[19] ?? 0);
+    const height =
+      ((bytes[20] ?? 0) << 24) |
+      ((bytes[21] ?? 0) << 16) |
+      ((bytes[22] ?? 0) << 8) |
+      (bytes[23] ?? 0);
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  if (mime === "image/jpeg") {
+    let i = 2;
+    while (i + 9 < bytes.length) {
+      if (bytes[i] !== 0xff) return null;
+      const marker = bytes[i + 1] ?? 0;
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        i += 2;
+        continue;
+      }
+      const len = ((bytes[i + 2] ?? 0) << 8) | (bytes[i + 3] ?? 0);
+      if (len < 2 || i + 2 + len > bytes.length) return null;
+      // SOF0-SOF15 salvo DHT/JPG/DAC: llevan alto y ancho.
+      if (
+        marker >= 0xc0 &&
+        marker <= 0xcf &&
+        marker !== 0xc4 &&
+        marker !== 0xc8 &&
+        marker !== 0xcc
+      ) {
+        const height = ((bytes[i + 5] ?? 0) << 8) | (bytes[i + 6] ?? 0);
+        const width = ((bytes[i + 7] ?? 0) << 8) | (bytes[i + 8] ?? 0);
+        return width > 0 && height > 0 ? { width, height } : null;
+      }
+      if (marker === 0xda) return null; // empieza el escaneo sin SOF
+      i += 2 + len;
+    }
+    return null;
+  }
+  if (mime === "image/webp") {
+    if (bytes.length < 30) return null;
+    const type = String.fromCharCode(
+      bytes[12] ?? 0,
+      bytes[13] ?? 0,
+      bytes[14] ?? 0,
+      bytes[15] ?? 0,
+    );
+    if (type === "VP8X") {
+      const width =
+        ((bytes[24] ?? 0) | ((bytes[25] ?? 0) << 8) | ((bytes[26] ?? 0) << 16)) + 1;
+      const height =
+        ((bytes[27] ?? 0) | ((bytes[28] ?? 0) << 8) | ((bytes[29] ?? 0) << 16)) + 1;
+      return { width, height };
+    }
+    if (type === "VP8L") {
+      if (bytes[20] !== 0x2f) return null;
+      const bits =
+        (bytes[21] ?? 0) |
+        ((bytes[22] ?? 0) << 8) |
+        ((bytes[23] ?? 0) << 16) |
+        ((bytes[24] ?? 0) << 24);
+      return {
+        width: (bits & 0x3fff) + 1,
+        height: ((bits >> 14) & 0x3fff) + 1,
+      };
+    }
+    if (type === "VP8 ") {
+      // Cabecera del fotograma: 3 bytes de etiqueta, 3 de magia y
+      // escala+dimensiones de 14 bits.
+      if (bytes.length < 30) return null;
+      const width = ((bytes[26] ?? 0) | ((bytes[27] ?? 0) << 8)) & 0x3fff;
+      const height = ((bytes[28] ?? 0) | ((bytes[29] ?? 0) << 8)) & 0x3fff;
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+  }
+  return null;
+}
+
+const MAX_IMAGE_SIDE_PX = 8000;
+const MAX_IMAGE_PIXELS = 40_000_000;
+
+/**
+ * M6 (1.0.61): tope de dimensiones también para JPEG/PNG/WebP al
+ * subir (antes solo bytes: una foto de dimensiones enormes y
+ * pocos bytes se guardaba, su miniatura quedaba imposible y las
+ * listas enseñaban la grande). Mismo tope que miniaturas y
+ * formatos raros.
+ */
+function assertImageDimensions(bytes: Uint8Array, mime: string): void {
+  const dims = imageDimensions(bytes, mime);
+  if (!dims) return;
+  if (
+    Math.max(dims.width, dims.height) > MAX_IMAGE_SIDE_PX ||
+    dims.width * dims.height > MAX_IMAGE_PIXELS
+  ) {
+    throw new Error(
+      "Esa foto es demasiado grande en píxeles. Reduce su tamaño y vuelve a intentarlo.",
+    );
+  }
+}
+
+/**
+ * B1 (1.0.61): ¿el GIF tiene más de un fotograma? Se cuentan los
+ * bloques de imagen parseando el GIF (no buscando bytes, que
+ * saldrían también dentro de los datos comprimidos). Null si no
+ * se puede parsear: el aviso dirá «si tenía movimiento».
+ */
+function gifIsAnimated(bytes: Uint8Array): boolean | null {
+  try {
+    if (bytes.length < 13) return null;
+    let i = 13;
+    const packed = bytes[10] ?? 0;
+    if (packed & 0x80) i += 3 * 2 ** ((packed & 0x07) + 1);
+    let frames = 0;
+    const skipSubBlocks = (): boolean => {
+      for (;;) {
+        if (i >= bytes.length) return false;
+        const len = bytes[i] ?? 0;
+        i += 1;
+        if (len === 0) return true;
+        i += len;
+        if (i > bytes.length) return false;
+      }
+    };
+    while (i < bytes.length) {
+      const marker = bytes[i] ?? 0;
+      if (marker === 0x3b) break;
+      if (marker === 0x21) {
+        i += 2; // extensión + etiqueta
+        if (!skipSubBlocks()) return null;
+        continue;
+      }
+      if (marker === 0x2c) {
+        frames += 1;
+        if (frames > 1) return true;
+        if (i + 10 > bytes.length) return null;
+        const localPacked = bytes[i + 9] ?? 0;
+        i += 10;
+        if (localPacked & 0x80) i += 3 * 2 ** ((localPacked & 0x07) + 1);
+        i += 1; // tamaño mínimo de código LZW
+        if (!skipSubBlocks()) return null;
+        continue;
+      }
+      return null;
+    }
+    return frames > 1;
+  } catch {
+    return null;
   }
 }
 
@@ -2899,7 +3233,7 @@ function isAnimatedImage(bytes: Uint8Array, mime: string): boolean {
 }
 
 const ANIMATED_PHOTO_WARNING =
-  "La foto era animada: se ha guardado como foto fija (el primer fotograma) y se ha perdido el movimiento.";
+  "La foto era animada: se ha guardado como foto fija y se ha perdido el movimiento.";
 
 /** Avisos de foto de esta petición (decisión 5): storeImage los
  * acumula en el ctx y la acción que sube la foto los devuelve en
@@ -3087,6 +3421,14 @@ function stripImageMetadata(bytes: Uint8Array, mime: string): Uint8Array {
         // B1 (1.0.60): si el fotograma es un recorte menor que el
         // lienzo, guardarlo tal cual dejaría una foto recortada o
         // inválida sin decirlo: se rechaza con mensaje claro.
+        const frameX =
+          (bytes[i + 8] ?? 0) |
+          ((bytes[i + 9] ?? 0) << 8) |
+          ((bytes[i + 10] ?? 0) << 16);
+        const frameY =
+          (bytes[i + 11] ?? 0) |
+          ((bytes[i + 12] ?? 0) << 8) |
+          ((bytes[i + 13] ?? 0) << 16);
         const frameWidth =
           ((bytes[i + 14] ?? 0) |
             ((bytes[i + 15] ?? 0) << 8) |
@@ -3103,7 +3445,15 @@ function stripImageMetadata(bytes: Uint8Array, mime: string): Uint8Array {
             ((vp8x[12] ?? 0) | ((vp8x[13] ?? 0) << 8) | ((vp8x[14] ?? 0) << 16)) + 1;
           const canvasHeight =
             ((vp8x[15] ?? 0) | ((vp8x[16] ?? 0) << 8) | ((vp8x[17] ?? 0) << 16)) + 1;
-          if (frameWidth < canvasWidth || frameHeight < canvasHeight) {
+          // B1 (1.0.61): también el desplazamiento del fotograma:
+          // un recorte desplazado guardado tal cual saldría
+          // corrido sin decirlo.
+          if (
+            frameX !== 0 ||
+            frameY !== 0 ||
+            frameWidth < canvasWidth ||
+            frameHeight < canvasHeight
+          ) {
             throw new Error(
               "Esa foto animada no se ha podido guardar como foto fija porque su primer fotograma es un recorte. Súbela desde la app o guarda una captura como JPEG o PNG.",
             );
@@ -3203,6 +3553,40 @@ async function referencedPhotoKeys(db: Db): Promise<Set<string>> {
   return new Set(rows.map((r) => r.k));
 }
 
+/**
+ * M7 (1.0.61): ¿esta clave concreta sigue referenciada? Consulta
+ * puntual por clave en vez de cargar la unión entera de claves en
+ * cada huérfana (antes hasta 20 uniones completas por subida).
+ */
+async function photoKeyIsReferenced(
+  db: Db,
+  key: string,
+): Promise<boolean> {
+  const rows = (await db.execute(sql`
+    SELECT EXISTS (
+      SELECT 1 FROM "products" WHERE "photo_blob_key" = ${key}
+        OR "thumbnail_blob_key" = ${key}
+        OR "nutrition_photo_blob_key" = ${key}
+        OR "ingredients_photo_blob_key" = ${key}
+      UNION ALL
+      SELECT 1 FROM "account_products" WHERE "photo_blob_key" = ${key}
+        OR "thumbnail_blob_key" = ${key}
+        OR "nutrition_photo_blob_key" = ${key}
+        OR "ingredients_photo_blob_key" = ${key}
+      UNION ALL
+      SELECT 1 FROM "recipes" WHERE "photo_blob_key" = ${key}
+        OR "thumbnail_blob_key" = ${key}
+      UNION ALL
+      SELECT 1 FROM "meal_plans" WHERE "photo_blob_key" = ${key}
+        OR "thumbnail_blob_key" = ${key}
+      UNION ALL
+      SELECT 1 FROM "accounts" WHERE "photo_blob_key" = ${key}
+        OR "thumbnail_blob_key" = ${key}
+    ) AS "referenced"
+  `)) as Array<{ referenced: boolean }>;
+  return rows[0]?.referenced === true;
+}
+
 // Limpieza de huérfanas de Storage como mucho una vez por hora y
 // cuenta (listar el bucket en cada subida sería caro).
 const lastStorageCleanupByAccount = new Map<number, number>();
@@ -3265,9 +3649,7 @@ async function cleanupOrphanPhotos(
           .for("update")
           .limit(1);
         if (locked.length === 0) return;
-        if (
-          (await referencedPhotoKeys(tx as unknown as Db)).has(row.key)
-        ) {
+        if (await photoKeyIsReferenced(tx as unknown as Db, row.key)) {
           return;
         }
         await tx
@@ -3300,7 +3682,7 @@ async function cleanupOrphanPhotos(
         if (storageDeleted >= 20) break;
         if (referenced.has(item.key) || knownKeys.has(item.key)) continue;
         if ((item.createdAtMs ?? 0) > storageCutoff) continue;
-        if ((await referencedPhotoKeys(db)).has(item.key)) continue;
+        if (await photoKeyIsReferenced(db, item.key)) continue;
         await deleteBlobBestEffort(ctx, item.key, db);
         storageDeleted++;
       }
@@ -3520,6 +3902,7 @@ async function storeImage(
   let realMime = detectImageMime(rawBytes);
   let bytes: Uint8Array;
   if (realMime && ALLOWED_IMAGE_TYPES.includes(realMime as typeof ALLOWED_IMAGE_TYPES[number])) {
+    assertImageDimensions(new Uint8Array(rawBytes), realMime);
     const animated = isAnimatedImage(new Uint8Array(rawBytes), realMime);
     bytes = stripImageMetadata(new Uint8Array(rawBytes), realMime);
     // B1 (1.0.60): la miniatura animada también avisa (antes se
@@ -3538,9 +3921,18 @@ async function storeImage(
     }
     bytes = await convertRarePhotoToJpeg(new Uint8Array(rawBytes), rare);
     realMime = "image/jpeg";
+    // B1 (1.0.61): el aviso dice lo que de verdad pasó con el
+    // movimiento cuando se sabe (GIF fijo no avisa de un
+    // movimiento que no había).
+    const gifAnimated =
+      rare === "GIF" ? gifIsAnimated(new Uint8Array(rawBytes)) : null;
     pushPhotoWarning(
       ctx,
-      `La foto venía en formato ${rare}, poco habitual: se ha guardado como foto fija en JPEG; si tenía movimiento, se ha perdido.`,
+      gifAnimated === false
+        ? `La foto venía en formato ${rare}, poco habitual: se ha guardado como foto fija en JPEG.`
+        : gifAnimated === true
+          ? `La foto venía en formato ${rare} animado: se ha guardado como foto fija en JPEG y se ha perdido el movimiento.`
+          : `La foto venía en formato ${rare}, poco habitual: se ha guardado como foto fija en JPEG; si tenía movimiento, se ha perdido.`,
     );
   }
   if (accountId != null) {
@@ -3689,8 +4081,9 @@ async function deleteUploadedBlobs(
 // de la nota no distingue («(griego, light)» = «(griego light)»).
 // El separador decimal entre dígitos sí distingue («3,5» no es
 // «35») y el «%» también («0%» no es «0»), decisión 1 de la
-// 1.0.60. Un nombre que normaliza a vacío nunca se junta solo
-// con otro (M6).
+// 1.0.60; y el mismo número escrito de otra forma es el mismo
+// producto («1.000» = «1000», «3,50» = «3,5»), decisión 1 de la
+// 1.0.61 (ver canonicalNumberToken).
 function cleanProductName(name: string): string {
   return name
     .replace(/\s+/g, " ")
@@ -3702,8 +4095,63 @@ function cleanProductName(name: string): string {
     .replace(/\byogurt\b/gi, (w) => (w[0] === "Y" ? "Yogur" : "yogur"));
 }
 
+/**
+ * Decisión 1 (1.0.61): el mismo número escrito de otra forma es el
+ * mismo producto («Leche 1.000» = «Leche 1000», «Leche 3,50» =
+ * «Leche 3,5»). Criterio exacto, espejo obligatorio del cliente:
+ * - Patrón de miles claro (grupos de tres) con punto o coma:
+ *   «1.000» = «1,000» = «1000», «1.000.000» = «1000000» y con
+ *   decimal al final «1.000,5» = «1,000.5» = «1000,5». Un miles no
+ *   empieza por 0: «0,500» es el decimal 0,5.
+ * - En el resto, punto y coma son el separador decimal y los ceros
+ *   finales no distinguen: «3,50» = «3.50» = «3,5», «0,50» = «0,5».
+ * - Decimal sin dígito delante: «.5» = «,5» = «0,5» (antes «.5» se
+ *   juntaba con «5», dos productos distintos).
+ * - Los ceros a la izquierda no distinguen («0500» = «500»).
+ * - Encadenado que no es miles sigue distinguiendo: «3,5,6» no es
+ *   «3.56» (decisión 1 de la 1.0.60).
+ * Devuelve el número canónico con «.» decimal protegido (\u0001)
+ * para que la limpieza de puntuación no lo borre.
+ */
+function canonicalNumberToken(token: string): string {
+  const protect = (value: string) => value.replace(/\./g, "\u0001");
+  const stripLeadingZeros = (digits: string) =>
+    digits.replace(/^0+(?=\d)/, "");
+  const decimal = (intPart: string, fracPart: string) => {
+    const frac = fracPart.replace(/0+$/, "");
+    const int = stripLeadingZeros(intPart || "0");
+    return protect(frac ? `${int}.${frac}` : int);
+  };
+  // Decimal sin dígito delante («.5», «,50»).
+  if (/^[.,]\d+$/.test(token)) return decimal("0", token.slice(1));
+  // Entero a secas.
+  if (/^\d+$/.test(token)) return stripLeadingZeros(token);
+  const separators = [...token].filter((c) => c === "." || c === ",");
+  const hasDot = separators.includes(".");
+  const hasComma = separators.includes(",");
+  if (hasDot && hasComma) {
+    // Miles con un separador y decimal con el otro, en cualquier
+    // orden («1.000,5» y «1,000.5» son el mismo número).
+    const mixed = token.match(/^(\d{1,3}(?:[.,]\d{3})+)[.,](\d+)$/);
+    if (mixed && !/^0/.test(mixed[1]!)) {
+      return decimal(mixed[1]!.replace(/[.,]/g, ""), mixed[2]!);
+    }
+    // Mezcla que no es miles+decimal: cada separador distingue.
+    return protect(token.replace(/,/g, "."));
+  }
+  const parts = token.split(/[.,]/);
+  const isThousands =
+    parts.length > 1 &&
+    /^[1-9]\d{0,2}$/.test(parts[0]!) &&
+    parts.slice(1).every((part) => /^\d{3}$/.test(part));
+  if (isThousands) return parts.join("");
+  if (parts.length === 2) return decimal(parts[0]!, parts[1]!);
+  // Encadenado que no es miles («3,5,6»): distingue tal cual.
+  return protect(token.replace(/,/g, "."));
+}
+
 function normalizeProductName(name: string): string {
-  return cleanProductName(name)
+  const cleaned = cleanProductName(name)
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
@@ -3717,25 +4165,36 @@ function normalizeProductName(name: string): string {
     .replace(/ð/g, "d")
     .replace(/þ/g, "th")
     .replace(/ł/g, "l")
-    .replace(/đ/g, "d")
-    // Decisión 1 (1.0.60): el separador decimal entre dígitos
-    // distingue, también encadenado («3,5,6» no es «3.56»): se
-    // protege cada separador sin consumir el dígito siguiente.
-    .replace(/(\d)[.,](?=\d)/g, "$1\u0001")
+    .replace(/đ/g, "d");
+  // Decisión 1 (1.0.61): cada número del nombre se canonicaliza
+  // antes de quitar la puntuación (ver canonicalNumberToken). El
+  // token no puede ir pegado a una letra por delante para el caso
+  // «.5» (una abreviatura «gr.5» no es un decimal), pero sí puede
+  // llevar la unidad pegada detrás («500g», «3,5%»).
+  const withNumbers = cleaned.replace(
+    /(?<![\p{L}\p{N}])(?:[.,]\d+|\d+(?:[.,]\d+)*)/gu,
+    (token) => canonicalNumberToken(token),
+  );
+  const key = withNumbers
     .replace(/[\[\{]/g, "(")
     .replace(/[\]\}]/g, ")")
-    // Decisión 1: «%» y «+» distinguen («Leche 0%» no es «Leche
-    // 0», «Pan +protein» no es «Pan protein»). M6: se conservan
-    // las letras de cualquier alfabeto («Молоко» no se junta con
-    // «Кефир» por clave vacía).
+    // Decisión 1 (1.0.60): «%» y «+» distinguen («Leche 0%» no es
+    // «Leche 0», «Pan +protein» no es «Pan protein»). M6: se
+    // conservan las letras de cualquier alfabeto («Молоко» no se
+    // junta con «Кефир» por clave vacía).
     .replace(/[^\p{L}\p{N}()%+\u0001]/gu, "")
     .replace(/\u0001/g, ".");
+  // M4 (1.0.61): un nombre de pura puntuación idéntico («!!!» y
+  // «!!!») sí es el mismo nombre: la clave es el texto tal cual,
+  // como en el cliente. Distinto («!!!» frente a «???») sigue sin
+  // juntarse nunca con otro.
+  if (!key && cleaned.trim()) return cleaned.trim();
+  return key;
 }
 
-/** M6 (1.0.60): dos nombres son el mismo solo si su clave
- * normalizada existe y coincide. Un nombre de pura puntuación
- * («!!!») tiene clave vacía y nunca se junta solo con otro:
- * ni duplicado exacto, ni vínculo automático, ni descuento. */
+/** Dos nombres son el mismo si su clave normalizada coincide.
+ * Con la clave de pura puntuación de arriba, «!!!» solo coincide
+ * con «!!!» idéntico, nunca con otro signo. */
 function sameNormalizedName(a: string, b: string): boolean {
   const key = normalizeProductName(a);
   return key.length > 0 && key === normalizeProductName(b);
@@ -4821,11 +5280,21 @@ async function computeMealDeductions(
   }
   // Productos del hogar en una sola consulta (B5): el único por
   // nombre se resuelve en memoria, sin una consulta por ingrediente.
-  // M5 (1.0.60): bloquear los productos del hogar (en orden de
-  // id) antes de calcular: renombrar un producto o cambiar su
-  // unidad/envase a la vez ya no se mezcla entre el cálculo y la
-  // aplicación del descuento.
-  const householdProducts =
+  // M1 (1.0.61): ya no se bloquean TODOS los productos del hogar
+  // (hasta 1.000) en cada descuento. Se lee la foto sin bloquear,
+  // se eligen los implicados (vinculados a un ingrediente y
+  // candidatos por nombre exacto de la opción efectiva) y solo
+  // esos se bloquean en orden de id y se releen bloqueados: si
+  // uno se renombró o cambió de unidad/envase mientras esperaba,
+  // manda la fila bloqueada de ahora y el cálculo de abajo lo
+  // detecta por nombre (nunca descuenta el otro producto). Un
+  // producto que pasa a llamarse justo como el ingrediente entre
+  // la foto y el bloqueo no entra en esta pasada: queda en
+  // skipped, dirección segura, y a la siguiente ya se vincula.
+  // Orden de bloqueos único en todo el servidor: hogar -> comida
+  // -> receta -> productos por id (editar la receta bloquea las
+  // comidas antes que la receta; ver updateRecipe).
+  let householdProducts =
     plan.householdId != null
       ? await db
           .select()
@@ -4833,8 +5302,46 @@ async function computeMealDeductions(
           .where(eq(schema.products.householdId, plan.householdId))
           .orderBy(schema.products.id)
           .limit(1000)
-          .for("update")
       : [];
+  if (plan.householdId != null && householdProducts.length > 0) {
+    const effectiveKeys = new Set(
+      ingredients.map((ing) => {
+        const alts = parseAlternatives(ing.alternatives);
+        const effAlt =
+          alts.length > 0 ? alts[effectiveAltIndex(ing)] : undefined;
+        return normalizeProductName(effAlt?.name ?? ing.ingredientName);
+      }),
+    );
+    const linkedIds = new Set(
+      ingredients
+        .map((i) => i.productId)
+        .filter((v): v is number => v != null),
+    );
+    const candidateIds = householdProducts
+      .filter(
+        (prod) =>
+          linkedIds.has(prod.id) ||
+          effectiveKeys.has(normalizeProductName(prod.name)),
+      )
+      .map((prod) => prod.id)
+      .sort((a, b) => a - b);
+    if (candidateIds.length > 0) {
+      const lockedRows = await db
+        .select()
+        .from(schema.products)
+        .where(inArray(schema.products.id, candidateIds))
+        .orderBy(schema.products.id)
+        .for("update");
+      const lockedById = new Map(lockedRows.map((row) => [row.id, row]));
+      householdProducts = householdProducts
+        .filter(
+          (prod) =>
+            !candidateIds.includes(prod.id) || lockedById.has(prod.id),
+        )
+        .map((prod) => lockedById.get(prod.id) ?? prod)
+        .filter((prod) => prod.householdId === plan.householdId);
+    }
+  }
   const ingProductIds = [
     ...new Set(
       ingredients
@@ -4893,8 +5400,8 @@ async function computeMealDeductions(
       if (!linkedRaw) return false;
       const effKey = normalizeProductName(effName);
       const prodKey = normalizeProductName(linkedRaw.name);
-      // Clave vacía (nombre de pura puntuación) nunca es «el
-      // mismo nombre» que otro.
+      // Nombre de pura puntuación: solo el idéntico es «el mismo
+      // nombre» (su clave es el texto tal cual, M4 de la 1.0.61).
       if (effKey.length > 0 && effKey === prodKey) return true;
       if (ing.linkConfirmed !== 1) return false;
       if (
@@ -5755,10 +6262,14 @@ async function exactDuplicateProduct(
   brand: string | null | undefined,
   excludeId?: number,
 ) {
+  // B2 (1.0.61): orden por id; con el tope, el aviso nombra
+  // siempre el mismo producto y el duplicado exacto no depende
+  // del orden que devuelva la base.
   const rows = await exec
     .select()
     .from(schema.products)
     .where(eq(schema.products.householdId, householdId))
+    .orderBy(schema.products.id)
     .limit(1000);
   return (
     rows.find(
@@ -5780,10 +6291,14 @@ async function sameNameProductWarning(
   name: string,
   excludeId?: number,
 ): Promise<string | null> {
+  // B2 (1.0.61): orden por id; con el tope, el aviso nombra
+  // siempre el mismo producto y el duplicado exacto no depende
+  // del orden que devuelva la base.
   const rows = await exec
     .select()
     .from(schema.products)
     .where(eq(schema.products.householdId, householdId))
+    .orderBy(schema.products.id)
     .limit(1000);
   const key = normalizeProductName(name);
   if (!key) return null;
@@ -5805,10 +6320,14 @@ async function uniqueProductByName(
 ) {
   const key = normalizeProductName(name);
   if (!key) return null;
+  // B2 (1.0.61): orden por id; con el tope, el aviso nombra
+  // siempre el mismo producto y el duplicado exacto no depende
+  // del orden que devuelva la base.
   const rows = await exec
     .select()
     .from(schema.products)
     .where(eq(schema.products.householdId, householdId))
+    .orderBy(schema.products.id)
     .limit(1000);
   const matches = rows.filter(
     (p) => normalizeProductName(p.name) === key,
@@ -6554,9 +7073,27 @@ export const Actions = {
             const alts = ing ? parseAlternatives(ing.alternatives) : [];
             const altUnit = alts[p.alternativeIndex]?.unit ?? ing?.unit;
             const storedUnit = p.unit ?? altUnit ?? null;
+            // B6 (1.0.61): con puente de envase también al salir
+            // (45 g de pavo en unidades de 90 g salen 0,5 unidades
+            // si la opción va en unidades, como enseña la app).
+            // Solo con el producto vinculado de ESA opción.
+            const linkedProduct =
+              ing?.productId != null &&
+              (alts.length === 0 ||
+                p.alternativeIndex === ing.selectedAlternative)
+                ? productRows.find((row) => row.id === ing.productId)
+                : undefined;
             const converted =
               storedUnit && altUnit
-                ? convertQty(p.quantity, storedUnit, altUnit)
+                ? (convertQty(p.quantity, storedUnit, altUnit) ??
+                  (linkedProduct
+                    ? convertForProduct(
+                        p.quantity,
+                        storedUnit,
+                        altUnit,
+                        linkedProduct,
+                      )
+                    : null))
                 : null;
             return {
               id: p.id,
@@ -7359,7 +7896,7 @@ export const Actions = {
       let insertedId: number | null = null;
       try {
         await db.transaction(async (tx) => {
-          await lockHousehold(tx, hid);
+          await lockHouseholdAndAssert(tx, account, hid);
           const existing = await tx.select().from(schema.categories).where(eq(schema.categories.householdId, hid));
           if (existing.length >= 200) throw new Error("Este grupo ya tiene 200 categorías.");
           const wanted = normalizeProductName(args.name);
@@ -7402,7 +7939,7 @@ export const Actions = {
         throw new Error("Esa categoría no pertenece a ningún grupo.");
       await assertHouseholdAccess(db, account, cat.householdId);
       await db.transaction(async (tx) => {
-        await lockHousehold(tx, cat.householdId as number);
+        await lockHouseholdAndAssert(tx, account, cat.householdId as number);
         const lockedCats = await tx.select().from(schema.categories).where(eq(schema.categories.id, args.id)).for("update").limit(1);
         const lockedCat = lockedCats[0];
         if (!lockedCat || lockedCat.householdId !== cat.householdId) throw new Error("La categoría no existe.");
@@ -7494,7 +8031,8 @@ export const Actions = {
       try {
         await inTransaction(db, [
           async (tx) => {
-            await lockHousehold(tx, hid);
+            // M3 (1.0.61): acceso y actor revalidados dentro.
+            await lockHouseholdAndAssert(tx, account, hid, args.memberId);
             const countRows = await tx.select({ count: sql<number>`count(*)`.mapWith(Number) }).from(schema.products).where(eq(schema.products.householdId, hid));
             if ((countRows[0]?.count ?? 0) >= 1000) throw new Error("Este grupo ya tiene 1000 productos.");
             duplicateNameWarning = await sameNameProductWarning(tx, hid, args.name);
@@ -7724,7 +8262,12 @@ export const Actions = {
           // dos renombres a la vez al mismo nombre no creen dos
           // iguales sin verse.
           if (initialProduct.householdId != null) {
-            await lockHousehold(tx, initialProduct.householdId);
+            // M3 (1.0.61): acceso revalidado dentro.
+            await lockHouseholdAndAssert(
+              tx,
+              account,
+              initialProduct.householdId,
+            );
           }
           const rows = await tx.select().from(schema.products).where(eq(schema.products.id, args.id)).for("update").limit(1);
           const product = rows[0];
@@ -7877,7 +8420,30 @@ export const Actions = {
         let insertedId: number | null = null;
         let duplicateNameWarning: string | null = null;
         await db.transaction(async (tx) => {
-          await lockHousehold(tx, args.householdId);
+          // M3 (1.0.61): acceso y actor revalidados dentro, y la
+          // ficha del catálogo releída bloqueada (si se borró o
+          // cambió entre medias, no se copia la foto vieja).
+          await lockHouseholdAndAssert(
+            tx,
+            account,
+            args.householdId,
+            args.memberId,
+          );
+          const catalogNow = await tx
+            .select()
+            .from(schema.accountProducts)
+            .where(
+              and(
+                eq(schema.accountProducts.id, args.catalogId),
+                eq(schema.accountProducts.accountId, account.id),
+              ),
+            )
+            .for("update")
+            .limit(1);
+          if (!catalogNow[0]) {
+            throw new Error("Ese producto no está en tus productos guardados.");
+          }
+          Object.assign(catalog, catalogNow[0]);
           const existingProducts = await tx.select().from(schema.products).where(eq(schema.products.householdId, args.householdId)).limit(1000);
           if (existingProducts.length >= 1000) throw new Error("Este grupo ya tiene 1000 productos.");
           duplicateNameWarning = await sameNameProductWarning(tx, args.householdId, catalog.name);
@@ -7922,9 +8488,14 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
-      await assertProductAccess(db, account, args.id);
+      const productBefore = await assertProductAccess(db, account, args.id);
       let photoKeys: Array<string | null> = [];
       await db.transaction(async (tx) => {
+        // M3 (1.0.61): hogar bloqueado y acceso revalidado dentro,
+        // en el orden único hogar -> producto.
+        if (productBefore.householdId != null) {
+          await lockHouseholdAndAssert(tx, account, productBefore.householdId);
+        }
         // B8: bloquear y leer las fotos de la fila bloqueada (una
         // foto subida a la vez no queda huérfana contando en cuota).
         const rows = await tx
@@ -7991,6 +8562,15 @@ export const Actions = {
         await assertActingMember(db, account, product.householdId as number, args.memberId);
       }
       await db.transaction(async (tx) => {
+        // M3 (1.0.61): hogar bloqueado y acceso/actor dentro.
+        if (product.householdId != null) {
+          await lockHouseholdAndAssert(
+            tx,
+            account,
+            product.householdId,
+            args.memberId,
+          );
+        }
         const locked = await tx
           .select()
           .from(schema.products)
@@ -8121,13 +8701,38 @@ export const Actions = {
       if (args.sentiment !== undefined) updateSet.sentiment = args.sentiment;
       if (args.comment !== undefined) updateSet.comment = args.comment;
       if (args.buyAgain !== undefined) updateSet.buyAgain = args.buyAgain == null ? null : args.buyAgain ? 1 : 0;
-      if (Object.keys(updateSet).length === 0) {
-        await db.insert(schema.productRatings).values(insertValues).onConflictDoNothing();
-      } else {
-        await db.insert(schema.productRatings).values(insertValues).onConflictDoUpdate({
-          target: [schema.productRatings.productId, schema.productRatings.memberId], set: updateSet,
-        });
-      }
+      // M3 (1.0.61): valoración en transacción con el hogar
+      // bloqueado y acceso/actor revalidados dentro; antes era
+      // una escritura suelta tras la comprobación previa.
+      const ratingHouseholdId = product.householdId;
+      await db.transaction(async (tx) => {
+        await lockHouseholdAndAssert(
+          tx,
+          account,
+          ratingHouseholdId,
+          args.memberId,
+        );
+        const stillThere = await tx
+          .select({ id: schema.products.id })
+          .from(schema.products)
+          .where(
+            and(
+              eq(schema.products.id, args.productId),
+              eq(schema.products.householdId, ratingHouseholdId),
+            ),
+          )
+          .limit(1);
+        if (stillThere.length === 0) {
+          throw new Error("El producto no existe.");
+        }
+        if (Object.keys(updateSet).length === 0) {
+          await tx.insert(schema.productRatings).values(insertValues).onConflictDoNothing();
+        } else {
+          await tx.insert(schema.productRatings).values(insertValues).onConflictDoUpdate({
+            target: [schema.productRatings.productId, schema.productRatings.memberId], set: updateSet,
+          });
+        }
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -8260,7 +8865,8 @@ export const Actions = {
           // cantidades. Búsqueda y escritura en transacción.
           let itemId: number | null = null;
           await db.transaction(async (tx) => {
-            await lockHousehold(tx, hid);
+            // M3 (1.0.61): acceso y solicitante revalidados dentro.
+            await lockHouseholdAndAssert(tx, account, hid, args.requestedBy);
             const pending = await tx
               .select()
               .from(schema.shoppingItems)
@@ -8457,15 +9063,27 @@ export const Actions = {
         .where(inArray(schema.shoppingItems.id, ids));
       if (itemRows.length === 0 || itemRows.some((r) => r.householdId == null))
         throw new Error("Ese producto ya no está en la lista.");
-      const householdIds = [...new Set(itemRows.map((r) => r.householdId as number))];
+      // M3 (1.0.61): hogares bloqueados en orden de id (antes en
+      // orden de llegada: dos borrados cruzados podían
+      // interbloquearse) y acceso revalidado dentro.
+      const householdIds = [
+        ...new Set(itemRows.map((r) => r.householdId as number)),
+      ].sort((a, b) => a - b);
       for (const hid of householdIds) {
         await assertHouseholdAccess(db, account, hid);
       }
       await db.transaction(async (tx) => {
-        for (const hid of householdIds) await lockHousehold(tx, hid);
+        for (const hid of householdIds) {
+          await lockHouseholdAndAssert(tx, account, hid);
+        }
         await tx
           .delete(schema.shoppingItems)
-          .where(inArray(schema.shoppingItems.id, ids));
+          .where(
+            and(
+              inArray(schema.shoppingItems.id, ids),
+              inArray(schema.shoppingItems.householdId, householdIds),
+            ),
+          );
       });
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -9170,6 +9788,12 @@ export const Actions = {
                   );
                 }
                 await assertHouseholdCap(tx, "recipes", recipeHouseholdId, 1000, "recetas");
+                // M3 (1.0.61): producto vinculado releído dentro.
+                await assertLinkedProductsUnchanged(
+                  tx,
+                  recipeHouseholdId,
+                  productUnits,
+                );
                 const rows = await tx
                   .insert(schema.recipes)
                   .values({
@@ -9375,8 +9999,15 @@ export const Actions = {
         await db.transaction(async (tx) => {
           // M4 (1.0.60): bloquear el hogar y revalidar el acceso
           // dentro; quien salió del grupo entre la comprobación
-          // previa y aquí ya no edita la receta. Orden de
-          // bloqueos hogar -> receta, como en el descuento.
+          // previa y aquí ya no edita la receta.
+          // M1 (1.0.61): orden de bloqueos único hogar -> comidas
+          // de la receta (por id) -> receta -> productos. Antes
+          // era hogar -> receta -> comidas y el descuento
+          // automático (comida -> receta) podía interbloquearse
+          // con guardar la receta reordenando alternativas: una
+          // de las dos operaciones se abortaba con 409. Bloqueando
+          // las comidas ANTES que la receta, quien descuenta
+          // termina (la receta está libre) y luego se guarda.
           if (recipe.householdId != null) {
             await lockHousehold(tx, recipe.householdId);
             await assertHouseholdAccess(
@@ -9384,6 +10015,21 @@ export const Actions = {
               account,
               recipe.householdId,
             );
+            // M3 (1.0.61): el producto vinculado leído antes de
+            // subir la foto se revalida dentro.
+            await assertLinkedProductsUnchanged(
+              tx,
+              recipe.householdId,
+              productUnits,
+            );
+          }
+          if (ingredients) {
+            await tx
+              .select({ id: schema.mealPlans.id })
+              .from(schema.mealPlans)
+              .where(eq(schema.mealPlans.recipeId, id))
+              .orderBy(schema.mealPlans.id)
+              .for("update");
           }
           // Bloquear la receta y leer sus ingredientes dentro: dos
           // ediciones a la vez no se pisan ni resucitan borrados.
@@ -9432,6 +10078,46 @@ export const Actions = {
           );
           for (const old of existing) {
             if (!keptIds.has(old.id)) {
+              // Decisión 2 (1.0.61): borrar un ingrediente entero
+              // borra las cantidades personales de todos para ese
+              // ingrediente; ya no en silencio. El cliente avisa
+              // antes de guardar y el servidor deja constancia en
+              // skipped con comida, miembro y cantidad de cada
+              // cantidad borrada (también la de quien edita: esta
+              // acción no trae miembro actor y nada desaparece sin
+              // decirlo).
+              const doomedPortions = await tx
+                .select()
+                .from(schema.memberPortions)
+                .where(
+                  eq(schema.memberPortions.recipeIngredientId, old.id),
+                )
+                .orderBy(schema.memberPortions.id);
+              if (doomedPortions.length > 0) {
+                const oldAlts = parseAlternatives(old.alternatives);
+                const memberRows = await tx
+                  .select({ id: schema.members.id, name: schema.members.name })
+                  .from(schema.members)
+                  .where(
+                    inArray(
+                      schema.members.id,
+                      [...new Set(doomedPortions.map((row) => row.memberId))],
+                    ),
+                  );
+                const nameById = new Map(
+                  memberRows.map((row) => [row.id, row.name]),
+                );
+                for (const portion of doomedPortions) {
+                  const optionName =
+                    oldAlts[portion.alternativeIndex]?.name ??
+                    old.ingredientName;
+                  const optionUnit =
+                    oldAlts[portion.alternativeIndex]?.unit ?? old.unit;
+                  skipped.push(
+                    `Al borrar el ingrediente «${old.ingredientName}» se ha borrado la cantidad personal de «${optionName}» de ${nameById.get(portion.memberId) ?? "un miembro"} (${portion.quantity} ${portion.unit ?? optionUnit}).`,
+                  );
+                }
+              }
               await tx.delete(schema.memberPortions).where(eq(schema.memberPortions.recipeIngredientId, old.id));
               await tx.delete(schema.recipeIngredients).where(eq(schema.recipeIngredients.id, old.id));
             }
@@ -9536,6 +10222,7 @@ export const Actions = {
               // si alguna opción sigue, se conserva; si el
               // ingrediente pasó a ser otra comida, no se
               // transfiere.
+              let zeroTransferred = false;
               if (
                 target == null &&
                 portion.quantity === 0 &&
@@ -9545,6 +10232,7 @@ export const Actions = {
                   portion.alternativeIndex,
                   newOptions.length - 1,
                 );
+                zeroTransferred = true;
               }
               const who = memberNameById.get(portion.memberId) ?? "Un miembro";
               if (target == null || !oldOption) {
@@ -9567,6 +10255,15 @@ export const Actions = {
                 continue;
               }
               occupied.add(occupiedKey);
+              if (zeroTransferred) {
+                // M2 (1.0.61): el 0 de la opción que desaparece se
+                // conserva en otra opción que sigue, pero avisando:
+                // quien no comía patata queda también sin comer
+                // ñoquis solo si lo ve en el aviso.
+                skipped.push(
+                  `La cantidad personal de «${oldOption.name}» de ${who} era 0 («no como de esto») y esa opción ya no está: el 0 se ha conservado en «${newOptions[target]?.name ?? resolved.name}». Si sí come de eso, ajusta su cantidad.`,
+                );
+              }
               const newOption = newOptions[target]!;
               const oldAltUnit = oldOption.unit;
               const newAltUnit = newOption.unit;
@@ -9643,15 +10340,13 @@ export const Actions = {
               );
               const current = overrides[String(ingredientId)];
               if (current == null) continue;
-              // Una comida ya descontada o «no se hizo» manda por
-              // su registro: su override no se reescribe.
-              if (
-                planRow.preparedAt != null ||
-                planRow.autoDeductedAt != null ||
-                planRow.notMadeAt != null
-              ) {
-                continue;
-              }
+              // M2 (1.0.61): la alternativa de una comida ya
+              // descontada o «no se hizo» también sigue a su
+              // comida al reordenar. Su registro guardado manda al
+              // devolver/re-descontar (no depende del índice),
+              // pero si luego se apunta un comensal nuevo, su
+              // parte se calcula hoy con la opción de esa comida:
+              // con el índice viejo calcularía la otra comida.
               const target = altMapping.get(current);
               if (target === current) continue;
               if (target == null) {
@@ -9695,28 +10390,52 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
       const recipe = await assertRecipeAccess(db, account, args.id);
-      await inTransaction(db, [
-        (tx) =>
-          tx
-            .delete(schema.memberPortions)
-            .where(eq(schema.memberPortions.recipeId, args.id)),
-        (tx) =>
-          tx
-            .delete(schema.recipeIngredients)
-            .where(eq(schema.recipeIngredients.recipeId, args.id)),
-        (tx) =>
-          tx
-            .update(schema.mealPlans)
-            .set({ recipeId: null })
-            .where(eq(schema.mealPlans.recipeId, args.id)),
-        (tx) =>
-          tx
-            .update(schema.mealProposals)
-            .set({ recipeId: null })
-            .where(eq(schema.mealProposals.recipeId, args.id)),
-        (tx) => tx.update(schema.chatMessages).set({ recipeId: null }).where(eq(schema.chatMessages.recipeId, args.id)),
-        (tx) => tx.delete(schema.recipes).where(eq(schema.recipes.id, args.id)),
-      ]);
+      // M3 + M1 (1.0.61): acceso revalidado dentro y orden de
+      // bloqueos único hogar -> comidas -> receta, para no
+      // interbloquearse con el descuento automático de una
+      // comida de esta receta.
+      await db.transaction(async (tx) => {
+        if (recipe.householdId != null) {
+          await lockHouseholdAndAssert(tx, account, recipe.householdId);
+        }
+        await tx
+          .select({ id: schema.mealPlans.id })
+          .from(schema.mealPlans)
+          .where(eq(schema.mealPlans.recipeId, args.id))
+          .orderBy(schema.mealPlans.id)
+          .for("update");
+        const lockedRecipe = await tx
+          .select({ id: schema.recipes.id, householdId: schema.recipes.householdId })
+          .from(schema.recipes)
+          .where(eq(schema.recipes.id, args.id))
+          .for("update")
+          .limit(1);
+        if (
+          lockedRecipe.length === 0 ||
+          lockedRecipe[0]?.householdId !== recipe.householdId
+        ) {
+          throw new Error("La receta no existe.");
+        }
+        await tx
+          .delete(schema.memberPortions)
+          .where(eq(schema.memberPortions.recipeId, args.id));
+        await tx
+          .delete(schema.recipeIngredients)
+          .where(eq(schema.recipeIngredients.recipeId, args.id));
+        await tx
+          .update(schema.mealPlans)
+          .set({ recipeId: null })
+          .where(eq(schema.mealPlans.recipeId, args.id));
+        await tx
+          .update(schema.mealProposals)
+          .set({ recipeId: null })
+          .where(eq(schema.mealProposals.recipeId, args.id));
+        await tx
+          .update(schema.chatMessages)
+          .set({ recipeId: null })
+          .where(eq(schema.chatMessages.recipeId, args.id));
+        await tx.delete(schema.recipes).where(eq(schema.recipes.id, args.id));
+      });
       await deleteBlobsIfUnreferenced(ctx, db, [recipe.photoBlobKey, recipe.thumbnailBlobKey]);
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -9979,6 +10698,27 @@ export const Actions = {
           fresh.alternatives !== ing.alternatives
         ) {
           throw new Error("La receta acaba de cambiar. Vuelve a intentarlo.");
+        }
+        // M3 (1.0.61): el producto al que se re-vincula se leyó
+        // antes de la transacción; si se renombró, cambió de
+        // unidad/envase o se borró entre medias, reintento en vez
+        // de guardar el vínculo con el nombre viejo.
+        if (matchedProduct) {
+          await assertLinkedProductsUnchanged(
+            tx,
+            recipe.householdId as number,
+            new Map([
+              [
+                matchedProduct.id,
+                {
+                  name: matchedProduct.name,
+                  unit: matchedProduct.unit,
+                  packageQuantity: matchedProduct.packageQuantity,
+                  packageUnit: matchedProduct.packageUnit,
+                },
+              ],
+            ]),
+          );
         }
         await tx
             .update(schema.recipeIngredients)
@@ -10384,6 +11124,9 @@ export const Actions = {
         let skippedDeduction: string[] = [];
         let movedDate = plan.date;
         await db.transaction(async (tx) => {
+          // M3 (1.0.61): hogar bloqueado y acceso dentro, orden
+          // único hogar -> comida -> productos.
+          await lockHouseholdAndAssert(tx, account, hid);
           const current = await lockMealPlan(tx, plan.id);
           if (current.householdId !== hid) throw new Error("La comida cambió de grupo. Vuelve a intentarlo.");
           // M12: autor/admin revalidado con la fila bloqueada.
@@ -10545,8 +11288,20 @@ export const Actions = {
           : undefined;
       let firstId: number | null = null;
       const seriesSkippedDeduction: string[] = [];
+      // B3 (1.0.61): al cambiar la franja de la serie, los días
+      // con estado no se recrean y se quedan en su franja de
+      // siempre; ya no en silencio, se dice qué días son.
+      const keptOldSlotDates = prepared
+        .filter((row) => row.mealSlot !== newSlot)
+        .map((row) => row.date)
+        .sort();
+      if (keptOldSlotDates.length > 0) {
+        seriesSkippedDeduction.push(
+          `Los días ya descontados o marcados «no se hizo» (${keptOldSlotDates.join(", ")}) se quedan en su franja de siempre; el cambio de franja solo vale para los demás días de la serie.`,
+        );
+      }
       await db.transaction(async (tx) => {
-        await lockHousehold(tx, hid);
+        await lockHouseholdAndAssert(tx, account, hid);
         const locked = await tx.select().from(schema.mealPlans).where(eq(schema.mealPlans.repeatGroupId, plan.repeatGroupId!)).orderBy(schema.mealPlans.id).for("update");
         // M4/M12: la serie bloqueada manda. Si una aparición se
         // movió, se desvinculó o cambió de estado entre la foto y
@@ -10761,6 +11516,7 @@ export const Actions = {
       let returned: DeductionEntry[] = [];
       let skipped: string[] = [];
       await db.transaction(async (tx) => {
+        await lockHouseholdAndAssert(tx, account, planHid);
         const current = await lockMealPlan(tx, args.id);
         if (current.householdId !== planHid) throw new Error("La comida cambió de grupo. Vuelve a intentarlo.");
         const myNow = await myMemberIn(tx as unknown as Db, account, planHid);
@@ -10839,6 +11595,7 @@ export const Actions = {
       let returned: DeductionEntry[] = [];
       let skipped: string[] = [];
       await db.transaction(async (tx) => {
+        await lockHouseholdAndAssert(tx, account, hid);
         const locked = await tx.select().from(schema.mealPlans).where(eq(schema.mealPlans.repeatGroupId, args.repeatGroupId)).orderBy(schema.mealPlans.id).for("update");
         if (locked.length !== plans.length) throw new Error("La serie acaba de cambiar. Vuelve a intentarlo.");
         const myNow = await myMemberIn(tx as unknown as Db, account, hid);
@@ -10900,6 +11657,9 @@ export const Actions = {
       await assertHouseholdAccess(db, account, planRow.householdId);
       let overrides: Record<string, number> = {};
       await db.transaction(async (tx) => {
+        // M3 (1.0.61): hogar bloqueado y acceso revalidado dentro,
+        // en el orden único hogar -> comida -> receta.
+        await lockHouseholdAndAssert(tx, account, planRow.householdId as number);
         const current = await lockMealPlan(tx, args.mealPlanId);
         if (current.householdId !== planRow.householdId) throw new Error("La comida cambió de grupo. Vuelve a intentarlo.");
         if (current.notMadeAt != null) {
@@ -10981,16 +11741,15 @@ export const Actions = {
       let result: { deducted: DeductionEntry[]; returned: DeductionEntry[]; skipped: string[]; shortfall: DeductionEntry[] } = { deducted: [], returned: [], skipped: [], shortfall: [] };
       const planHouseholdId2 = planRow2.householdId;
       await db.transaction(async (tx) => {
-        await lockHousehold(tx, planHouseholdId2);
-        const current = await lockMealPlan(tx, args.mealPlanId);
-        if (current.householdId !== planRow2.householdId) throw new Error("La comida cambió de grupo. Vuelve a intentarlo.");
-        // M4: revalidar dentro que sigue siendo miembro activo.
-        await assertActingMember(
-          tx as unknown as Db,
+        // M3 (1.0.61): acceso y actor revalidados dentro.
+        await lockHouseholdAndAssert(
+          tx,
           account,
           planHouseholdId2,
           args.memberId,
         );
+        const current = await lockMealPlan(tx, args.mealPlanId);
+        if (current.householdId !== planRow2.householdId) throw new Error("La comida cambió de grupo. Vuelve a intentarlo.");
         const oldRows = await tx.select().from(schema.mealParticipants).where(eq(schema.mealParticipants.mealPlanId, current.id));
         const oldIds = oldRows.map((r) => r.memberId);
         const wasJoined = oldIds.includes(args.memberId);
@@ -11038,6 +11797,9 @@ export const Actions = {
       let outcome: { deducted: DeductionEntry[]; skipped: string[]; shortfall: DeductionEntry[] } = { deducted: [], skipped: [], shortfall: [] };
       let preparedByMember = new Map<number, DeductionEntry[]>();
       await db.transaction(async (tx) => {
+        // M3 (1.0.61): hogar bloqueado y acceso/actor dentro, en
+        // el orden único hogar -> comida -> receta -> productos.
+        await lockHouseholdAndAssert(tx, account, plan.householdId as number, args.memberId);
         const current = await lockMealPlan(tx, args.mealPlanId);
         if (current.householdId !== plan.householdId) throw new Error("La comida cambió de grupo. Vuelve a intentarlo.");
         if (current.preparedAt != null) throw new Error("Esta comida ya se marcó como preparada y su consumo ya se descontó.");
@@ -11157,6 +11919,8 @@ export const Actions = {
       if (args.memberId != null) await assertActingMember(db, account, plan.householdId, args.memberId);
       const result: { deducted: DeductionEntry[]; returned: DeductionEntry[]; skipped: string[]; shortfall: DeductionEntry[] } = { deducted: [], returned: [], skipped: [], shortfall: [] };
       await db.transaction(async (tx) => {
+        // M3 (1.0.61): hogar bloqueado y acceso/actor dentro.
+        await lockHouseholdAndAssert(tx, account, plan.householdId as number, args.memberId);
         const current = await lockMealPlan(tx, args.mealPlanId);
         if (current.householdId !== plan.householdId) throw new Error("La comida cambió de grupo. Vuelve a intentarlo.");
         if (current.preparedAt != null) throw new Error("Esta comida ya se preparó a mano y su consumo ya se descontó.");
@@ -11269,7 +12033,24 @@ export const Actions = {
       }
       let inserted: { id: number } | undefined;
       await db.transaction(async (tx) => {
-        await lockHousehold(tx, proposalHouseholdId);
+        // M3 (1.0.61): acceso y autor revalidados dentro; la
+        // receta, si viene, sigue siendo de este grupo.
+        await lockHouseholdAndAssert(
+          tx,
+          account,
+          proposalHouseholdId,
+          args.proposedBy,
+        );
+        if (args.recipeId != null) {
+          const recipeNow = await tx
+            .select({ householdId: schema.recipes.householdId })
+            .from(schema.recipes)
+            .where(eq(schema.recipes.id, args.recipeId))
+            .limit(1);
+          if (recipeNow[0]?.householdId !== proposalHouseholdId) {
+            throw new Error("La receta no pertenece a ese grupo.");
+          }
+        }
         const countRows = await tx.select({ count: sql<number>`count(*)`.mapWith(Number) }).from(schema.mealProposals).where(and(eq(schema.mealProposals.householdId, proposalHouseholdId), isNull(schema.mealProposals.resolvedAt)));
         if ((countRows[0]?.count ?? 0) >= 500) throw new Error("Este grupo ya tiene demasiadas propuestas abiertas.");
         const rows = await tx.insert(schema.mealProposals).values({
@@ -11373,6 +12154,13 @@ export const Actions = {
       await assertActingMember(db, account, propRow2.householdId, args.memberId);
       let expired = false;
       await db.transaction(async (tx) => {
+        // M3 (1.0.61): hogar bloqueado y acceso/votante dentro.
+        await lockHouseholdAndAssert(
+          tx,
+          account,
+          propRow2.householdId as number,
+          args.memberId,
+        );
         const lockedRows = await tx.select().from(schema.mealProposals).where(eq(schema.mealProposals.id, args.proposalId)).for("update").limit(1);
         const current = lockedRows[0];
         if (!current) throw new Error("La propuesta no existe.");
@@ -11422,17 +12210,43 @@ export const Actions = {
       if (!propRow || propRow.householdId == null) throw new Error("La propuesta no existe.");
       await assertHouseholdAccess(db, account, propRow.householdId);
       await assertActingMember(db, account, propRow.householdId, args.memberId);
-      const commentCount = await db.select({ count: sql<number>`count(*)`.mapWith(Number) }).from(schema.proposalComments).where(eq(schema.proposalComments.proposalId, args.proposalId));
-      if ((commentCount[0]?.count ?? 0) >= 1000) throw new Error("Esta propuesta ya tiene demasiados comentarios.");
-      const rows = await db
-        .insert(schema.proposalComments)
-        .values({
-          proposalId: args.proposalId,
-          memberId: args.memberId,
-          text: args.text,
-        })
-        .returning({ id: schema.proposalComments.id });
-      const inserted = rows[0];
+      // M3 (1.0.61): comentario en transacción con el hogar
+      // bloqueado, acceso/autor revalidados y tope dentro (antes
+      // el tope y la escritura iban sueltos tras la comprobación).
+      const commentHouseholdId = propRow.householdId;
+      let inserted: { id: number } | undefined;
+      await db.transaction(async (tx) => {
+        await lockHouseholdAndAssert(
+          tx,
+          account,
+          commentHouseholdId,
+          args.memberId,
+        );
+        const stillThere = await tx
+          .select({ id: schema.mealProposals.id })
+          .from(schema.mealProposals)
+          .where(
+            and(
+              eq(schema.mealProposals.id, args.proposalId),
+              eq(schema.mealProposals.householdId, commentHouseholdId),
+            ),
+          )
+          .limit(1);
+        if (stillThere.length === 0) {
+          throw new Error("La propuesta no existe.");
+        }
+        const commentCount = await tx.select({ count: sql<number>`count(*)`.mapWith(Number) }).from(schema.proposalComments).where(eq(schema.proposalComments.proposalId, args.proposalId));
+        if ((commentCount[0]?.count ?? 0) >= 1000) throw new Error("Esta propuesta ya tiene demasiados comentarios.");
+        const rows = await tx
+          .insert(schema.proposalComments)
+          .values({
+            proposalId: args.proposalId,
+            memberId: args.memberId,
+            text: args.text,
+          })
+          .returning({ id: schema.proposalComments.id });
+        inserted = rows[0];
+      });
       if (!inserted) throw new Error("No se pudo guardar el comentario.");
       ctx.invalidateQueries();
       return { id: inserted.id };
