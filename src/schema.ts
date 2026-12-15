@@ -236,6 +236,7 @@ export const categories = pgTable(
       t.name,
       t.section,
     ),
+    check("categories_section_known", sql`${t.section} IN ('food', 'home')`),
   ],
 );
 
@@ -297,6 +298,11 @@ export const products = pgTable(
     check(
       "products_low_threshold_range",
       sql`${t.lowThreshold} >= 1 AND ${t.lowThreshold} <= 100`,
+    ),
+    check("products_section_known", sql`${t.section} IN ('food', 'home')`),
+    check(
+      "products_low_stock_mode_known",
+      sql`${t.lowStockMode} IN ('percent', 'amount')`,
     ),
   ],
 );
@@ -361,6 +367,14 @@ export const accountProducts = pgTable(
       "account_products_package_quantity_positive",
       sql`${t.packageQuantity} > 0`,
     ),
+    check(
+      "account_products_section_known",
+      sql`${t.section} IN ('food', 'home')`,
+    ),
+    check(
+      "account_products_low_stock_mode_known",
+      sql`${t.lowStockMode} IN ('percent', 'amount')`,
+    ),
   ],
 );
 
@@ -385,6 +399,10 @@ export const productRatings = pgTable(
     uniqueIndex("product_ratings_product_member_unique").on(
       t.productId,
       t.memberId,
+    ),
+    check(
+      "product_ratings_sentiment_known",
+      sql`${t.sentiment} IS NULL OR ${t.sentiment} IN ('positive', 'negative')`,
     ),
   ],
 );
@@ -457,6 +475,10 @@ export const stockMovements = pgTable(
   (t) => [
     index("stock_movements_household_idx").on(t.householdId),
     index("stock_movements_product_idx").on(t.productId),
+    check(
+      "stock_movements_reason_known",
+      sql`${t.reason} IN ('initial', 'purchase', 'consumption', 'manual')`,
+    ),
   ],
 );
 
@@ -476,8 +498,8 @@ export const recipes = pgTable(
     videoUrl: text("video_url"),
     notes: text("notes"),
     photoBlobKey: text("photo_blob_key"),
-    // Miniatura ligera de la foto (1.0.58, decisión 13); NULL en
-    // fotos viejas.
+    // Miniatura ligera de la foto (1.0.58, decisión 13); el
+    // servidor la genera también para las fotos viejas (1.0.60).
     thumbnailBlobKey: text("thumbnail_blob_key"),
     createdBy: integer("created_by").references(() => members.id),
     createdAt: tsNotNull("created_at"),
@@ -487,6 +509,10 @@ export const recipes = pgTable(
     index("recipes_thumbnail_missing_idx")
       .on(t.photoBlobKey)
       .where(sql`${t.photoBlobKey} IS NOT NULL AND ${t.thumbnailBlobKey} IS NULL`),
+    check(
+      "recipes_difficulty_known",
+      sql`${t.difficulty} IS NULL OR ${t.difficulty} IN ('fácil', 'media', 'difícil')`,
+    ),
   ],
 );
 
@@ -592,8 +618,9 @@ export const mealPlans = pgTable(
     dishName: text("dish_name").notNull(),
     note: text("note"),
     photoBlobKey: text("photo_blob_key"),
-    // Miniatura ligera de la foto (1.0.58, decisión 13); NULL en
-    // fotos viejas. Las apariciones de una serie comparten clave,
+    // Miniatura ligera de la foto (1.0.58, decisión 13); el
+    // servidor la genera también para las viejas. Las apariciones
+    // de una serie comparten clave,
     // como la foto.
     thumbnailBlobKey: text("thumbnail_blob_key"),
     externalUrl: text("external_url"),
@@ -631,6 +658,12 @@ export const mealPlans = pgTable(
   (t) => [
     index("meal_plans_household_idx").on(t.householdId),
     index("meal_plans_repeat_group_idx").on(t.repeatGroupId),
+    // M1 (1.0.61): editar/borrar la receta bloquea sus comidas.
+    index("meal_plans_recipe_idx").on(t.recipeId),
+    check(
+      "meal_plans_meal_slot_known",
+      sql`${t.mealSlot} IN ('desayuno', 'media_mañana', 'almuerzo', 'merienda', 'cena', 'comida_extra')`,
+    ),
     index("meal_plans_thumbnail_missing_idx")
       .on(t.photoBlobKey)
       .where(sql`${t.photoBlobKey} IS NOT NULL AND ${t.thumbnailBlobKey} IS NULL`),
@@ -709,6 +742,14 @@ export const mealProposals = pgTable(
     check(
       "meal_proposals_resolve_failures_nonnegative",
       sql`${t.resolveFailures} >= 0`,
+    ),
+    check(
+      "meal_proposals_meal_slot_known",
+      sql`${t.mealSlot} IN ('desayuno', 'media_mañana', 'almuerzo', 'merienda', 'cena', 'comida_extra')`,
+    ),
+    check(
+      "meal_proposals_outcome_known",
+      sql`${t.outcome} IS NULL OR ${t.outcome} IN ('planned', 'not_chosen')`,
     ),
   ],
 );
@@ -880,5 +921,11 @@ export const thumbnailAttempts = pgTable(
     nextAttemptAt: ts("next_attempt_at").notNull(),
     updatedAt: tsNotNull("updated_at"),
   },
-  (t) => [index("thumbnail_attempts_next_idx").on(t.nextAttemptAt)],
+  (t) => [
+    index("thumbnail_attempts_next_idx").on(t.nextAttemptAt),
+    check(
+      "thumbnail_attempts_outcome_known",
+      sql`${t.outcome} IN ('small', 'too-large', 'unreadable', 'missing', 'quota', 'gone', 'error')`,
+    ),
+  ],
 );

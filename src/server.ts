@@ -17,7 +17,7 @@
 // cambios.
 //
 // Otros endpoints:
-//   GET  /health      → { ok, actions, ai, email, db }
+//   GET  /health      → { ok, version, actions, codeFingerprint, imageEncoder, ai, email, db }
 //   GET  /blobs/<clave> → la foto guardada (content-type original)
 //   GET  /join?code=XXXX → página sencilla con el código de invitación
 //   GET  /            → información del servidor
@@ -34,13 +34,14 @@ import { and, lt, or, sql } from "drizzle-orm";
 import { isAction } from "@hatch/space-sdk";
 import { Actions } from "./actions";
 import { createBlobStore, storageConfigFromEnv } from "./blobs";
+import { codeFingerprint } from "./code-fingerprint";
 import { createCtx } from "./ctx";
 import { createAppDb, runMigrations } from "./db";
 import { isEmailConfigured } from "./email";
 import * as schema from "./schema";
 import {
   backfillMissingThumbnails,
-  thumbnailEncoderAvailable,
+  thumbnailEncoderKind,
 } from "./thumbnails";
 
 // Versión real del servidor, desde package.json (antes estaba congelada
@@ -57,6 +58,10 @@ const VERSION: string = (() => {
     return "1.0.0";
   }
 })();
+// Decisión 6 (1.0.61): huella corta del código desplegado, en
+// /health y en GET / (ver src/code-fingerprint.ts: misma receta
+// que scripts/check-server-publish.mjs).
+const CODE_FINGERPRINT = codeFingerprint();
 const MAX_BODY_BYTES = 20 * 1024 * 1024;
 const ACTION_NAMES = Object.keys(Actions);
 
@@ -219,11 +224,21 @@ console.log(
 );
 console.log(`[home-stuff] URL pública: ${PUBLIC_URL}`);
 console.log(`[home-stuff] acciones: ${ACTION_NAMES.length}`);
-// Decisión 2 (1.0.60): que conste en los registros del despliegue
-// si el generador de miniaturas de fotos viejas/perfil está.
+// Decisión 2 (1.0.60) + decisión 5 (1.0.61): que conste en los
+// registros del despliegue si el generador de miniaturas de fotos
+// viejas/perfil está, y con qué codificador (Bun o la alternativa
+// gratuita). También va en /health (`imageEncoder`).
+const IMAGE_ENCODER = await thumbnailEncoderKind();
 console.log(
-  `[home-stuff] miniaturas de fotos viejas: ${thumbnailEncoderAvailable() ? "generador disponible (Bun.Image)" : "SIN generador en este runtime: se enseñará la foto grande"}`,
+  `[home-stuff] miniaturas de fotos viejas: ${
+    IMAGE_ENCODER === "bun"
+      ? "generador disponible (Bun.Image)"
+      : IMAGE_ENCODER === "sharp"
+        ? "generador disponible (alternativa gratuita sharp; este runtime no trae Bun.Image)"
+        : "SIN generador en este runtime: se enseñará la foto grande"
+  }`,
 );
+console.log(`[home-stuff] huella del código: ${CODE_FINGERPRINT}`);
 console.log(`[home-stuff] IA: desactivada en v1`);
 console.log(
   `[home-stuff] email de recuperación: ${isEmailConfigured() ? "Resend configurado" : "SIN CONFIGURAR (el código no llegará por email)"}`,
@@ -500,6 +515,8 @@ const server = Bun.serve({
             service: "home-stuff-server",
             version: VERSION,
             actions: ACTION_NAMES.length,
+            codeFingerprint: CODE_FINGERPRINT,
+            imageEncoder: IMAGE_ENCODER,
             ai: false,
             email: isEmailConfigured(),
             db: dbOk ? "postgres" : "error",
@@ -550,6 +567,7 @@ const server = Bun.serve({
             service: "home-stuff-server",
             version: VERSION,
             actions: ACTION_NAMES.length,
+            codeFingerprint: CODE_FINGERPRINT,
             health: "/health",
             actionsEndpoint: "/actions",
             invite: "/join?code=XXXX",

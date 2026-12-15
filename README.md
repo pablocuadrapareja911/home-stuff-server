@@ -12,7 +12,7 @@ Es la misma lógica del artefacto de Muse "Home Stuff": las 43 acciones de
 APK apuntan a este servidor con `POST /actions` y los datos se comparten
 entre todos los teléfonos y la web.
 
-## Publicación mecánica (decisiones 8 y 9 de Pablo, 1.0.60)
+## Publicación mecánica (decisiones 8 y 9 de Pablo, 1.0.60; 4, 6 y 7 en la 1.0.61)
 
 Este servidor se publica **antes que la app**, por PR con las
 **carpetas enteras desde el diff completo** (`src/`, `drizzle/`,
@@ -22,14 +22,38 @@ nunca con una lista de archivos hecha a mano: así faltó
 hasta un segundo PR. El workflow `.github/workflows/check-server.yml`
 comprueba en cada PR, antes de fusionar, que el árbol está completo
 (`scripts/check-server-publish.mjs`: imports relativos de `src/`
-resuelven, journal de migraciones y `.sql` se corresponden, fuentes
-`COPY` del `Dockerfile` presentes), que compila (`tsc --noEmit`,
-`bun build src/server.ts`) y que la imagen de Render construye
-(`docker build`). PR en rojo no se fusiona; no empujar directo a
-`main` sin PR. Tras el despliegue, antes de publicar la app, la
-puerta `/health` del repo de la app exige la versión y el número de
-acciones exactos de este servidor (`node scripts/check-health.mjs`
-en `home-stuff-apk`).
+resuelven —también `require()` e `import()` con plantilla fija—,
+journal de migraciones y `.sql` se corresponden, fuentes `COPY`
+del `Dockerfile` presentes, `bun.lock` no vacío, archivos de
+publicación que no se pueden olvidar —`render.yaml` con su
+`healthCheckPath`, el propio workflow, este chequeo— y la
+estructura del workflow: disparadores PR + push a `main` sin
+filtro de rutas, sin `continue-on-error`, permisos de solo
+lectura), que compila (`tsc --noEmit`, `bun build src/server.ts`)
+y que la imagen de Render construye (`docker build`). PR en rojo
+no se fusiona; no empujar directo a `main` sin PR.
+
+**Activación (decisión 4 de la 1.0.61):** al publicar el servidor
+de esa versión, ver el primer PR con el chequeo `check` en verde
+entero (primera vez que install/docker corren en GitHub) y activar
+la protección de la rama `main` de este repo: PR obligatorio y
+chequeo `check` como obligatorio, sin push directo. Tras el
+despliegue, antes de publicar la app: log de Render con
+«miniaturas de fotos viejas: generador disponible (Bun.Image)»
+(o «alternativa gratuita sharp» si el runtime no trajera
+Bun.Image, decisión 5; también consta en `/health` como
+`imageEncoder`) y
+puerta `/health` del repo de la app en verde
+(`node scripts/check-health.mjs` en `home-stuff-apk`), que exige
+versión, número de acciones y **huella del código**
+(`codeFingerprint`, decisión 6: resumen de todo lo que entra en la
+imagen —`src/`, `drizzle/`, `vendor/`, `package.json`, `bun.lock`,
+`tsconfig.json`—; caza también olvidar la *modificación* de un
+archivo que ya existía, que compila igual y diría la versión
+nueva). La receta de la huella es única:
+`computeServerFingerprint()` en `scripts/check-server-publish.mjs`
+y su copia TS en `src/code-fingerprint.ts`, comparadas por la
+suite de la app sobre el árbol real.
 
 > Las cifras y listas de más abajo son históricas (época de las 44
 > acciones): no usarlas como lista de archivos a subir ni como
