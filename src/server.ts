@@ -117,7 +117,7 @@ function json(body: unknown, status = 200, req?: Request): Response {
   // respuestas pequeñas no compensa) y solo si el cliente anuncia
   // gzip en Accept-Encoding (navegadores y WebView lo hacen siempre).
   const acceptEncoding = req?.headers.get("accept-encoding") ?? "";
-  if (text.length > 1024 && /\bgzip\b/.test(acceptEncoding)) {
+  if (text.length > 8192 && /\bgzip\b/.test(acceptEncoding)) {
     headers["Content-Encoding"] = "gzip";
     headers["Vary"] = headers["Vary"]
       ? `${headers["Vary"]}, Accept-Encoding`
@@ -287,11 +287,27 @@ async function handleActions(req: Request, ip: string | null): Promise<Response>
   }
   let body: unknown;
   try {
-    const text = await req.text();
-    if (text.length > MAX_BODY_BYTES) {
-      return json({ error: "La petición es demasiado grande." }, 413, req);
+    // Leer contando bytes y cortar al pasar el límite: un cuerpo
+    // enorme sin Content-Length no se carga entero en memoria.
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    const reader = req.body?.getReader();
+    if (reader) {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > MAX_BODY_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          return json({ error: "La petición es demasiado grande." }, 413, req);
+        }
+        chunks.push(value);
+      }
     }
-    body = JSON.parse(text);
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    body = JSON.parse(new TextDecoder().decode(bytes));
   } catch {
     return json({ error: "Cuerpo JSON no válido." }, 400, req);
   }
@@ -353,6 +369,14 @@ async function handleActions(req: Request, ip: string | null): Promise<Response>
     const code = (err as { code?: unknown })?.code;
     const causeCode = (err as { cause?: { code?: unknown } })?.cause?.code;
     const dbCode = typeof code === "string" ? code : typeof causeCode === "string" ? causeCode : "";
+    if (["40P01", "40001"].includes(dbCode)) {
+      console.error(`[actions:${actionName}] conflicto de concurrencia (${dbCode})`);
+      return json(
+        { error: "Otro cambio se ha cruzado con este. Inténtalo de nuevo." },
+        409,
+        req,
+      );
+    }
     if (
       ["23505", "23503", "23514", "22P02", "22001", "57014"].includes(dbCode) ||
       message.startsWith("Failed query:") ||
@@ -370,6 +394,11 @@ async function handleActions(req: Request, ip: string | null): Promise<Response>
       );
     }
     console.error(`[actions:${actionName}] ${message}`);
+    // Un error que no es de dominio (sin mensaje pensado para el
+    // usuario) no se enseña tal cual: 500 genérico.
+    if (/postgres|drizzle|sql|ECONN|ETIMEDOUT|fetch failed|undefined is not|cannot read/i.test(message)) {
+      return json({ error: "Error interno del servidor. Inténtalo de nuevo." }, 500, req);
+    }
     return json({ error: message }, 400, req);
   }
   const resParsed = def.response.safeParse(result);
@@ -425,6 +454,9 @@ const server = Bun.serve({
           headers: { ...securityHeaders(), ...corsHeaders(req) },
         });
       } else if (url.pathname === "/health" && req.method === "GET") {
+        if (globalIpExceeded(clientIp(req, server))) {
+          res = json({ error: "Demasiadas peticiones desde esta conexión. Espera un minuto." }, 429, req);
+        } else {
         let dbOk = false;
         try {
           await db.execute(sql`SELECT 1`);
@@ -446,6 +478,7 @@ const server = Bun.serve({
           dbOk ? 200 : 500,
           req,
         );
+        }
       } else if (url.pathname === "/actions" && req.method === "POST") {
         const ip = clientIp(req, server);
         if (globalIpExceeded(ip)) {

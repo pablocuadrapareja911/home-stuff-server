@@ -143,6 +143,9 @@ export const idempotencyKeys = pgTable(
     // 1.0.56: huella de los argumentos; la misma clave con datos
     // distintos ya no devuelve el resultado viejo en silencio.
     fingerprint: text("fingerprint"),
+    // 1.0.57 (N-M6): testigo de quién reclamó la clave; solo ese
+    // intento puede cerrarla o borrarla.
+    ownerToken: text("owner_token"),
     result: text("result"),
     createdAt: tsNotNull("created_at"),
   },
@@ -179,6 +182,11 @@ export const members = pgTable(
     name: text("name").notNull(),
     color: text("color").notNull().default("#1e6b4f"),
     role: text("role").notNull().default("member").$type<"admin" | "member">(),
+    // 1.0.57 (decisión 14): perfil de alguien que salió o fue borrado
+    // pero cuyas filas del grupo (lista, historial, chat) se
+    // conservan con su nombre. No cuenta como miembro ni da acceso
+    // (accountId se anula al pasar a antiguo).
+    former: integer("former").notNull().default(0),
     preferences: text("preferences"),
     notes: text("notes"),
     createdAt: tsNotNull("created_at"),
@@ -468,15 +476,17 @@ export const memberPortions = pgTable(
       .notNull()
       .references(() => members.id),
     quantity: doublePrecision("quantity").notNull(),
+    alternativeIndex: integer("alternative_index"),
   },
   (t) => [
     index("member_portions_recipe_idx").on(t.recipeId),
     // Una cantidad personal por miembro e ingrediente (C-M5): sin el
     // único, un doble toque creaba dos filas y la cantidad efectiva
     // era indeterminada.
-    uniqueIndex("member_portions_ingredient_member_unique").on(
+    uniqueIndex("member_portions_ingredient_member_alt_unique").on(
       t.recipeIngredientId,
       t.memberId,
+      t.alternativeIndex,
     ),
   ],
 );
@@ -698,11 +708,39 @@ export const photoBlobs = pgTable(
   "photo_blobs",
   {
     key: text("key").primaryKey(),
-    accountId: integer("account_id")
-      .notNull()
-      .references(() => accounts.id),
+    // Nulo en fotos viejas referenciadas cuyo dueño no consta
+    // (backfill de la 0017): cuentan para la limpieza y se miden
+    // al subir fotos nuevas.
+    accountId: integer("account_id").references(() => accounts.id),
     sizeBytes: bigint("size_bytes", { mode: "number" }).notNull(),
     createdAt: tsNotNull("created_at"),
   },
   (t) => [index("photo_blobs_account_idx").on(t.accountId)],
+);
+
+// 1.0.57 (decisión 16): copias de hogar de una ficha del catálogo.
+// Una ficha puede vivir en varios hogares (la original y las añadidas
+// desde el catálogo); corregir cualquiera actualiza la ficha de su
+// cuenta. Sin FK a products: la ficha sobrevive al borrado del
+// producto, como sourceProductId.
+export const accountProductSources = pgTable(
+  "account_product_sources",
+  {
+    id: serial("id").primaryKey(),
+    accountId: integer("account_id")
+      .notNull()
+      .references(() => accounts.id),
+    accountProductId: integer("account_product_id")
+      .notNull()
+      .references(() => accountProducts.id),
+    productId: integer("product_id").notNull(),
+    createdAt: tsNotNull("created_at"),
+  },
+  (t) => [
+    uniqueIndex("account_product_sources_account_product_unique").on(
+      t.accountId,
+      t.productId,
+    ),
+    index("account_product_sources_catalog_idx").on(t.accountProductId),
+  ],
 );

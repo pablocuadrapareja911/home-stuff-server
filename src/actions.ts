@@ -1,5 +1,6 @@
 // Acciones de Home Stuff. El inventario es la fuente central: comprar suma,
-// cocinar resta (con confirmación), y todo movimiento queda registrado.
+// cocinar resta (al preparar o solo al pasar el día, con «no se hizo»
+// para devolverlo), y todo movimiento queda registrado.
 // La IA solo analiza y extrae datos para revisar; nunca modifica el
 // inventario por su cuenta.
 //
@@ -369,6 +370,9 @@ const shoppingItemOut = z.object({
   // «Ver en qué receta se usa» de la lista. Filas viejas: null.
   origin: z.string().nullable(),
   requestedBy: z.number(),
+  // Nombre de quien lo pidió, también si ya salió del grupo
+  // (decisión 14: la lista se conserva con su nombre).
+  requestedByName: z.string().nullable(),
   isNewProduct: z.boolean(),
   createdAt: z.string(),
 });
@@ -381,6 +385,7 @@ const purchaseOut = z.object({
   unit: z.string(),
   price: z.number().nullable(),
   boughtBy: z.number(),
+  boughtByName: z.string().nullable(),
   purchasedAt: z.string(),
 });
 
@@ -396,7 +401,9 @@ const movementOut = z.object({
 
 const recipeAlternativeSchema = z.object({
   name: z.string().trim().min(1).max(200),
-  quantity: z.number().positive().max(1_000_000),
+  // 0 = sin cantidad registrada (decisión 5): se guarda y se enseña
+  // para ajustar, no se rechaza ni desaparece.
+  quantity: z.number().min(0).max(1_000_000),
   unit: unitField,
   note: z.string().trim().min(1).max(300).nullable().optional(),
 });
@@ -406,7 +413,7 @@ type RecipeAlternative = z.infer<typeof recipeAlternativeSchema>;
 const recipeIngredientInputBase = z.object({
   productId: z.number().int().positive().nullable().optional(),
   name: z.string().trim().min(1).max(200),
-  quantity: z.number().positive().max(1_000_000),
+  quantity: z.number().min(0).max(1_000_000),
   unit: unitField,
   alternatives: z.array(recipeAlternativeSchema).max(12).optional(),
   selectedAlternative: z.number().int().min(0).max(11).optional(),
@@ -447,6 +454,7 @@ const portionOut = z.object({
   recipeIngredientId: z.number(),
   memberId: z.number(),
   quantity: z.number(),
+  alternativeIndex: z.number().nullable().optional(),
 });
 
 const mealPlanOut = z.object({
@@ -518,6 +526,7 @@ const proposalOut = z.object({
   recipeId: z.number().nullable(),
   dishName: z.string(),
   proposedBy: z.number(),
+  proposedByName: z.string().nullable(),
   voterIds: z.array(z.number()),
   // Votos sí/no (v1.0.52): voterIds son los síes (como siempre) y
   // noVoterIds los noes; myVote es el voto del miembro activo no se
@@ -537,6 +546,7 @@ const proposalOut = z.object({
 const activityOut = z.object({
   id: z.number(),
   memberId: z.number().nullable(),
+  memberName: z.string().nullable(),
   type: z.string(),
   description: z.string(),
   createdAt: z.string(),
@@ -612,7 +622,14 @@ function parseAlternatives(raw: string | null): RecipeAlternative[] {
   const out: RecipeAlternative[] = [];
   for (const v of parsed) {
     const r = recipeAlternativeSchema.safeParse(v);
-    if (r.success) out.push(r.data);
+    // N-B1: una alternativa vieja que ya no valida conserva su sitio
+    // con un marcador visible; descartarla desplazaba los índices y
+    // la elegida pasaba a ser otra en silencio.
+    out.push(
+      r.success
+        ? r.data
+        : { name: "(opción antigua no válida)", quantity: 1, unit: "unidades" },
+    );
   }
   return out;
 }
@@ -759,6 +776,7 @@ function resolveIngredientInput(
     unit: string;
     packageQuantity: number;
     packageUnit?: string | null;
+    name?: string;
   } | null,
 ): {
   productId: number | null;
@@ -809,8 +827,33 @@ function resolveIngredientInput(
     return { quantity: converted, unit: product.unit };
   };
   const alts = i.alternatives ?? [];
+  // N-M14: vincular a mano un producto de otro nombre sin
+  // alternativas hacía que se descontara/comprara ese otro producto
+  // en silencio (ingrediente «Leche» vinculado al AOVE). Se rechaza
+  // si los nombres no coinciden ni uno contiene al otro («Leche»
+  // frente a «Leche entera» sí vale; la salsa yogur frente al yogur
+  // griego light, no).
+  if (alts.length === 0 && product?.name) {
+    const ingKey = normalizeProductName(i.name);
+    const prodKey = normalizeProductName(product.name);
+    if (ingKey && prodKey && ingKey !== prodKey && !ingKey.includes(prodKey) && !prodKey.includes(ingKey)) {
+      throw new Error(
+        `El ingrediente «${i.name}» está vinculado al producto «${product.name}», que es otro producto. Vincula el producto de ese nombre o cambia el nombre del ingrediente.`,
+      );
+    }
+  }
+  const capConverted = (quantity: number, unit: string) => {
+    // N-M14: el tope se comprueba tras convertir (1.000.000 kg no
+    // puede guardarse como 1.000.000.000 g).
+    if (!Number.isFinite(quantity) || quantity > 1_000_000) {
+      throw new Error(
+        `La cantidad del ingrediente «${i.name}» es demasiado grande (${quantity} ${unit}). Revisa la cantidad y la unidad.`,
+      );
+    }
+  };
   if (alts.length === 0) {
     const forced = forceUnit(i.quantity, i.unit);
+    capConverted(forced.quantity, forced.unit);
     return {
       productId: i.productId ?? null,
       name: i.name,
@@ -826,6 +869,7 @@ function resolveIngredientInput(
   const chosen = alts[idx];
   if (!chosen) throw new Error("La alternativa elegida no existe.");
   const forced = forceUnit(chosen.quantity, chosen.unit);
+  capConverted(forced.quantity, forced.unit);
   return {
     productId: i.productId ?? null,
     name: chosen.name,
@@ -1391,7 +1435,9 @@ async function accessibleHouseholdIds(
   const mem = await db
     .select({ hid: schema.members.householdId })
     .from(schema.members)
-    .where(eq(schema.members.accountId, account.id))
+    .where(
+      and(eq(schema.members.accountId, account.id), eq(schema.members.former, 0)),
+    )
     .orderBy(schema.members.householdId);
   const created = await db
     .select({ id: schema.households.id })
@@ -1428,35 +1474,30 @@ async function accessibleHouseholdIds(
  * foráneas: primero las filas que apuntan a planes/propuestas/recetas/
  * productos del grupo, luego esas filas, y por último el grupo. */
 async function deleteHouseholdContents(tx: Tx, hid: number): Promise<void> {
-  await tx.execute(
-    sql`DELETE FROM "meal_participants" WHERE "meal_plan_id" IN (SELECT "id" FROM "meal_plans" WHERE "household_id" = ${hid})`,
-  );
-  await tx.execute(
-    sql`DELETE FROM "proposal_votes" WHERE "proposal_id" IN (SELECT "id" FROM "meal_proposals" WHERE "household_id" = ${hid})`,
-  );
-  // Los comentarios de las propuestas también se borran (antes se
-  // olvidaban y quedaban huérfanos al borrar el grupo).
-  await tx.execute(
-    sql`DELETE FROM "proposal_comments" WHERE "proposal_id" IN (SELECT "id" FROM "meal_proposals" WHERE "household_id" = ${hid})`,
-  );
-  await tx.execute(
-    sql`DELETE FROM "member_portions" WHERE "recipe_id" IN (SELECT "id" FROM "recipes" WHERE "household_id" = ${hid})`,
-  );
-  await tx.execute(sql`DELETE FROM "meal_proposals" WHERE "household_id" = ${hid}`);
-  await tx.execute(sql`DELETE FROM "meal_plans" WHERE "household_id" = ${hid}`);
-  await tx.execute(
-    sql`DELETE FROM "recipe_ingredients" WHERE "recipe_id" IN (SELECT "id" FROM "recipes" WHERE "household_id" = ${hid})`,
-  );
-  await tx.execute(sql`DELETE FROM "recipes" WHERE "household_id" = ${hid}`);
-  await tx.execute(
-    sql`DELETE FROM "product_ratings" WHERE "product_id" IN (SELECT "id" FROM "products" WHERE "household_id" = ${hid})`,
-  );
-  await tx.execute(sql`DELETE FROM "stock_movements" WHERE "household_id" = ${hid}`);
-  await tx.execute(sql`DELETE FROM "purchases" WHERE "household_id" = ${hid}`);
-  await tx.execute(sql`DELETE FROM "shopping_items" WHERE "household_id" = ${hid}`);
-  await tx.execute(sql`DELETE FROM "activity_log" WHERE "household_id" = ${hid}`);
-  await tx.execute(sql`DELETE FROM "chat_messages" WHERE "household_id" = ${hid}`);
-  await tx.execute(sql`DELETE FROM "chat_reads" WHERE "household_id" = ${hid}`);
+  // N-M10: borrar por referencia, no solo por household_id. Las
+  // filas heredadas con household_id nulo o cruzado que apuntan a
+  // productos/miembros/recetas de este hogar también se limpian;
+  // si no, la clave foránea impedía borrar el hogar para siempre.
+  const memberIds = sql`(SELECT "id" FROM "members" WHERE "household_id" = ${hid})`;
+  const productIds = sql`(SELECT "id" FROM "products" WHERE "household_id" = ${hid})`;
+  const recipeIds = sql`(SELECT "id" FROM "recipes" WHERE "household_id" = ${hid})`;
+  const planIds = sql`(SELECT "id" FROM "meal_plans" WHERE "household_id" = ${hid} OR "recipe_id" IN ${recipeIds} OR "created_by" IN ${memberIds})`;
+  const proposalIds = sql`(SELECT "id" FROM "meal_proposals" WHERE "household_id" = ${hid} OR "recipe_id" IN ${recipeIds} OR "proposed_by" IN ${memberIds})`;
+  await tx.execute(sql`DELETE FROM "meal_participants" WHERE "meal_plan_id" IN ${planIds} OR "member_id" IN ${memberIds}`);
+  await tx.execute(sql`DELETE FROM "proposal_votes" WHERE "proposal_id" IN ${proposalIds} OR "member_id" IN ${memberIds}`);
+  await tx.execute(sql`DELETE FROM "proposal_comments" WHERE "proposal_id" IN ${proposalIds} OR "member_id" IN ${memberIds}`);
+  await tx.execute(sql`DELETE FROM "member_portions" WHERE "recipe_id" IN ${recipeIds} OR "member_id" IN ${memberIds}`);
+  await tx.execute(sql`DELETE FROM "meal_proposals" WHERE "id" IN ${proposalIds}`);
+  await tx.execute(sql`DELETE FROM "meal_plans" WHERE "id" IN ${planIds}`);
+  await tx.execute(sql`DELETE FROM "recipe_ingredients" WHERE "recipe_id" IN ${recipeIds} OR "product_id" IN ${productIds}`);
+  await tx.execute(sql`DELETE FROM "chat_messages" WHERE "household_id" = ${hid} OR "member_id" IN ${memberIds} OR "recipe_id" IN ${recipeIds}`);
+  await tx.execute(sql`DELETE FROM "recipes" WHERE "id" IN ${recipeIds}`);
+  await tx.execute(sql`DELETE FROM "product_ratings" WHERE "product_id" IN ${productIds} OR "member_id" IN ${memberIds}`);
+  await tx.execute(sql`DELETE FROM "stock_movements" WHERE "household_id" = ${hid} OR "product_id" IN ${productIds} OR "member_id" IN ${memberIds}`);
+  await tx.execute(sql`DELETE FROM "purchases" WHERE "household_id" = ${hid} OR "product_id" IN ${productIds} OR "bought_by" IN ${memberIds}`);
+  await tx.execute(sql`DELETE FROM "shopping_items" WHERE "household_id" = ${hid} OR "product_id" IN ${productIds} OR "requested_by" IN ${memberIds}`);
+  await tx.execute(sql`DELETE FROM "activity_log" WHERE "household_id" = ${hid} OR "member_id" IN ${memberIds}`);
+  await tx.execute(sql`DELETE FROM "chat_reads" WHERE "household_id" = ${hid} OR "member_id" IN ${memberIds}`);
   await tx.execute(sql`DELETE FROM "products" WHERE "household_id" = ${hid}`);
   await tx.execute(sql`DELETE FROM "categories" WHERE "household_id" = ${hid}`);
   await tx.execute(sql`DELETE FROM "members" WHERE "household_id" = ${hid}`);
@@ -1484,6 +1525,7 @@ async function myMemberIn(
       and(
         eq(schema.members.householdId, hid),
         eq(schema.members.accountId, account.id),
+        eq(schema.members.former, 0),
       ),
     )
     .limit(1);
@@ -1549,6 +1591,7 @@ async function adminMembers(
     .where(eq(schema.members.householdId, hid));
   return all.filter(
     (m) =>
+      m.former === 0 &&
       m.accountId != null &&
       (m.role === "admin" || m.accountId === house?.createdByAccountId),
   );
@@ -1609,27 +1652,49 @@ async function lockHousehold(tx: Tx, hid: number) {
   const rows = await tx.select().from(schema.households).where(eq(schema.households.id, hid)).for("update").limit(1);
   return rows[0] ?? null;
 }
-/** Borra los datos ligados a perfiles, incluidos votos/comentarios
- * de OTROS en sus propuestas (S-H5: si no, la FK impedía borrar). */
+/** Decisión 14: al borrar/salir un miembro se borra solo lo
+ * personal (cantidades, comensales, votos, comentarios propios,
+ * valoraciones, lecturas de chat) y se conservan lista de la
+ * compra, historial de compras, chat, propuestas, recetas, comidas
+ * y actividad con su nombre. Para eso el perfil pasa a «antiguo»
+ * (former=1, sin cuenta, sin rol) si algo lo referencia; si nada
+ * lo referencia, se borra la fila. */
 async function deleteMemberData(tx: Tx, memberIds: number[]): Promise<void> {
   if (memberIds.length === 0) return;
-  await tx.execute(sql`DELETE FROM "proposal_votes" WHERE "proposal_id" IN (SELECT "id" FROM "meal_proposals" WHERE "proposed_by" IN (${sql.join(memberIds.map((id) => sql`${id}`), sql`, `)}))`);
-  await tx.execute(sql`DELETE FROM "proposal_comments" WHERE "proposal_id" IN (SELECT "id" FROM "meal_proposals" WHERE "proposed_by" IN (${sql.join(memberIds.map((id) => sql`${id}`), sql`, `)}))`);
   await tx.delete(schema.memberPortions).where(inArray(schema.memberPortions.memberId, memberIds));
   await tx.delete(schema.mealParticipants).where(inArray(schema.mealParticipants.memberId, memberIds));
   await tx.delete(schema.proposalVotes).where(inArray(schema.proposalVotes.memberId, memberIds));
   await tx.delete(schema.proposalComments).where(inArray(schema.proposalComments.memberId, memberIds));
   await tx.delete(schema.productRatings).where(inArray(schema.productRatings.memberId, memberIds));
-  await tx.delete(schema.mealProposals).where(inArray(schema.mealProposals.proposedBy, memberIds));
-  await tx.delete(schema.chatMessages).where(inArray(schema.chatMessages.memberId, memberIds));
   await tx.delete(schema.chatReads).where(inArray(schema.chatReads.memberId, memberIds));
-  await tx.delete(schema.shoppingItems).where(inArray(schema.shoppingItems.requestedBy, memberIds));
-  await tx.delete(schema.purchases).where(inArray(schema.purchases.boughtBy, memberIds));
-  await tx.update(schema.activityLog).set({ memberId: null }).where(inArray(schema.activityLog.memberId, memberIds));
-  await tx.update(schema.stockMovements).set({ memberId: null }).where(inArray(schema.stockMovements.memberId, memberIds));
-  await tx.update(schema.recipes).set({ createdBy: null }).where(inArray(schema.recipes.createdBy, memberIds));
-  await tx.update(schema.mealPlans).set({ createdBy: null }).where(inArray(schema.mealPlans.createdBy, memberIds));
-  await tx.delete(schema.members).where(inArray(schema.members.id, memberIds));
+  for (const memberId of memberIds) {
+    const refs = (await tx.execute(sql`
+      SELECT (
+        (SELECT count(*) FROM "shopping_items" WHERE "requested_by" = ${memberId}) +
+        (SELECT count(*) FROM "purchases" WHERE "bought_by" = ${memberId}) +
+        (SELECT count(*) FROM "chat_messages" WHERE "member_id" = ${memberId}) +
+        (SELECT count(*) FROM "meal_proposals" WHERE "proposed_by" = ${memberId}) +
+        (SELECT count(*) FROM "proposal_comments" WHERE "member_id" = ${memberId}) +
+        (SELECT count(*) FROM "recipes" WHERE "created_by" = ${memberId}) +
+        (SELECT count(*) FROM "meal_plans" WHERE "created_by" = ${memberId}) +
+        (SELECT count(*) FROM "stock_movements" WHERE "member_id" = ${memberId}) +
+        (SELECT count(*) FROM "activity_log" WHERE "member_id" = ${memberId})
+      )::int AS "count"`)) as Array<{ count: number }>;
+    if ((refs[0]?.count ?? 0) > 0) {
+      await tx
+        .update(schema.members)
+        .set({
+          former: 1,
+          accountId: null,
+          role: "member",
+          preferences: null,
+          notes: null,
+        })
+        .where(eq(schema.members.id, memberId));
+    } else {
+      await tx.delete(schema.members).where(eq(schema.members.id, memberId));
+    }
+  }
 }
 
 // ---------- Fotos del grupo (S3-H2, v1.0.47) ----------
@@ -1695,7 +1760,7 @@ async function assertActingMember(
     .limit(1);
   const member = rows[0];
   if (!member) throw new Error("El miembro no existe.");
-  if (member.householdId !== hid)
+  if (member.householdId !== hid || member.former !== 0)
     throw new Error("El miembro no pertenece a ese grupo.");
   if (member.accountId === account.id) return member;
   // v1.0.44: actuar como otro adulto con cuenta propia ya no vale ni
@@ -1771,18 +1836,19 @@ async function productUnitsById(
 ): Promise<
   Map<
     number,
-    { unit: string; packageQuantity: number; packageUnit: string | null }
+    { unit: string; packageQuantity: number; packageUnit: string | null; name: string }
   >
 > {
   const ids = [...new Set(productIds.filter((v): v is number => v != null))];
   const map = new Map<
     number,
-    { unit: string; packageQuantity: number; packageUnit: string | null }
+    { unit: string; packageQuantity: number; packageUnit: string | null; name: string }
   >();
   if (ids.length === 0) return map;
   const rows = await db
     .select({
       id: schema.products.id,
+      name: schema.products.name,
       unit: schema.products.unit,
       packageQuantity: schema.products.packageQuantity,
       packageUnit: schema.products.packageUnit,
@@ -1797,6 +1863,7 @@ async function productUnitsById(
     if (row.householdId !== householdId)
       throw new Error("Un ingrediente usa un producto de otro grupo.");
     map.set(id, {
+      name: row.name,
       unit: row.unit,
       packageQuantity: row.packageQuantity,
       packageUnit: row.packageUnit,
@@ -1857,7 +1924,7 @@ async function rateLimitHit(
   max: number,
   windowMs: number,
   lockMs: number,
-): Promise<void> {
+): Promise<number> {
   // Atómico: un solo INSERT ... ON CONFLICT DO UPDATE. Antes era leer el
   // contador → escribir el contador sin transacción, así que dos
   // peticiones simultáneas leían el mismo valor y se perdía un intento
@@ -1866,7 +1933,7 @@ async function rateLimitHit(
   // bloqueo si max <= 1); si no, contador + 1 y bloqueo al llegar a max.
   const now = Date.now();
   const expired = sql`${now} - ${schema.authRateLimits.windowStart} > ${windowMs}`;
-  await db
+  const rows = await db
     .insert(schema.authRateLimits)
     .values({
       key,
@@ -1885,7 +1952,9 @@ async function rateLimitHit(
           WHEN ${schema.authRateLimits.count} + 1 >= ${max} THEN ${now + lockMs}
           ELSE ${schema.authRateLimits.lockedUntil} END`,
       },
-    });
+    })
+    .returning({ count: schema.authRateLimits.count });
+  return rows[0]?.count ?? 1;
 }
 
 /** IP del cliente en el servidor independiente (S-3): la pone
@@ -1918,6 +1987,15 @@ async function rateLimitIpExceeded(
 ): Promise<boolean> {
   const ip = clientIpOf(ctx);
   if (!ip) return false;
+  // Pruebas locales (LOCAL_DEV=1, nunca en producción): la suite
+  // registra muchas cuentas desde loopback y el límite por IP la
+  // bloquearía; los límites por email siguen activos.
+  if (
+    process.env.LOCAL_DEV === "1" &&
+    (ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1")
+  ) {
+    return false;
+  }
   const key = `ip:${scope}:${ip}`;
   if (await rateLimitBlocked(db, key)) return true;
   await rateLimitHit(db, key, max, windowMs, lockMs);
@@ -1992,6 +2070,11 @@ async function assertAccountHouseholdCap(
   db: Db | Tx,
   accountId: number,
 ): Promise<void> {
+  // Bloquear la fila de la cuenta serializa crear/borrar grupos de
+  // la misma cuenta: el tope de 5 no se salta en paralelo.
+  await db.execute(
+    sql`SELECT "id" FROM "accounts" WHERE "id" = ${accountId} FOR UPDATE`,
+  );
   const rows = (await db.execute(
     sql`SELECT count(*)::int AS "count" FROM "households" WHERE "created_by_account_id" = ${accountId}`,
   )) as Array<{ count: number }>;
@@ -2169,11 +2252,15 @@ async function withIdempotency<T>(
   // Si la fila ya existe pendiente y es vieja (más de 60 s, el intento
   // anterior murió antes de confirmar su transacción), se considera
   // abandonada y se reclama de nuevo.
+  // N-M6: testigo del intento que reclama la clave. Solo él puede
+  // cerrarla o borrarla; un intento viejo que termina tarde no pisa
+  // la clave de un reintento posterior.
+  const ownerToken = randomToken();
   let claimed = false;
   for (let round = 0; round < 2 && !claimed; round++) {
     const inserted = await db
       .insert(schema.idempotencyKeys)
-      .values({ accountId, action, key, fingerprint, result: null })
+      .values({ accountId, action, key, fingerprint, ownerToken, result: null })
       .onConflictDoNothing()
       .returning({ id: schema.idempotencyKeys.id });
     if (inserted.length > 0) {
@@ -2204,7 +2291,11 @@ async function withIdempotency<T>(
       }
       const again = await idempotencyStatus(db, accountId, action, key);
       if (again.status === "pending") {
-        if (Date.now() - again.createdAt.getTime() < 60_000) {
+        // Una clave pendiente no se reclama mientras el intento
+        // pueda seguir vivo (subir fotos con el servidor
+        // despertando puede pasar de 60 s): solo se considera
+        // abandonada tras 5 minutos.
+        if (Date.now() - again.createdAt.getTime() < 300_000) {
           // Sigue en curso y es reciente: no se aplica dos veces.
           throw new Error(
             "No se pudo confirmar el resultado. Revisa si el cambio ya está antes de volver a intentarlo.",
@@ -2223,7 +2314,7 @@ async function withIdempotency<T>(
               isNull(schema.idempotencyKeys.result),
               lt(
                 schema.idempotencyKeys.createdAt,
-                new Date(Date.now() - 60_000),
+                new Date(Date.now() - 300_000),
               ),
             ),
           );
@@ -2239,6 +2330,7 @@ async function withIdempotency<T>(
     eq(schema.idempotencyKeys.accountId, accountId),
     eq(schema.idempotencyKeys.action, action),
     eq(schema.idempotencyKeys.key, key),
+    eq(schema.idempotencyKeys.ownerToken, ownerToken),
   );
   try {
     const result = await fn();
@@ -2268,8 +2360,9 @@ async function withIdempotency<T>(
     }
     return result;
   } catch (err) {
-    // El intento falló: su transacción no se confirmó, así que la
-    // clave queda libre para reintentarlo.
+    // El intento falló. Las acciones con clave son transaccionales
+    // (o limpian sus fotos), así que la clave queda libre para
+    // reintentarlo; solo la borra su dueño (testigo).
     await db
       .delete(schema.idempotencyKeys)
       .where(keyWhere)
@@ -2350,54 +2443,101 @@ function validateImageBytes(
  * trozos EXIF/XMP y sus marcas en VP8X. La imagen en sí no se
  * re-codifica: no pierde calidad. */
 function stripImageMetadata(bytes: Uint8Array, mime: string): Uint8Array {
-  const fail = () => {
+  const fail = (): never => {
     throw new Error("Esa foto no se ha podido leer. Prueba con otra foto.");
+  };
+  const concat = (parts: Uint8Array[]): Uint8Array => {
+    const out = new Uint8Array(parts.reduce((s, p) => s + p.length, 0));
+    let pos = 0;
+    for (const part of parts) {
+      out.set(part, pos);
+      pos += part.length;
+    }
+    return out;
   };
   if (mime === "image/jpeg") {
     if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) fail();
-    const out: number[] = [0xff, 0xd8];
+    const parts: Uint8Array[] = [bytes.slice(0, 2)];
     let i = 2;
+    let sawSof = false;
+    let sawScan = false;
     while (i < bytes.length) {
       if (bytes[i] !== 0xff) fail();
       let marker = bytes[i + 1] ?? 0;
-      // Relleno 0xFF repetido antes del marcador.
       while (marker === 0xff && i + 2 < bytes.length) {
         i += 1;
         marker = bytes[i + 1] ?? 0;
       }
-      if (marker === 0xda) {
-        // SOS: desde aquí va el escaneo comprimido, tal cual.
-        for (let j = i; j < bytes.length; j++) out.push(bytes[j]!);
-        return new Uint8Array(out);
-      }
       if (marker === 0xd9) {
-        out.push(0xff, 0xd9);
-        return new Uint8Array(out);
+        // EOI: todo lo que venga detrás se descarta (un EXIF/GPS
+        // pegado al final del JPEG no sobrevive).
+        if (!sawSof || !sawScan) fail();
+        parts.push(new Uint8Array([0xff, 0xd9]));
+        return concat(parts);
       }
       if (marker >= 0xd0 && marker <= 0xd7) {
-        out.push(0xff, marker);
+        parts.push(bytes.slice(i, i + 2));
         i += 2;
         continue;
       }
       if (i + 4 > bytes.length) fail();
       const len = ((bytes[i + 2] ?? 0) << 8) | (bytes[i + 3] ?? 0);
       if (len < 2 || i + 2 + len > bytes.length) fail();
-      const drop =
-        marker === 0xe1 || // APP1: EXIF y XMP
-        marker === 0xec || // APP12
-        marker === 0xed || // APP13 (Photoshop/IPTC)
-        marker === 0xfe; // COM (comentario)
-      if (!drop) {
-        for (let j = i; j < i + 2 + len; j++) out.push(bytes[j]!);
+      if (marker === 0xda) {
+        // SOS: cabecera del escaneo + datos comprimidos hasta el
+        // siguiente marcador real (FF00 es un FF escapado y FFD0-D7
+        // son reinicios; cualquier otro FFxx cierra el escaneo).
+        if (!sawSof) fail();
+        sawScan = true;
+        const scanStart = i;
+        let j = i + 2 + len;
+        let scanEnd = -1;
+        while (j < bytes.length - 1) {
+          if (bytes[j] === 0xff) {
+            const next = bytes[j + 1] ?? 0;
+            if (next === 0x00 || (next >= 0xd0 && next <= 0xd7)) {
+              j += 2;
+              continue;
+            }
+            if (next === 0xff) {
+              j += 1;
+              continue;
+            }
+            scanEnd = j;
+            break;
+          }
+          j += 1;
+        }
+        if (scanEnd < 0) fail();
+        parts.push(bytes.slice(scanStart, scanEnd));
+        i = scanEnd;
+        continue;
       }
+      // SOF0-SOF15 (salvo DHT/JPG/DAC): hay imagen de verdad.
+      if (
+        marker >= 0xc0 &&
+        marker <= 0xcf &&
+        marker !== 0xc4 &&
+        marker !== 0xc8 &&
+        marker !== 0xcc
+      ) {
+        sawSof = true;
+      }
+      const drop =
+        (marker >= 0xe1 && marker <= 0xef && marker !== 0xee) || // APP1-APP15 salvo Adobe APP14
+        marker === 0xfe; // COM (comentario)
+      if (!drop) parts.push(bytes.slice(i, i + 2 + len));
       i += 2 + len;
     }
     fail();
   }
   if (mime === "image/png") {
-    const out: number[] = [...bytes.slice(0, 8)];
+    const parts: Uint8Array[] = [bytes.slice(0, 8)];
     let i = 8;
     let sawIend = false;
+    let sawIhdr = false;
+    let sawIdat = false;
+    let first = true;
     while (i + 12 <= bytes.length) {
       const len =
         ((bytes[i] ?? 0) << 24) |
@@ -2411,24 +2551,35 @@ function stripImageMetadata(bytes: Uint8Array, mime: string): Uint8Array {
         bytes[i + 6] ?? 0,
         bytes[i + 7] ?? 0,
       );
+      if (first && type !== "IHDR") fail();
+      first = false;
+      if (type === "IHDR") sawIhdr = true;
+      if (type === "IDAT") sawIdat = true;
       const drop = ["eXIf", "tEXt", "iTXt", "zTXt", "tIME"].includes(type);
-      if (!drop) {
-        for (let j = i; j < i + 12 + len; j++) out.push(bytes[j]!);
-      }
+      if (!drop) parts.push(bytes.slice(i, i + 12 + len));
       i += 12 + len;
       if (type === "IEND") {
         sawIend = true;
         break;
       }
     }
-    if (!sawIend) fail();
-    return new Uint8Array(out);
+    if (!sawIend || !sawIhdr || !sawIdat) fail();
+    return concat(parts);
   }
   if (mime === "image/webp") {
-    if (bytes.length < 12) fail();
+    if (bytes.length < 20) fail();
+    const riffSize =
+      (bytes[4] ?? 0) |
+      ((bytes[5] ?? 0) << 8) |
+      ((bytes[6] ?? 0) << 16) |
+      ((bytes[7] ?? 0) << 24);
+    // Todo lo que pase del tamaño RIFF declarado se descarta.
+    const riffEnd = Math.min(bytes.length, 8 + riffSize);
+    if (riffEnd < 20) fail();
     const chunks: Uint8Array[] = [];
+    let sawImage = false;
     let i = 12;
-    while (i + 8 <= bytes.length) {
+    while (i + 8 <= riffEnd) {
       const type = String.fromCharCode(
         bytes[i] ?? 0,
         bytes[i + 1] ?? 0,
@@ -2441,39 +2592,36 @@ function stripImageMetadata(bytes: Uint8Array, mime: string): Uint8Array {
         ((bytes[i + 6] ?? 0) << 16) |
         ((bytes[i + 7] ?? 0) << 24);
       const padded = len + (len % 2);
-      if (len < 0 || i + 8 + padded > bytes.length) fail();
+      if (len < 0 || i + 8 + padded > riffEnd) fail();
+      if (type === "VP8 " || type === "VP8L" || type === "ANMF") sawImage = true;
       if (type !== "EXIF" && type !== "XMP ") {
         const chunk = new Uint8Array(bytes.slice(i, i + 8 + padded));
         if (type === "VP8X" && chunk.length > 8) {
-          // Marcas EXIF (0x08) y XMP (0x04) del primer byte de flags.
           chunk[8] = (chunk[8] ?? 0) & ~0x0c;
         }
         chunks.push(chunk);
       }
       i += 8 + padded;
     }
+    if (!sawImage || chunks.length === 0) fail();
     const bodyLen = 4 + chunks.reduce((s, c) => s + c.length, 0);
-    const out = new Uint8Array(8 + bodyLen);
-    out.set(bytes.slice(0, 4), 0); // RIFF
-    out[4] = bodyLen & 0xff;
-    out[5] = (bodyLen >> 8) & 0xff;
-    out[6] = (bodyLen >> 16) & 0xff;
-    out[7] = (bodyLen >> 24) & 0xff;
-    out.set(bytes.slice(8, 12), 8); // WEBP
-    let pos = 12;
-    for (const c of chunks) {
-      out.set(c, pos);
-      pos += c.length;
-    }
-    return out;
+    const header = new Uint8Array(12);
+    header.set(bytes.slice(0, 4), 0);
+    header[4] = bodyLen & 0xff;
+    header[5] = (bodyLen >> 8) & 0xff;
+    header[6] = (bodyLen >> 16) & 0xff;
+    header[7] = (bodyLen >> 24) & 0xff;
+    header.set(bytes.slice(8, 12), 8);
+    return concat([header, ...chunks]);
   }
   return bytes;
 }
 
 // Cuota de fotos por cuenta (decisión 20): que una cuenta no llene
 // el almacén gratuito y deje a todos sin subir fotos. Cuenta las
-// fotos subidas por la cuenta y las de su catálogo. Los límites se
-// pueden ajustar por entorno en el despliegue (sin tocar código).
+// fotos subidas por la cuenta, las de su catálogo/perfil y las
+// viejas referenciadas en sus hogares sin dueño registrado. Los
+// límites se pueden ajustar por entorno en el despliegue.
 function photoQuotaLimits(): { maxCount: number; maxBytes: number; maxPerHour: number } {
   const posInt = (name: string, fallback: number) => {
     const v = Number(process.env[name] ?? "");
@@ -2486,10 +2634,101 @@ function photoQuotaLimits(): { maxCount: number; maxBytes: number; maxPerHour: n
   };
 }
 
-async function assertPhotoQuota(
+/** Todas las claves de foto referenciadas en la base. */
+async function referencedPhotoKeys(db: Db): Promise<Set<string>> {
+  const rows = (await db.execute(sql`
+    SELECT "photo_blob_key" AS k FROM "products" WHERE "photo_blob_key" IS NOT NULL
+    UNION SELECT "nutrition_photo_blob_key" FROM "products" WHERE "nutrition_photo_blob_key" IS NOT NULL
+    UNION SELECT "ingredients_photo_blob_key" FROM "products" WHERE "ingredients_photo_blob_key" IS NOT NULL
+    UNION SELECT "photo_blob_key" FROM "account_products" WHERE "photo_blob_key" IS NOT NULL
+    UNION SELECT "nutrition_photo_blob_key" FROM "account_products" WHERE "nutrition_photo_blob_key" IS NOT NULL
+    UNION SELECT "ingredients_photo_blob_key" FROM "account_products" WHERE "ingredients_photo_blob_key" IS NOT NULL
+    UNION SELECT "photo_blob_key" FROM "recipes" WHERE "photo_blob_key" IS NOT NULL
+    UNION SELECT "photo_blob_key" FROM "meal_plans" WHERE "photo_blob_key" IS NOT NULL
+    UNION SELECT "photo_blob_key" FROM "accounts" WHERE "photo_blob_key" IS NOT NULL
+  `)) as Array<{ k: string }>;
+  return new Set(rows.map((r) => r.k));
+}
+
+// Limpieza de huérfanas de Storage como mucho una vez por hora y
+// cuenta (listar el bucket en cada subida sería caro).
+const lastStorageCleanupByAccount = new Map<number, number>();
+
+/** Decisión 17: borra fotos huérfanas sin referencia al subir
+ * nuevas, con guarda de antigüedad para no borrar subidas en
+ * curso: filas de cuota de más de 1 hora sin referencia y, una vez
+ * por hora, objetos de Storage de más de 24 horas sin referencia
+ * ni fila de cuota. Best-effort: un fallo aquí no tumba la subida. */
+async function cleanupOrphanPhotos(
   ctx: Ctx,
   db: Db,
   accountId: number,
+): Promise<void> {
+  try {
+    const referenced = await referencedPhotoKeys(db);
+    const cutoff = new Date(Date.now() - 3600_000);
+    const rows = await db
+      .select({ key: schema.photoBlobs.key })
+      .from(schema.photoBlobs)
+      .where(
+        and(
+          or(
+            eq(schema.photoBlobs.accountId, accountId),
+            isNull(schema.photoBlobs.accountId),
+          ),
+          lt(schema.photoBlobs.createdAt, cutoff),
+        ),
+      )
+      .limit(200);
+    let deleted = 0;
+    for (const row of rows) {
+      if (deleted >= 20) break;
+      if (referenced.has(row.key)) continue;
+      await deleteBlobBestEffort(ctx, row.key, db);
+      deleted++;
+    }
+    const last = lastStorageCleanupByAccount.get(accountId) ?? 0;
+    if (Date.now() - last < 3600_000) return;
+    lastStorageCleanupByAccount.set(accountId, Date.now());
+    const known = await db
+      .select({ key: schema.photoBlobs.key })
+      .from(schema.photoBlobs);
+    const knownKeys = new Set(known.map((r) => r.key));
+    const storageCutoff = Date.now() - 24 * 3600_000;
+    let storageDeleted = 0;
+    for (const prefix of ["accounts/", "products/", "recipes/", "meals/"]) {
+      if (storageDeleted >= 20) break;
+      let listed: Awaited<ReturnType<typeof ctx.blobs.list>> = [];
+      try {
+        listed = await ctx.blobs.list(prefix);
+      } catch {
+        continue;
+      }
+      for (const item of listed) {
+        if (storageDeleted >= 20) break;
+        if (referenced.has(item.key) || knownKeys.has(item.key)) continue;
+        if ((item.createdAtMs ?? 0) > storageCutoff) continue;
+        await deleteBlobBestEffort(ctx, item.key, db);
+        storageDeleted++;
+      }
+    }
+  } catch (err) {
+    console.error(
+      "[fotos] limpieza de huérfanas falló (la subida sigue):",
+      err instanceof Error ? err.message : err,
+    );
+  }
+}
+
+/** Reserva hueco de cuota para una foto nueva con bloqueo de la
+ * cuenta (N-M7: dos subidas a la vez ya no pasan las dos). La fila
+ * de cuota se inserta antes de subir; si la subida o la acción
+ * fallan, deleteUploadedBlobs la borra. */
+async function reservePhotoQuota(
+  ctx: Ctx,
+  db: Db,
+  accountId: number,
+  key: string,
   newBytes: number,
 ): Promise<void> {
   const { maxCount, maxBytes, maxPerHour } = photoQuotaLimits();
@@ -2499,50 +2738,94 @@ async function assertPhotoQuota(
       "Has subido muchas fotos seguidas. Espera un rato antes de subir más.",
     );
   }
-  const rows = await db
-    .select({ key: schema.photoBlobs.key, sizeBytes: schema.photoBlobs.sizeBytes })
-    .from(schema.photoBlobs)
-    .where(eq(schema.photoBlobs.accountId, accountId));
-  const byKey = new Map(rows.map((r) => [r.key, r.sizeBytes]));
-  // Fotos del catálogo y de perfil que aún no estén registradas
-  // (anteriores a la tabla de cuota): cuentan igual.
-  const catalog = await db
-    .select({
-      photoBlobKey: schema.accountProducts.photoBlobKey,
-      nutritionPhotoBlobKey: schema.accountProducts.nutritionPhotoBlobKey,
-      ingredientsPhotoBlobKey: schema.accountProducts.ingredientsPhotoBlobKey,
-    })
-    .from(schema.accountProducts)
-    .where(eq(schema.accountProducts.accountId, accountId));
-  const accRows = await db
-    .select({ photoBlobKey: schema.accounts.photoBlobKey })
+  await cleanupOrphanPhotos(ctx, db, accountId);
+  // Medir fuera del bloqueo las claves sin tamaño registrado
+  // (viejas, size_bytes 0) y las referenciadas sin fila de cuota.
+  const measure = async (keys: string[]): Promise<number> => {
+    let total = 0;
+    for (const k of keys) {
+      try {
+        total += (await ctx.blobs.head(k))?.size ?? 0;
+      } catch {
+        // Sin medir: cuenta como foto, sin tamaño.
+      }
+    }
+    return total;
+  };
+  const account = await db
+    .select()
     .from(schema.accounts)
     .where(eq(schema.accounts.id, accountId))
     .limit(1);
-  const extraKeys = new Set<string>();
-  for (const c of catalog) {
-    for (const k of [c.photoBlobKey, c.nutritionPhotoBlobKey, c.ingredientsPhotoBlobKey]) {
-      if (k && !byKey.has(k)) extraKeys.add(k);
+  const accessibleIds = account[0]
+    ? await accessibleHouseholdIds(db, account[0])
+    : [];
+  await db.transaction(async (tx) => {
+    // Bloqueo por cuenta: serializa reservas de la misma cuenta.
+    await tx
+      .select({ id: schema.accounts.id })
+      .from(schema.accounts)
+      .where(eq(schema.accounts.id, accountId))
+      .for("update")
+      .limit(1);
+    const rows = await tx
+      .select({ key: schema.photoBlobs.key, sizeBytes: schema.photoBlobs.sizeBytes })
+      .from(schema.photoBlobs)
+      .where(eq(schema.photoBlobs.accountId, accountId));
+    const byKey = new Map(rows.map((r) => [r.key, r.sizeBytes]));
+    const extraKeys = new Set<string>();
+    const catalog = await tx
+      .select({
+        photoBlobKey: schema.accountProducts.photoBlobKey,
+        nutritionPhotoBlobKey: schema.accountProducts.nutritionPhotoBlobKey,
+        ingredientsPhotoBlobKey: schema.accountProducts.ingredientsPhotoBlobKey,
+      })
+      .from(schema.accountProducts)
+      .where(eq(schema.accountProducts.accountId, accountId));
+    for (const c of catalog) {
+      for (const k of [c.photoBlobKey, c.nutritionPhotoBlobKey, c.ingredientsPhotoBlobKey]) {
+        if (k && !byKey.has(k)) extraKeys.add(k);
+      }
     }
-  }
-  const profileKey = accRows[0]?.photoBlobKey;
-  if (profileKey && !byKey.has(profileKey)) extraKeys.add(profileKey);
-  let totalBytes = [...byKey.values()].reduce((s, n) => s + n, 0);
-  for (const key of extraKeys) {
-    try {
-      const head = await ctx.blobs.head(key);
-      totalBytes += head?.size ?? 0;
-    } catch {
-      // Si no se puede medir, cuenta como foto pero sin tamaño.
+    const profileKey = account[0]?.photoBlobKey;
+    if (profileKey && !byKey.has(profileKey)) extraKeys.add(profileKey);
+    // Fotos viejas referenciadas en sus hogares sin dueño en cuota.
+    if (accessibleIds.length > 0) {
+      const legacy = (await tx.execute(sql`
+        SELECT k FROM (
+          SELECT "photo_blob_key" AS k FROM "products" WHERE "household_id" IN (${sql.join(accessibleIds.map((id) => sql`${id}`), sql`, `)})
+          UNION SELECT "nutrition_photo_blob_key" FROM "products" WHERE "household_id" IN (${sql.join(accessibleIds.map((id) => sql`${id}`), sql`, `)})
+          UNION SELECT "ingredients_photo_blob_key" FROM "products" WHERE "household_id" IN (${sql.join(accessibleIds.map((id) => sql`${id}`), sql`, `)})
+          UNION SELECT "photo_blob_key" FROM "recipes" WHERE "household_id" IN (${sql.join(accessibleIds.map((id) => sql`${id}`), sql`, `)})
+          UNION SELECT "photo_blob_key" FROM "meal_plans" WHERE "household_id" IN (${sql.join(accessibleIds.map((id) => sql`${id}`), sql`, `)})
+        ) t WHERE k IS NOT NULL
+      `)) as Array<{ k: string }>;
+      const ownedElsewhere = await tx
+        .select({ key: schema.photoBlobs.key, accountId: schema.photoBlobs.accountId })
+        .from(schema.photoBlobs)
+        .where(isNotNull(schema.photoBlobs.accountId));
+      const ownedKeys = new Set(
+        ownedElsewhere.filter((r) => r.accountId !== accountId).map((r) => r.key),
+      );
+      for (const row of legacy) {
+        if (!byKey.has(row.k) && !ownedKeys.has(row.k)) extraKeys.add(row.k);
+      }
     }
-  }
-  const totalCount = byKey.size + extraKeys.size;
-  if (totalCount + 1 > maxCount || totalBytes + newBytes > maxBytes) {
-    throw new Error(
-      `Has llegado al límite de fotos de tu cuenta (${maxCount} fotos o ${Math.round(maxBytes / 1024 / 1024)} MB en total). Borra fotos de productos que ya no uses para poder subir más.`,
-    );
-  }
-  await rateLimitHit(db, uploadKey, maxPerHour, 3600_000, 3600_000);
+    const unmeasured = rows.filter((r) => r.sizeBytes === 0).map((r) => r.key);
+    let totalBytes = [...byKey.values()].reduce((s, n) => s + n, 0);
+    totalBytes += await measure([...extraKeys, ...unmeasured]);
+    const totalCount = byKey.size + extraKeys.size;
+    if (totalCount + 1 > maxCount || totalBytes + newBytes > maxBytes) {
+      throw new Error(
+        `Has llegado al límite de fotos de tu cuenta (${maxCount} fotos o ${Math.round(maxBytes / 1024 / 1024)} MB en total). Borra fotos de productos que ya no uses para poder subir más.`,
+      );
+    }
+    await tx
+      .insert(schema.photoBlobs)
+      .values({ key, accountId, sizeBytes: newBytes })
+      .onConflictDoNothing();
+  });
+  void maxPerHour;
 }
 
 async function storeImage(
@@ -2552,25 +2835,38 @@ async function storeImage(
   image: { dataBase64: string; mimeType: string },
   prefix: string,
 ): Promise<string> {
-  const suffix = bytesToBase64(crypto.getRandomValues(new Uint8Array(12)))
+  const suffix = bytesToBase64(crypto.getRandomValues(new Uint8Array(16)))
     .replace(/[^A-Za-z0-9]/g, "")
-    .slice(0, 16);
+    .slice(0, 22);
   const key = `${prefix}/${Date.now()}-${suffix}`;
   const rawBytes = Buffer.from(image.dataBase64, "base64");
-  // Se guarda el tipo REAL (magic bytes), no el declarado por el cliente.
   const realMime = validateImageBytes(rawBytes, ALLOWED_IMAGE_TYPES);
-  // Sin metadatos (EXIF/GPS) antes de guardar, siempre.
   const bytes = stripImageMetadata(new Uint8Array(rawBytes), realMime);
   if (accountId != null) {
-    await assertPhotoQuota(ctx, db, accountId, bytes.byteLength);
-  }
-  await ctx.blobs.put(key, bytes, { contentType: realMime });
-  if (accountId != null) {
+    await reservePhotoQuota(ctx, db, accountId, key, bytes.byteLength);
+  } else {
+    // Foto de registro (cuenta aún sin crear): límite por IP/email
+    // ya aplicado en registerAccount y fila de cuota sin dueño para
+    // que una huérfana se limpie sola; al crear la cuenta se reclama.
     await db
       .insert(schema.photoBlobs)
-      .values({ key, accountId, sizeBytes: bytes.byteLength })
+      .values({ key, accountId: null, sizeBytes: bytes.byteLength })
       .onConflictDoNothing()
       .catch(() => undefined);
+  }
+  try {
+    await ctx.blobs.put(key, bytes, { contentType: realMime });
+  } catch (err) {
+    await db
+      .delete(schema.photoBlobs)
+      .where(eq(schema.photoBlobs.key, key))
+      .catch(() => undefined);
+    throw err;
+  }
+  if (accountId != null) {
+    // El límite por hora se consume solo si la foto se guardó.
+    const { maxPerHour } = photoQuotaLimits();
+    await rateLimitHit(db, `photo-upload:${accountId}`, maxPerHour, 3600_000, 3600_000);
   }
   return key;
 }
@@ -2593,7 +2889,10 @@ async function claimPhotoBlob(
   await db
     .insert(schema.photoBlobs)
     .values({ key, accountId, sizeBytes: size })
-    .onConflictDoNothing()
+    .onConflictDoUpdate({
+      target: schema.photoBlobs.key,
+      set: { accountId, sizeBytes: size },
+    })
     .catch(() => undefined);
 }
 
@@ -2710,14 +3009,41 @@ function catalogValues(accountId: number, p: ProductRow) {
 }
 
 /** Guarda o actualiza la copia del producto en el catálogo de la
- * cuenta que lo registra o lo edita. Solo esa cuenta la ve. */
+ * cuenta que lo registra. Solo esa cuenta la ve. Decisión 16: la
+ * ficha se actualiza al corregir desde cualquier copia suya
+ * (account_product_sources enlaza todas las copias de hogar). */
 async function syncAccountCatalog(
   exec: DbLike,
   accountId: number,
   product: ProductRow,
 ): Promise<void> {
   const values = catalogValues(accountId, product);
-  await exec
+  const link = await exec
+    .select({ accountProductId: schema.accountProductSources.accountProductId })
+    .from(schema.accountProductSources)
+    .where(
+      and(
+        eq(schema.accountProductSources.accountId, accountId),
+        eq(schema.accountProductSources.productId, product.id),
+      ),
+    )
+    .limit(1);
+  if (link[0]) {
+    await exec
+      .update(schema.accountProducts)
+      .set({ ...values, sourceProductId: product.id })
+      .where(eq(schema.accountProducts.id, link[0].accountProductId));
+    return;
+  }
+  // Tope de fichas: si ya hay 1000, no se guarda otra en silencio
+  // sin aviso: getState marca truncated.catalog y se pueden borrar
+  // fichas con deleteCatalogProduct.
+  const countRows = await exec
+    .select({ count: sql<number>`count(*)`.mapWith(Number) })
+    .from(schema.accountProducts)
+    .where(eq(schema.accountProducts.accountId, accountId));
+  if ((countRows[0]?.count ?? 0) >= 1000) return;
+  const inserted = await exec
     .insert(schema.accountProducts)
     .values(values)
     .onConflictDoUpdate({
@@ -2726,17 +3052,41 @@ async function syncAccountCatalog(
         schema.accountProducts.sourceProductId,
       ],
       set: values,
-    });
+    })
+    .returning({ id: schema.accountProducts.id });
+  const catalogId = inserted[0]?.id;
+  if (catalogId != null) {
+    await exec
+      .insert(schema.accountProductSources)
+      .values({ accountId, accountProductId: catalogId, productId: product.id })
+      .onConflictDoNothing();
+  }
 }
 
-/** Actualiza la copia del catálogo solo si esa cuenta ya la tenía
- * (la registró ella): editar un producto ajeno ya no lo copia a tu
- * catálogo (decisión 19). */
+/** Actualiza la ficha solo si esa cuenta ya la tenía vinculada a
+ * este producto (lo registró ella o lo añadió desde su catálogo):
+ * editar un producto ajeno no lo copia a tu catálogo. */
 async function syncAccountCatalogIfExists(
   exec: DbLike,
   accountId: number,
   product: ProductRow,
 ): Promise<void> {
+  const link = await exec
+    .select({ id: schema.accountProductSources.id })
+    .from(schema.accountProductSources)
+    .where(
+      and(
+        eq(schema.accountProductSources.accountId, accountId),
+        eq(schema.accountProductSources.productId, product.id),
+      ),
+    )
+    .limit(1);
+  if (link.length > 0) {
+    await syncAccountCatalog(exec, accountId, product);
+    return;
+  }
+  // Fichas viejas sin enlace (antes de la 0017 el backfill las crea,
+  // pero por si acaso): sourceProductId directo también vale.
   const existing = await exec
     .select({ id: schema.accountProducts.id })
     .from(schema.accountProducts)
@@ -2747,11 +3097,64 @@ async function syncAccountCatalogIfExists(
       ),
     )
     .limit(1);
-  if (existing.length > 0) {
+  if (existing[0]) {
+    await exec
+      .insert(schema.accountProductSources)
+      .values({
+        accountId,
+        accountProductId: existing[0].id,
+        productId: product.id,
+      })
+      .onConflictDoNothing();
     await syncAccountCatalog(exec, accountId, product);
   }
 }
 
+/** Enlaza una copia de hogar recién creada desde el catálogo con su
+ * ficha, para que corregirla actualice la ficha (decisión 16). */
+async function linkCatalogCopy(
+  exec: DbLike,
+  accountId: number,
+  catalogId: number,
+  productId: number,
+): Promise<void> {
+  await exec
+    .insert(schema.accountProductSources)
+    .values({ accountId, accountProductId: catalogId, productId })
+    .onConflictDoUpdate({
+      target: [
+        schema.accountProductSources.accountId,
+        schema.accountProductSources.productId,
+      ],
+      set: { accountProductId: catalogId },
+    });
+}
+
+/** Categoría por nombre Y sección (N-M8): si no existe en esa
+ * sección se crea (con tope); nunca se usa la de la otra sección.
+ * Devuelve el nombre canónico guardado. */
+async function ensureCategory(
+  exec: DbLike,
+  householdId: number,
+  name: string,
+  section: "food" | "home",
+): Promise<string> {
+  const rows = await exec
+    .select()
+    .from(schema.categories)
+    .where(eq(schema.categories.householdId, householdId));
+  const key = normalizeProductName(name);
+  const existing = rows.find(
+    (c) => normalizeProductName(c.name) === key && safeSection(c.section) === section,
+  );
+  if (existing) return existing.name;
+  if (rows.length >= 200) throw new Error("Este grupo ya tiene 200 categorías.");
+  await exec
+    .insert(schema.categories)
+    .values({ name: name.trim(), section, householdId })
+    .onConflictDoNothing();
+  return name.trim();
+}
 
 function safeSection(v: string | null | undefined): "food" | "home" {
   return v === "home" ? "home" : "food";
@@ -2772,12 +3175,14 @@ function safeDifficulty(v: string | null): "fácil" | "media" | "difícil" | nul
  * ficha exacta está copiada desde dos hogares sale una vez; si
  * difiere en foto, notas o nutrición no se colapsa en silencio. */
 async function catalogProductsOut(ctx: Ctx, db: Db, accountId: number) {
-  const catalogRows = await db
+  const catalogRowsAll = await db
     .select()
     .from(schema.accountProducts)
     .where(eq(schema.accountProducts.accountId, accountId))
     .orderBy(schema.accountProducts.name, schema.accountProducts.id)
-    .limit(1000);
+    .limit(1001);
+  const catalogTruncated = catalogRowsAll.length >= 1000;
+  const catalogRows = catalogRowsAll.slice(0, 1000);
   const catalogByKey = new Map<string, (typeof catalogRows)[number]>();
   for (const row of catalogRows) {
     const key = JSON.stringify([
@@ -2791,7 +3196,7 @@ async function catalogProductsOut(ctx: Ctx, db: Db, accountId: number) {
     const prev = catalogByKey.get(key);
     if (!prev || row.updatedAt > prev.updatedAt) catalogByKey.set(key, row);
   }
-  return Promise.all(
+  const items = await Promise.all(
     [...catalogByKey.values()]
       .sort((a, b) => a.name.localeCompare(b.name, "es") || a.id - b.id)
       .map(async (row) => ({
@@ -2817,6 +3222,7 @@ async function catalogProductsOut(ctx: Ctx, db: Db, accountId: number) {
         typicalDurationDays: row.typicalDurationDays,
       })),
   );
+  return { items, truncated: catalogTruncated };
 }
 
 /** Foto de perfil (URL) de cada miembro vinculado a una cuenta. */
@@ -3009,9 +3415,11 @@ async function resolveExpiredProposals(
         const proposerVote = votes.find(
           (v) => v.memberId === proposal.proposedBy,
         );
-        const yes =
-          votes.filter((v) => v.vote !== "no").length +
-          (proposerVote ? 0 : 1);
+        const yesVoterIds = votes
+          .filter((v) => v.vote !== "no")
+          .map((v) => v.memberId);
+        if (!proposerVote) yesVoterIds.push(proposal.proposedBy);
+        const yes = yesVoterIds.length;
         const no = votes.filter((v) => v.vote === "no").length;
         if (yes <= no) {
           await tx
@@ -3030,16 +3438,33 @@ async function resolveExpiredProposals(
               eq(schema.mealPlans.mealSlot, proposal.mealSlot),
             ),
           );
-        const existing = existingPlans.find(
+        const matching = existingPlans.find(
           (plan) =>
-            plan.notMadeAt == null &&
-            ((proposal.recipeId != null &&
+            (proposal.recipeId != null &&
               plan.recipeId === proposal.recipeId) ||
-              (proposal.recipeId == null &&
-                plan.recipeId == null &&
-                normalizeProductName(plan.dishName) ===
-                  normalizeProductName(proposal.dishName))),
+            (proposal.recipeId == null &&
+              plan.recipeId == null &&
+              normalizeProductName(plan.dishName) ===
+                normalizeProductName(proposal.dishName)),
         );
+        // Decisión 13: si esa comida ya estaba marcada «no se hizo»,
+        // manda el «no se hizo»: la propuesta se resuelve como no
+        // puesta, con aviso, y no choca nunca con el índice único
+        // (N-M3: antes quedaba votando para siempre).
+        if (matching && matching.notMadeAt != null) {
+          await tx
+            .update(schema.mealProposals)
+            .set({ outcome: "not_chosen", resolvedMealPlanId: matching.id })
+            .where(eq(schema.mealProposals.id, proposal.id));
+          await tx.insert(schema.activityLog).values({
+            householdId,
+            memberId: proposal.proposedBy,
+            type: "proposal",
+            description: `«${proposal.dishName}» ha ganado la votación (${yes} sí, ${no} no), pero esa comida ya estaba marcada como «no se hizo», así que no se ha puesto`,
+          });
+          return;
+        }
+        const existing = matching;
         let mealPlanId = existing?.id ?? null;
         if (mealPlanId == null) {
           const inserted = await tx
@@ -3058,16 +3483,57 @@ async function resolveExpiredProposals(
           if (mealPlanId == null) {
             throw new Error("No se pudo poner la comida en el planificador.");
           }
+          // Decisión 13: comensales = quienes votaron sí (activos).
           const memberRows = await tx
             .select({ id: schema.members.id })
             .from(schema.members)
-            .where(eq(schema.members.householdId, householdId));
+            .where(
+              and(
+                eq(schema.members.householdId, householdId),
+                eq(schema.members.former, 0),
+                inArray(schema.members.id, [...new Set(yesVoterIds)]),
+              ),
+            );
           if (memberRows.length > 0) {
             await tx.insert(schema.mealParticipants).values(
               memberRows.map((m) => ({
                 mealPlanId: mealPlanId as number,
                 memberId: m.id,
               })),
+            );
+          }
+        } else if (existing) {
+          // Ya estaba puesta: se añaden los votantes sí que falten
+          // como comensales, ajustando el descuento si ya se hizo.
+          const participantRows = await tx
+            .select()
+            .from(schema.mealParticipants)
+            .where(eq(schema.mealParticipants.mealPlanId, existing.id));
+          const oldIds = participantRows.map((r) => r.memberId);
+          const activeYes = await tx
+            .select({ id: schema.members.id })
+            .from(schema.members)
+            .where(
+              and(
+                eq(schema.members.householdId, householdId),
+                eq(schema.members.former, 0),
+                inArray(schema.members.id, [...new Set(yesVoterIds)]),
+              ),
+            );
+          const toAdd = activeYes
+            .map((m) => m.id)
+            .filter((id) => !oldIds.includes(id));
+          if (toAdd.length > 0) {
+            await tx.insert(schema.mealParticipants).values(
+              toAdd.map((memberId) => ({ mealPlanId: existing.id, memberId })),
+            );
+            const lockedPlan = await lockMealPlan(tx, existing.id);
+            await adjustDeductionForParticipantChange(
+              tx,
+              lockedPlan,
+              oldIds,
+              [...oldIds, ...toAdd],
+              proposal.proposedBy,
             );
           }
         }
@@ -3120,6 +3586,13 @@ interface AutoDeduction {
   skipped: string[];
   shortfall: DeductionEntry[];
   wanted: DeductionEntry[];
+  // 1.0.57 (N-A4): parte que tocaba a cada comensal al descontar,
+  // para ajustar comensales desde el registro guardado y no desde
+  // la receta de hoy. Ausente en registros viejos.
+  byMember?: Record<string, DeductionEntry[]>;
+  // Registro heredado incompleto (antes de la 0016): lo que faltó
+  // entonces no consta. Se avisa en vez de fingir que cuadra.
+  legacy?: boolean;
 }
 
 function madridToday(): string {
@@ -3147,7 +3620,11 @@ function parseDeductionEntries(v: unknown): DeductionEntry[] {
       typeof (e as DeductionEntry).productId === "number" &&
       typeof (e as DeductionEntry).quantity === "number" &&
       typeof (e as DeductionEntry).name === "string" &&
-      typeof (e as DeductionEntry).unit === "string"
+      typeof (e as DeductionEntry).unit === "string" &&
+      Number.isInteger((e as DeductionEntry).productId) &&
+      (e as DeductionEntry).productId > 0 &&
+      Number.isFinite((e as DeductionEntry).quantity) &&
+      (e as DeductionEntry).quantity > 0
     ) {
       out.push(e as DeductionEntry);
     }
@@ -3160,6 +3637,14 @@ function parseAutoDeduction(raw: string | null): AutoDeduction {
   try {
     const parsed = JSON.parse(raw) as Partial<AutoDeduction>;
     const deducted = parseDeductionEntries(parsed.deducted);
+    const wantedRaw = parseDeductionEntries(parsed.wanted);
+    const byMember: Record<string, DeductionEntry[]> = {};
+    if (parsed.byMember && typeof parsed.byMember === "object") {
+      for (const [memberId, entries] of Object.entries(parsed.byMember)) {
+        const clean = parseDeductionEntries(entries);
+        if (clean.length > 0) byMember[memberId] = clean;
+      }
+    }
     return {
       deducted,
       skipped: Array.isArray(parsed.skipped)
@@ -3167,13 +3652,42 @@ function parseAutoDeduction(raw: string | null): AutoDeduction {
         : [],
       shortfall: parseDeductionEntries(parsed.shortfall),
       wanted:
-        parseDeductionEntries(parsed.wanted).length > 0
-          ? parseDeductionEntries(parsed.wanted)
+        wantedRaw.length > 0
+          ? wantedRaw
           : mergeEntries(deducted, parseDeductionEntries(parsed.shortfall), 1),
+      ...(Object.keys(byMember).length > 0 ? { byMember } : {}),
+      // Sin wanted guardado es un registro anterior a la 0016: lo
+      // que faltó por descontar entonces no consta (N-M2).
+      ...(wantedRaw.length === 0 && deducted.length > 0
+        ? { legacy: true }
+        : {}),
+      ...(parsed.legacy === true ? { legacy: true } : {}),
     };
   } catch {
     return { deducted: [], skipped: [], shortfall: [], wanted: [] };
   }
+}
+
+/** Aviso legible de registro heredado incompleto (N-M2). */
+const LEGACY_DEDUCTION_WARNING =
+  "Esta comida es anterior al registro de descuentos: no consta todo lo que se descontó en su día, así que puede que no se haya podido devolver o ajustar todo.";
+function legacyRecordWarning(
+  plan: typeof schema.mealPlans.$inferSelect,
+  record: AutoDeduction,
+): string | null {
+  const deductedState =
+    plan.preparedAt != null || plan.autoDeductedAt != null;
+  if (!deductedState) return null;
+  if (record.legacy) return LEGACY_DEDUCTION_WARNING;
+  if (
+    record.deducted.length === 0 &&
+    record.wanted.length === 0 &&
+    plan.deduction == null &&
+    plan.autoDeduction == null
+  ) {
+    return LEGACY_DEDUCTION_WARNING;
+  }
+  return null;
 }
 
 /** Registro vigente de una comida: el nuevo `deduction` o, en
@@ -3203,15 +3717,18 @@ async function computeMealDeductions(
 ): Promise<{
   totals: Map<number, DeductionEntry>;
   skipped: string[];
+  byMember: Map<number, DeductionEntry[]>;
+  effectiveParticipantIds: number[];
 }> {
   const totals = new Map<number, DeductionEntry>();
+  const byMember = new Map<number, DeductionEntry[]>();
   const skipped: string[] = [];
   const addSkip = (name: string) => {
     if (!skipped.includes(name)) skipped.push(name);
   };
   if (plan.recipeId == null) {
     skipped.push(`${plan.dishName} (sin receta vinculada)`);
-    return { totals, skipped };
+    return { totals, skipped, byMember, effectiveParticipantIds: [] };
   }
   const ingredients = await db
     .select()
@@ -3219,20 +3736,22 @@ async function computeMealDeductions(
     .where(eq(schema.recipeIngredients.recipeId, plan.recipeId));
   let participantIds: number[];
   if (participantOverride) {
-    participantIds = participantOverride;
+    participantIds = [...new Set(participantOverride)];
   } else {
     const participantRows = await db
       .select()
       .from(schema.mealParticipants)
       .where(eq(schema.mealParticipants.mealPlanId, plan.id));
     participantIds = participantRows.map((p) => p.memberId);
-    if (participantIds.length === 0 && plan.createdBy != null) {
-      participantIds = [plan.createdBy];
-    }
+  }
+  // Decisión 12: sin comensales apuntados cuenta quien planificó,
+  // igual en automático, preparar y ajuste de comensales.
+  if (participantIds.length === 0 && plan.createdBy != null) {
+    participantIds = [plan.createdBy];
   }
   if (participantIds.length === 0) {
     skipped.push(`${plan.dishName} (sin comensales)`);
-    return { totals, skipped };
+    return { totals, skipped, byMember, effectiveParticipantIds: [] };
   }
   const portionRows =
     ingredients.length > 0
@@ -3247,7 +3766,16 @@ async function computeMealDeductions(
           )
       : [];
   const portionByKey = new Map<string, number>();
+  const ingredientByIdForPortions = new Map(ingredients.map((i) => [i.id, i]));
   for (const p of portionRows) {
+    const ing = ingredientByIdForPortions.get(p.recipeIngredientId);
+    if (
+      ing &&
+      p.alternativeIndex != null &&
+      p.alternativeIndex !== ing.selectedAlternative
+    ) {
+      continue;
+    }
     portionByKey.set(`${p.recipeIngredientId}:${p.memberId}`, p.quantity);
   }
   const ingProductIds = [
@@ -3273,12 +3801,19 @@ async function computeMealDeductions(
     const alts = parseAlternatives(ing.alternatives);
     const linkedRaw =
       ing.productId != null ? ingProductById.get(ing.productId) : undefined;
+    const linkedNameOk = (() => {
+      if (!linkedRaw) return false;
+      const ingKey = normalizeProductName(ing.ingredientName);
+      const prodKey = normalizeProductName(linkedRaw.name);
+      if (alts.length > 0) return ingKey === prodKey;
+      // N-M14: sin alternativas, un vínculo a otro producto de
+      // nombre distinto no descuenta ese otro producto.
+      return (
+        ingKey === prodKey || ingKey.includes(prodKey) || prodKey.includes(ingKey)
+      );
+    })();
     const linked =
-      linkedRaw &&
-      linkedRaw.householdId === plan.householdId &&
-      (alts.length === 0 ||
-        normalizeProductName(linkedRaw.name) ===
-          normalizeProductName(ing.ingredientName))
+      linkedRaw && linkedRaw.householdId === plan.householdId && linkedNameOk
         ? linkedRaw
         : undefined;
     const product =
@@ -3290,8 +3825,20 @@ async function computeMealDeductions(
       addSkip(cleanProductName(ing.ingredientName));
       continue;
     }
+    if (
+      ing.baseQuantity === 0 &&
+      participantIds.every(
+        (memberId) => (portionByKey.get(`${ing.id}:${memberId}`) ?? 0) === 0,
+      )
+    ) {
+      skipped.push(
+        `${cleanProductName(ing.ingredientName)}: sin cantidad en la receta, no se descontó nada; ajusta la cantidad para que descuente`,
+      );
+      continue;
+    }
     let total = 0;
     let comparable = true;
+    const perMember: Array<{ memberId: number; quantity: number }> = [];
     for (const memberId of participantIds) {
       const perPerson =
         portionByKey.get(`${ing.id}:${memberId}`) ?? ing.baseQuantity;
@@ -3307,6 +3854,7 @@ async function computeMealDeductions(
         break;
       }
       total += converted;
+      perMember.push({ memberId, quantity: converted });
     }
     if (!comparable) {
       addSkip(cleanProductName(ing.ingredientName));
@@ -3320,9 +3868,32 @@ async function computeMealDeductions(
         quantity: (prev?.quantity ?? 0) + total,
         unit: product.unit,
       });
+      for (const share of perMember) {
+        const list = byMember.get(share.memberId) ?? [];
+        const prevShare = list.find((e) => e.productId === product.id);
+        if (prevShare) prevShare.quantity += share.quantity;
+        else
+          list.push({
+            productId: product.id,
+            name: product.name,
+            quantity: share.quantity,
+            unit: product.unit,
+          });
+        byMember.set(share.memberId, list);
+      }
     }
   }
-  return { totals, skipped };
+  return { totals, skipped, byMember, effectiveParticipantIds: participantIds };
+}
+
+function byMemberRecord(
+  byMember: Map<number, DeductionEntry[]>,
+): Record<string, DeductionEntry[]> {
+  const out: Record<string, DeductionEntry[]> = {};
+  for (const [memberId, entries] of byMember) {
+    if (entries.length > 0) out[String(memberId)] = entries;
+  }
+  return out;
 }
 
 /** Aplica un descuento dentro de una transacción: bloquea cada
@@ -3473,19 +4044,262 @@ function mergeEntries(
   add: DeductionEntry[],
   sign: 1 | -1,
 ): DeductionEntry[] {
-  const map = new Map<number, DeductionEntry>();
-  for (const e of base) map.set(e.productId, { ...e });
+  // N-A3: nunca sumar cantidades sin mirar la unidad (500 g + 0,5 kg
+  // no son 500,5 kg). Se convierte a la unidad ya guardada; si no
+  // convierte entre familias, quedan entradas separadas por unidad
+  // en vez de mezclarse.
+  const out: DeductionEntry[] = [];
+  const pushMerged = (e: DeductionEntry, qty: number) => {
+    for (const prev of out) {
+      if (prev.productId !== e.productId) continue;
+      const converted = convertQty(qty, e.unit, prev.unit);
+      if (converted != null) {
+        prev.quantity += converted;
+        prev.name = e.name;
+        return;
+      }
+    }
+    out.push({ ...e, quantity: qty });
+  };
+  for (const e of base) pushMerged(e, e.quantity);
   for (const e of add) {
-    const prev = map.get(e.productId);
-    if (prev) {
-      prev.quantity += sign * e.quantity;
-      prev.name = e.name;
-      prev.unit = e.unit;
-    } else if (sign > 0) {
-      map.set(e.productId, { ...e });
+    if (sign > 0) {
+      pushMerged(e, e.quantity);
+    } else {
+      let remaining = e.quantity;
+      for (const prev of out) {
+        if (prev.productId !== e.productId || remaining <= 1e-9) continue;
+        const prevInEntryUnit = convertQty(prev.quantity, prev.unit, e.unit);
+        if (prevInEntryUnit == null) continue;
+        const take = Math.min(prevInEntryUnit, remaining);
+        const back = convertQty(take, e.unit, prev.unit);
+        if (back != null) prev.quantity -= back;
+        remaining -= take;
+      }
     }
   }
-  return [...map.values()].filter((e) => e.quantity > 1e-9);
+  return out.filter((e) => e.quantity > 1e-9);
+}
+
+/** Normaliza entradas a la unidad actual de cada producto (con
+ * puente de envase) para fusionarlas sin mezclar unidades. */
+async function normalizeEntries(
+  tx: Tx,
+  entries: DeductionEntry[],
+): Promise<DeductionEntry[]> {
+  if (entries.length === 0) return entries;
+  const ids = [...new Set(entries.map((e) => e.productId))];
+  const rows = await tx
+    .select()
+    .from(schema.products)
+    .where(inArray(schema.products.id, ids));
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  return entries.map((e) => {
+    const product = byId.get(e.productId);
+    if (!product || product.unit === e.unit) return { ...e };
+    const converted = convertForProduct(e.quantity, e.unit, product.unit, product);
+    return converted == null
+      ? { ...e }
+      : { productId: e.productId, name: product.name, quantity: converted, unit: product.unit };
+  });
+}
+
+/** Ajuste de inventario al cambiar comensales de una comida ya
+ * descontada o «no se hizo» (N-A3/N-A4, decisiones 9 y 12).
+ * - Quien sale devuelve su parte SEGÚN EL REGISTRO guardado
+ *   (byMember), no según la receta de hoy.
+ * - Quien entra suma su parte calculada hoy (solo la suya).
+ * - Sin comensales apuntados cuenta quien planificó: al apuntar al
+ *   primero, el creador implícito sale y entra el apuntado.
+ * - Todas las cantidades se normalizan a la unidad actual del
+ *   producto antes de fusionar: nunca 500 g + 0,5 kg.
+ * La tabla de participantes ya debe estar actualizada por quien llama. */
+async function adjustDeductionForParticipantChange(
+  tx: Tx,
+  current: typeof schema.mealPlans.$inferSelect,
+  oldIds: number[],
+  newIds: number[],
+  actorMemberId: number | null,
+): Promise<{
+  deducted: DeductionEntry[];
+  returned: DeductionEntry[];
+  skipped: string[];
+  shortfall: DeductionEntry[];
+}> {
+  const result: {
+    deducted: DeductionEntry[];
+    returned: DeductionEntry[];
+    skipped: string[];
+    shortfall: DeductionEntry[];
+  } = { deducted: [], returned: [], skipped: [], shortfall: [] };
+  if (current.recipeId == null) return result;
+  const deductedState = mealIsDeducted(current);
+  if (!deductedState && current.notMadeAt == null) return result;
+  const record = planDeductionRecord(current);
+  const legacyWarning = legacyRecordWarning(current, record);
+  const oldEff =
+    oldIds.length > 0 ? [...new Set(oldIds)] : current.createdBy != null ? [current.createdBy] : [];
+  const newEff =
+    newIds.length > 0 ? [...new Set(newIds)] : current.createdBy != null ? [current.createdBy] : [];
+  const removed = oldEff.filter((id) => !newEff.includes(id));
+  const added = newEff.filter((id) => !oldEff.includes(id));
+  if (removed.length === 0 && added.length === 0) return result;
+  if (legacyWarning && record.wanted.length === 0 && record.deducted.length === 0) {
+    result.skipped.push(legacyWarning);
+    return result;
+  }
+  let deducted = await normalizeEntries(tx, record.deducted);
+  let shortfall = await normalizeEntries(tx, record.shortfall);
+  let wanted = await normalizeEntries(tx, recordWanted(record));
+  // Parte guardada por comensal; en registros viejos sin byMember se
+  // reparte el wanted guardado en la proporción de hoy (acotado al
+  // registro: nunca se devuelve más de lo que constaba).
+  const byMember = new Map<number, DeductionEntry[]>();
+  if (record.byMember) {
+    for (const [memberId, entries] of Object.entries(record.byMember)) {
+      byMember.set(Number(memberId), await normalizeEntries(tx, entries));
+    }
+  } else if (oldEff.length > 0 && wanted.length > 0) {
+    const todayOld = await computeMealDeductions(tx, current, oldEff);
+    for (const memberId of oldEff) {
+      const share: DeductionEntry[] = [];
+      for (const want of wanted) {
+        const todayTotal = todayOld.totals.get(want.productId);
+        const todayShare = todayOld.byMember
+          .get(memberId)
+          ?.find((e) => e.productId === want.productId);
+        let qty: number;
+        if (todayTotal && todayTotal.quantity > 0 && todayShare) {
+          const ratio = Math.min(1, todayShare.quantity / todayTotal.quantity);
+          qty = want.quantity * ratio;
+        } else if (todayTotal && todayTotal.quantity > 0) {
+          qty = 0;
+        } else {
+          qty = want.quantity / oldEff.length;
+        }
+        if (qty > 1e-9) share.push({ ...want, quantity: qty });
+      }
+      if (share.length > 0) byMember.set(memberId, share);
+    }
+  }
+  // Delta por producto: entra la parte de hoy de quien se apunta,
+  // sale la parte guardada de quien se desapunta.
+  // Construcción explícita del delta con signo por producto+unidad.
+  const deltaMap = new Map<string, DeductionEntry & { signed: number }>();
+  const addDelta = (e: DeductionEntry, sign: 1 | -1) => {
+    const key = `${e.productId}|${e.unit}`;
+    const prev = deltaMap.get(key);
+    if (prev) prev.signed += sign * e.quantity;
+    else deltaMap.set(key, { ...e, signed: sign * e.quantity });
+  };
+  for (const memberId of removed) {
+    for (const e of byMember.get(memberId) ?? []) addDelta(e, -1);
+    byMember.delete(memberId);
+  }
+  for (const memberId of added) {
+    const calc = await computeMealDeductions(tx, current, [memberId]);
+    for (const name of calc.skipped) {
+      if (!result.skipped.includes(name)) result.skipped.push(name);
+    }
+    const share = [...calc.totals.values()];
+    for (const e of share) addDelta(e, 1);
+    if (share.length > 0) byMember.set(memberId, share);
+  }
+  const delta = [...deltaMap.values()]
+    .filter((e) => Math.abs(e.signed) > 1e-9)
+    .map((e) => ({ productId: e.productId, name: e.name, quantity: e.signed, unit: e.unit }));
+  if (legacyWarning) result.skipped.push(legacyWarning);
+  for (const d of delta) {
+    const abs = Math.abs(d.quantity);
+    wanted = mergeEntries(wanted, [{ ...d, quantity: abs }], d.quantity > 0 ? 1 : -1);
+    if (current.notMadeAt != null) continue;
+    if (d.quantity > 0) {
+      const applied = await applyDeduction(
+        tx,
+        new Map([[d.productId, { ...d, quantity: abs }]]),
+        {
+          householdId: current.householdId,
+          memberId: actorMemberId,
+          note: `Comensal añadido a «${current.dishName}»: descuento ajustado`,
+        },
+      );
+      deducted = mergeEntries(deducted, applied.deducted, 1);
+      shortfall = mergeEntries(shortfall, applied.shortfall, 1);
+      result.deducted = mergeEntries(result.deducted, applied.deducted, 1);
+      result.shortfall = mergeEntries(result.shortfall, applied.shortfall, 1);
+    } else {
+      // Primero se reduce lo que faltó por descontar; el resto
+      // vuelve al inventario desde lo descontado.
+      let remaining = abs;
+      const shortEntry = shortfall.find(
+        (e) => e.productId === d.productId && e.unit === d.unit,
+      );
+      if (shortEntry) {
+        const reduce = Math.min(shortEntry.quantity, remaining);
+        shortEntry.quantity -= reduce;
+        remaining -= reduce;
+      }
+      let returnedQty = 0;
+      const deductedEntryCap = deducted.find(
+        (e) => e.productId === d.productId && e.unit === d.unit,
+      );
+      const returnable = Math.min(remaining, deductedEntryCap?.quantity ?? 0);
+      if (returnable > 1e-9) {
+        const back = await returnDeduction(
+          tx,
+          [{ productId: d.productId, name: d.name, quantity: returnable, unit: d.unit }],
+          {
+            householdId: current.householdId,
+            memberId: actorMemberId,
+            note: `Comensal retirado de «${current.dishName}»: devuelto al inventario`,
+          },
+        );
+        result.returned = mergeEntries(result.returned, back.returned, 1);
+        result.skipped.push(...back.skipped);
+        returnedQty = back.returned
+          .filter((e) => e.productId === d.productId)
+          .reduce((sum, e) => sum + (convertQty(e.quantity, e.unit, d.unit) ?? 0), 0);
+        const deductedEntry = deducted.find(
+          (e) => e.productId === d.productId && e.unit === d.unit,
+        );
+        if (deductedEntry) {
+          deductedEntry.quantity = Math.max(0, deductedEntry.quantity - returnedQty);
+        }
+      }
+      if (remaining - returnedQty > 1e-9) {
+        result.skipped.push(
+          `${d.name}: no se pudieron devolver ${Math.round((remaining - returnedQty) * 1000) / 1000} ${d.unit} porque no constaban como descontados`,
+        );
+      }
+    }
+  }
+  deducted = deducted.filter((e) => e.quantity > 1e-9);
+  shortfall = shortfall.filter((e) => e.quantity > 1e-9);
+  wanted = wanted.filter((e) => e.quantity > 1e-9);
+  const nextRecord: AutoDeduction = {
+    deducted,
+    skipped: [
+      ...new Set([
+        ...record.skipped.filter((s) => !s.includes("faltaron")),
+        ...result.skipped,
+        ...shortfall.map(shortfallText),
+      ]),
+    ],
+    shortfall,
+    wanted,
+    byMember: byMemberRecord(byMember),
+    ...(record.legacy ? { legacy: true } : {}),
+  };
+  await tx
+    .update(schema.mealPlans)
+    .set({
+      deduction: JSON.stringify(nextRecord),
+      ...(current.autoDeductedAt != null
+        ? { autoDeduction: JSON.stringify(nextRecord) }
+        : {}),
+    })
+    .where(eq(schema.mealPlans.id, current.id));
+  return result;
 }
 
 async function lockMealPlan(tx: Tx, id: number) {
@@ -3552,8 +4366,29 @@ async function autoDeductPastMeals(
     .limit(1000);
   for (const plan of plans) {
     try {
-      const { totals, skipped } = await computeMealDeductions(db, plan);
       await db.transaction(async (tx) => {
+        // N-M1: reclamar primero (bloqueo de la comida) y calcular
+        // dentro, para que comensales/receta sean los de ese momento
+        // y no los de antes de una edición simultánea.
+        const lockedRows = await tx
+          .select()
+          .from(schema.mealPlans)
+          .where(eq(schema.mealPlans.id, plan.id))
+          .for("update")
+          .limit(1);
+        const locked = lockedRows[0];
+        if (
+          !locked ||
+          locked.preparedAt != null ||
+          locked.autoDeductedAt != null ||
+          locked.notMadeAt != null
+        ) {
+          return;
+        }
+        const { totals, skipped, byMember } = await computeMealDeductions(
+          tx,
+          locked,
+        );
         const claimed = await tx
           .update(schema.mealPlans)
           .set({ autoDeductedAt: new Date() })
@@ -3578,6 +4413,7 @@ async function autoDeductPastMeals(
           skipped: allSkipped,
           shortfall,
           wanted: [...totals.values()],
+          byMember: byMemberRecord(byMember),
         };
         await tx
           .update(schema.mealPlans)
@@ -3806,6 +4642,16 @@ export const Actions = {
       mealPlans: z.array(mealPlanOut),
       proposals: z.array(proposalOut),
       activity: z.array(activityOut),
+      // Decisión 18: aviso si alguna sección pasa su tope interno y
+      // no se está enseñando todo.
+      truncated: z.object({
+        products: z.boolean(),
+        recipes: z.boolean(),
+        shopping: z.boolean(),
+        mealPlans: z.boolean(),
+        proposals: z.boolean(),
+        catalog: z.boolean(),
+      }),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -3819,6 +4665,7 @@ export const Actions = {
       }
       const hid = args.householdId ?? accessibleIds[0] ?? null;
       if (hid == null) {
+        const catalog = await catalogProductsOut(ctx, db, account.id);
         return {
           households: [],
           household: null,
@@ -3826,7 +4673,7 @@ export const Actions = {
           members: [],
           categories: [],
           products: [],
-          myProducts: await catalogProductsOut(ctx, db, account.id),
+          myProducts: catalog.items,
           ratings: [],
           shoppingItems: [],
           purchases: [],
@@ -3836,6 +4683,14 @@ export const Actions = {
           mealPlans: [],
           proposals: [],
           activity: [],
+          truncated: {
+            products: false,
+            recipes: false,
+            shopping: false,
+            mealPlans: false,
+            proposals: false,
+            catalog: catalog.truncated,
+          },
         };
       }
       // P-H6: antes se descargaban TODAS las filas de miembros y
@@ -3854,7 +4709,12 @@ export const Actions = {
               count: sql<number>`count(*)`.mapWith(Number),
             })
             .from(schema.members)
-            .where(inArray(schema.members.householdId, accessibleIds))
+            .where(
+              and(
+                inArray(schema.members.householdId, accessibleIds),
+                eq(schema.members.former, 0),
+              ),
+            )
             .groupBy(schema.members.householdId),
           db
             .select({
@@ -3941,7 +4801,7 @@ export const Actions = {
       const planToDate = new Date(`${todayKey}T12:00:00Z`);
       planToDate.setUTCFullYear(planToDate.getUTCFullYear() + 1);
       const planToStr = planToDate.toISOString().slice(0, 10);
-      const [
+      let [
         memberRows,
         categoryRows,
         productRows,
@@ -3955,13 +4815,13 @@ export const Actions = {
       ] = await Promise.all([
         db.select().from(schema.members).where(eq(schema.members.householdId, hid)).orderBy(schema.members.id),
         db.select().from(schema.categories).where(eq(schema.categories.householdId, hid)).orderBy(schema.categories.id),
-        db.select().from(schema.products).where(eq(schema.products.householdId, hid)).orderBy(schema.products.name).limit(1000),
+        db.select().from(schema.products).where(eq(schema.products.householdId, hid)).orderBy(schema.products.name, schema.products.id).limit(1001),
         db
           .select()
           .from(schema.shoppingItems)
           .where(eq(schema.shoppingItems.householdId, hid))
-          .orderBy(schema.shoppingItems.createdAt)
-          .limit(500),
+          .orderBy(desc(schema.shoppingItems.createdAt), desc(schema.shoppingItems.id))
+          .limit(501),
         db
           .select()
           .from(schema.purchases)
@@ -3974,7 +4834,7 @@ export const Actions = {
           .where(eq(schema.stockMovements.householdId, hid))
           .orderBy(desc(schema.stockMovements.createdAt))
           .limit(100),
-        db.select().from(schema.recipes).where(eq(schema.recipes.householdId, hid)).orderBy(schema.recipes.name).limit(1000),
+        db.select().from(schema.recipes).where(eq(schema.recipes.householdId, hid)).orderBy(schema.recipes.name, schema.recipes.id).limit(1001),
         db
           .select()
           .from(schema.mealPlans)
@@ -3986,7 +4846,7 @@ export const Actions = {
             ),
           )
           .orderBy(schema.mealPlans.date, schema.mealPlans.id)
-          .limit(3000),
+          .limit(3001),
         db
           .select()
           .from(schema.mealProposals)
@@ -3998,7 +4858,7 @@ export const Actions = {
             ),
           )
           .orderBy(schema.mealProposals.date, schema.mealProposals.id)
-          .limit(3000),
+          .limit(3001),
         db
           .select()
           .from(schema.activityLog)
@@ -4006,6 +4866,26 @@ export const Actions = {
           .orderBy(desc(schema.activityLog.createdAt))
           .limit(30),
       ]);
+      // Decisión 18: topes con aviso. Se pidió una fila de más en
+      // cada sección para saber si hay recorte.
+      const truncated = {
+        products: productRows.length > 1000,
+        recipes: recipeRows.length > 1000,
+        shopping: shoppingRows.length > 500,
+        mealPlans: planRows.length > 3000,
+        proposals: proposalRows.length > 3000,
+        catalog: false,
+      };
+      productRows = productRows.slice(0, 1000);
+      recipeRows = recipeRows.slice(0, 1000);
+      // Compra: las 500 más recientes, enseñadas en orden cronológico.
+      shoppingRows = shoppingRows.slice(0, 500).reverse();
+      planRows = planRows.slice(0, 3000);
+      proposalRows = proposalRows.slice(0, 3000);
+      // Miembros antiguos (decisión 14): no salen como miembros,
+      // pero su nombre se conserva en lista/historial/chat.
+      const memberNameById = new Map(memberRows.map((m) => [m.id, m.name]));
+      const activeMemberRows = memberRows.filter((m) => m.former === 0);
       // Filas dependientes: filtradas en SQL por los ids del grupo activo.
       const productIds = productRows.map((p) => p.id);
       const recipeIds = recipeRows.map((r) => r.id);
@@ -4019,6 +4899,7 @@ export const Actions = {
                 .select()
                 .from(schema.productRatings)
                 .where(inArray(schema.productRatings.productId, productIds))
+                .limit(20000)
             : Promise.resolve(empty<typeof schema.productRatings.$inferSelect>()),
           recipeIds.length > 0
             ? db
@@ -4026,24 +4907,28 @@ export const Actions = {
                 .from(schema.recipeIngredients)
                 .where(inArray(schema.recipeIngredients.recipeId, recipeIds))
                 .orderBy(schema.recipeIngredients.id)
+                .limit(20000)
             : Promise.resolve(empty<typeof schema.recipeIngredients.$inferSelect>()),
           recipeIds.length > 0
             ? db
                 .select()
                 .from(schema.memberPortions)
                 .where(inArray(schema.memberPortions.recipeId, recipeIds))
+                .limit(20000)
             : Promise.resolve(empty<typeof schema.memberPortions.$inferSelect>()),
           planIds.length > 0
             ? db
                 .select()
                 .from(schema.mealParticipants)
                 .where(inArray(schema.mealParticipants.mealPlanId, planIds))
+                .limit(20000)
             : Promise.resolve(empty<typeof schema.mealParticipants.$inferSelect>()),
           proposalIds.length > 0
             ? db
                 .select()
                 .from(schema.proposalVotes)
                 .where(inArray(schema.proposalVotes.proposalId, proposalIds))
+                .limit(20000)
             : Promise.resolve(empty<typeof schema.proposalVotes.$inferSelect>()),
           proposalIds.length > 0
             ? db
@@ -4086,7 +4971,7 @@ export const Actions = {
         commentRows.map((c) => [c.proposalId, c.count]),
       );
       const productIdSet = new Set(productRows.map((p) => p.id));
-      const memberIdSet = new Set(memberRows.map((m) => m.id));
+      const memberIdSet = new Set(activeMemberRows.map((m) => m.id));
 
       const lastPurchaseRows =
         productIds.length > 0
@@ -4166,7 +5051,11 @@ export const Actions = {
               baseQuantity: i.baseQuantity,
               unit: i.unit,
               alternatives: parseAlternatives(i.alternatives),
-              selectedAlternative: i.selectedAlternative ?? 0,
+              selectedAlternative: (() => {
+                const alts = parseAlternatives(i.alternatives);
+                const sel = i.selectedAlternative ?? 0;
+                return alts.length === 0 ? 0 : Math.min(Math.max(sel, 0), alts.length - 1);
+              })(),
             })),
         })),
       );
@@ -4177,13 +5066,15 @@ export const Actions = {
       const myMember = await myMemberIn(db, account, hid);
       // Catálogo de la cuenta: solo fichas registradas por la propia
       // cuenta; sin backfill de productos de otros (decisión 19).
-      const myProducts = await catalogProductsOut(ctx, db, account.id);
-      const memberPhotoUrls = await memberPhotoUrlById(ctx, db, memberRows);
+      const catalog = await catalogProductsOut(ctx, db, account.id);
+      truncated.catalog = catalog.truncated;
+      const myProducts = catalog.items;
+      const memberPhotoUrls = await memberPhotoUrlById(ctx, db, activeMemberRows);
       return {
         households,
         household,
         myMemberId: myMember?.id ?? null,
-        members: memberRows.map((m) => ({
+        members: activeMemberRows.map((m) => ({
           id: m.id,
           name: m.name,
           color: m.color,
@@ -4218,6 +5109,7 @@ export const Actions = {
           note: s.note,
           origin: s.origin ?? null,
           requestedBy: s.requestedBy,
+          requestedByName: memberNameById.get(s.requestedBy) ?? null,
           isNewProduct: s.isNewProduct === 1,
           createdAt: s.createdAt.toISOString(),
         })),
@@ -4229,6 +5121,7 @@ export const Actions = {
           unit: p.unit,
           price: p.price,
           boughtBy: p.boughtBy,
+          boughtByName: memberNameById.get(p.boughtBy) ?? null,
           purchasedAt: p.purchasedAt.toISOString(),
         })),
         movements: movementRows.map((m) => ({
@@ -4247,6 +5140,7 @@ export const Actions = {
           recipeIngredientId: p.recipeIngredientId,
           memberId: p.memberId,
           quantity: p.quantity,
+          alternativeIndex: p.alternativeIndex ?? null,
         })),
         mealPlans: await Promise.all(
           planRows.map(async (p) => {
@@ -4270,7 +5164,12 @@ export const Actions = {
               autoSkipped: auto.skipped,
               autoShortfall: auto.shortfall,
               deducted: active ? current.deducted : [],
-              deductionSkipped: active ? current.skipped : [],
+              deductionSkipped: [
+                ...current.skipped,
+                ...(legacyRecordWarning(p, current)
+                  ? [legacyRecordWarning(p, current)!]
+                  : []),
+              ],
               deductionShortfall: active ? current.shortfall : [],
               notMadeAt: p.notMadeAt ? p.notMadeAt.toISOString() : null,
               participantIds: participantsByPlan.get(p.id) ?? [],
@@ -4295,6 +5194,7 @@ export const Actions = {
             recipeId: p.recipeId,
             dishName: p.dishName,
             proposedBy: p.proposedBy,
+            proposedByName: memberNameById.get(p.proposedBy) ?? null,
             voterIds: yesIds,
             noVoterIds: noIds,
             voteDeadline: deadline.toISOString(),
@@ -4307,10 +5207,13 @@ export const Actions = {
         activity: activityRows.map((a) => ({
           id: a.id,
           memberId: a.memberId,
+          memberName:
+            a.memberId != null ? (memberNameById.get(a.memberId) ?? null) : null,
           type: a.type,
           description: a.description,
           createdAt: a.createdAt.toISOString(),
         })),
+        truncated,
       };
     },
   }),
@@ -4322,12 +5225,16 @@ export const Actions = {
     request: z.object({
       householdId: z.number().int().positive(),
       offset: z.number().int().min(0).max(100_000).default(0),
+      // Paginación por id (N-B2): con beforeId no se duplican ni se
+      // saltan filas si entra una compra nueva entre páginas.
+      beforeId: z.number().int().positive().nullable().optional(),
       limit: z.number().int().min(1).max(100).default(100),
       ...sessionField,
     }),
     response: z.object({
       purchases: z.array(purchaseOut),
       hasMore: z.boolean(),
+      nextBeforeId: z.number().nullable(),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -4336,12 +5243,24 @@ export const Actions = {
       const rows = await db
         .select()
         .from(schema.purchases)
-        .where(eq(schema.purchases.householdId, args.householdId))
+        .where(
+          and(
+            eq(schema.purchases.householdId, args.householdId),
+            ...(args.beforeId != null
+              ? [lt(schema.purchases.id, args.beforeId)]
+              : []),
+          ),
+        )
         .orderBy(desc(schema.purchases.purchasedAt), desc(schema.purchases.id))
         .limit(args.limit + 1)
-        .offset(args.offset);
+        .offset(args.beforeId != null ? 0 : args.offset);
       const hasMore = rows.length > args.limit;
       const page = hasMore ? rows.slice(0, args.limit) : rows;
+      const memberRows = await db
+        .select({ id: schema.members.id, name: schema.members.name })
+        .from(schema.members)
+        .where(eq(schema.members.householdId, args.householdId));
+      const nameById = new Map(memberRows.map((m) => [m.id, m.name]));
       return {
         purchases: page.map((p) => ({
           id: p.id,
@@ -4351,9 +5270,11 @@ export const Actions = {
           unit: p.unit,
           price: p.price,
           boughtBy: p.boughtBy,
+          boughtByName: nameById.get(p.boughtBy) ?? null,
           purchasedAt: p.purchasedAt.toISOString(),
         })),
         hasMore,
+        nextBeforeId: hasMore ? (page[page.length - 1]?.id ?? null) : null,
       };
     },
   }),
@@ -4367,12 +5288,14 @@ export const Actions = {
       role: z.enum(["admin", "member"]).default("member"),
       householdId: z.number().int().positive().nullable().optional(),
       accountId: z.number().int().positive().nullable().optional(),
+      idempotencyKey: z.string().trim().min(1).max(100).optional(),
       ...sessionField,
     }),
     response: idOut,
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
+      return withIdempotency(db, account.id, "createMember", args.idempotencyKey, async () => {
       if (args.householdId == null) throw new Error("Falta indicar el grupo.");
       await assertHouseholdAccess(db, account, args.householdId);
       if (args.role === "admin") await assertHouseholdAdmin(db, account, args.householdId);
@@ -4385,10 +5308,10 @@ export const Actions = {
       await db.transaction(async (tx) => {
         await lockHousehold(tx, hid);
         if (linkedAccountId != null) {
-          const existing = await tx.select({ id: schema.members.id }).from(schema.members).where(and(eq(schema.members.householdId, hid), eq(schema.members.accountId, account.id))).limit(1);
+          const existing = await tx.select({ id: schema.members.id }).from(schema.members).where(and(eq(schema.members.householdId, hid), eq(schema.members.accountId, account.id), eq(schema.members.former, 0))).limit(1);
           if (existing.length > 0) throw new Error("Ya tienes un perfil en este grupo.");
         }
-        const countRows = await tx.select({ count: sql<number>`count(*)`.mapWith(Number) }).from(schema.members).where(eq(schema.members.householdId, hid));
+        const countRows = await tx.select({ count: sql<number>`count(*)`.mapWith(Number) }).from(schema.members).where(and(eq(schema.members.householdId, hid), eq(schema.members.former, 0)));
         if ((countRows[0]?.count ?? 0) >= 20) throw new Error("Este grupo ya tiene 20 miembros.");
         const rows = await tx.insert(schema.members).values({ name: args.name, color: args.color, role: args.role, householdId: hid, accountId: linkedAccountId }).returning({ id: schema.members.id });
         insertedId = rows[0]?.id ?? null;
@@ -4397,6 +5320,7 @@ export const Actions = {
       await logActivityBestEffort(db, insertedId, "member", `${args.name} se ha unido al grupo`, hid);
       ctx.invalidateQueries();
       return { id: insertedId };
+      }, { ...args, sessionToken: undefined, idempotencyKey: undefined });
     },
   }),
 
@@ -4427,7 +5351,7 @@ export const Actions = {
         .where(eq(schema.members.id, args.id))
         .limit(1);
       const target = rows[0];
-      if (!target) throw new Error("Ese perfil no existe.");
+      if (!target || target.former === 1) throw new Error("Ese perfil no existe.");
       if (target.householdId == null)
         throw new Error("Ese perfil no pertenece a ningún grupo.");
       await assertHouseholdAccess(db, account, target.householdId);
@@ -4442,20 +5366,24 @@ export const Actions = {
       // S-12: una cuenta solo tiene un perfil por grupo.
       const existing = await myMemberIn(db, account, target.householdId);
       if (existing) throw new Error("Ya tienes un perfil en este grupo.");
-      // Solo se vincula si sigue sin vincular: si otra petición lo
-      // reclamó a la vez, esta no pisa su vínculo.
-      const updated = await db
-        .update(schema.members)
-        .set({ accountId: account.id })
-        .where(
-          and(
-            eq(schema.members.id, args.id),
-            isNull(schema.members.accountId),
-          ),
-        )
-        .returning({ id: schema.members.id });
-      if (updated.length === 0)
-        throw new Error("Ese perfil ya está vinculado a una cuenta.");
+      await db.transaction(async (tx) => {
+        await lockHousehold(tx, target.householdId as number);
+        const mine = await tx.select({ id: schema.members.id }).from(schema.members).where(and(eq(schema.members.householdId, target.householdId as number), eq(schema.members.accountId, account.id), eq(schema.members.former, 0))).limit(1);
+        if (mine.length > 0) throw new Error("Ya tienes un perfil en este grupo.");
+        const updated = await tx
+          .update(schema.members)
+          .set({ accountId: account.id })
+          .where(
+            and(
+              eq(schema.members.id, args.id),
+              isNull(schema.members.accountId),
+              eq(schema.members.former, 0),
+            ),
+          )
+          .returning({ id: schema.members.id });
+        if (updated.length === 0)
+          throw new Error("Ese perfil ya está vinculado a una cuenta.");
+      });
       ctx.invalidateQueries();
       return { id: args.id };
     },
@@ -4483,7 +5411,9 @@ export const Actions = {
         await lockHousehold(tx, hid);
         const rows = await tx.select().from(schema.members).where(eq(schema.members.id, args.id)).for("update").limit(1);
         const target = rows[0];
-        if (!target || target.householdId !== hid) throw new Error("El miembro no existe.");
+        if (!target || target.householdId !== hid || target.former === 1) throw new Error("El miembro no existe.");
+        if (args.role !== undefined && args.role !== target.role) await assertHouseholdAdmin(tx, account, hid);
+        if (personalTouched && target.accountId == null) await assertHouseholdAdmin(tx, account, hid);
         if (args.role === "admin" && target.accountId == null) {
           throw new Error("Un perfil sin cuenta no puede ser administrador. Cuando se una con su cuenta, un administrador podrá subirle el rol.");
         }
@@ -4514,13 +5444,14 @@ export const Actions = {
       await assertHouseholdAdmin(db, account, hid);
       await db.transaction(async (tx) => {
         const house = await lockHousehold(tx, hid);
+        await assertHouseholdAdmin(tx, account, hid);
         const rows = await tx.select().from(schema.members).where(eq(schema.members.id, args.id)).for("update").limit(1);
         const target = rows[0];
-        if (!target || target.householdId !== hid) throw new Error("El miembro no existe.");
+        if (!target || target.householdId !== hid || target.former === 1) throw new Error("El miembro no existe.");
         if (target.accountId != null && house?.createdByAccountId === target.accountId) {
           throw new Error("No se puede borrar el perfil del creador del grupo.");
         }
-        const all = await tx.select({ id: schema.members.id }).from(schema.members).where(eq(schema.members.householdId, hid));
+        const all = await tx.select({ id: schema.members.id }).from(schema.members).where(and(eq(schema.members.householdId, hid), eq(schema.members.former, 0)));
         if (all.length <= 1) throw new Error("El grupo debe tener al menos un miembro.");
         if (await isSoleAdmin(tx, args.id)) {
           throw new Error("No se puede borrar al único administrador del grupo. Nombra antes a otro administrador.");
@@ -4560,7 +5491,7 @@ export const Actions = {
       const others = ids.filter((x) => x !== args.householdId);
       await db.transaction(async (tx) => {
         const house = await lockHousehold(tx, args.householdId);
-        const rows = await tx.select().from(schema.members).where(and(eq(schema.members.householdId, args.householdId), eq(schema.members.accountId, account.id))).for("update").limit(1);
+        const rows = await tx.select().from(schema.members).where(and(eq(schema.members.householdId, args.householdId), eq(schema.members.accountId, account.id), eq(schema.members.former, 0))).for("update").limit(1);
         const mine = rows[0];
         if (!mine) throw new Error("No tienes perfil en ese grupo.");
         if (house?.createdByAccountId === account.id) {
@@ -4569,7 +5500,7 @@ export const Actions = {
         if (await isSoleAdmin(tx, mine.id)) {
           throw new Error("Eres el único administrador del grupo. Nombra antes a otro administrador para poder salir.");
         }
-        const all = await tx.select({ id: schema.members.id }).from(schema.members).where(eq(schema.members.householdId, args.householdId));
+        const all = await tx.select({ id: schema.members.id }).from(schema.members).where(and(eq(schema.members.householdId, args.householdId), eq(schema.members.former, 0)));
         if (all.length <= 1) throw new Error("Eres el único miembro del grupo. Para dejarlo, borra el grupo.");
         await deleteMemberData(tx, [mine.id]);
       });
@@ -4625,8 +5556,8 @@ export const Actions = {
       if (member.accountId !== account.id) {
         throw new Error("Solo puedes escribir con tu propio miembro.");
       }
-      if (await rateLimitBlocked(db, chatKey)) {
-        throw new Error("Espera un momento antes de enviar otro mensaje.");
+      if (member.former === 1) {
+        throw new Error("Ese miembro no pertenece a este grupo.");
       }
       // La receta enlazada, si viene, tiene que ser del mismo grupo:
       // S-M1: antes solo se comprobaba que el usuario pudiera verla
@@ -4638,7 +5569,12 @@ export const Actions = {
           throw new Error("Esa receta no pertenece a este grupo.");
         }
       }
-      await rateLimitHit(db, chatKey, 1, 1000, 1000);
+      // Atómico: el contador devuelto decide; dos envíos a la vez
+      // no pasan los dos (antes se consultaba y luego se contaba).
+      const chatCount = await rateLimitHit(db, chatKey, 1, 1000, 1000);
+      if (chatCount > 1) {
+        throw new Error("Espera un momento antes de enviar otro mensaje.");
+      }
       const rows = await db
         .insert(schema.chatMessages)
         .values({
@@ -4872,11 +5808,12 @@ export const Actions = {
   // ---------- Categorías ----------
   createCategory: defineAction({
     description: "Crea una categoría/ubicación personalizada de productos.",
-    request: z.object({ name: z.string().trim().min(1).max(60), section: z.enum(["food", "home"]), householdId: z.number().int().positive().nullable().optional(), ...sessionField }),
+    request: z.object({ name: z.string().trim().min(1).max(60), section: z.enum(["food", "home"]), householdId: z.number().int().positive().nullable().optional(), idempotencyKey: z.string().trim().min(1).max(100).optional(), ...sessionField }),
     response: idOut,
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
+      return withIdempotency(db, account.id, "createCategory", args.idempotencyKey, async () => {
       if (args.householdId == null) throw new Error("Falta indicar el grupo.");
       await assertHouseholdAccess(db, account, args.householdId);
       const hid = args.householdId;
@@ -4900,6 +5837,7 @@ export const Actions = {
       if (insertedId == null) throw new Error("No se pudo crear la categoría.");
       ctx.invalidateQueries();
       return { id: insertedId };
+      }, { ...args, sessionToken: undefined, idempotencyKey: undefined });
     },
   }),
 
@@ -4924,24 +5862,29 @@ export const Actions = {
       if (cat.householdId == null)
         throw new Error("Esa categoría no pertenece a ningún grupo.");
       await assertHouseholdAccess(db, account, cat.householdId);
-      const used = await db
-        .select()
-        .from(schema.products)
-        .where(
-          and(
-            eq(schema.products.category, cat.name),
-            eq(schema.products.householdId, cat.householdId),
-          ),
-        )
-        .limit(1);
-      if (used.length > 0) {
-        throw new Error(
-          "Hay productos en esta categoría; muévelos antes de eliminarla.",
-        );
-      }
-      await db
-        .delete(schema.categories)
-        .where(eq(schema.categories.id, args.id));
+      await db.transaction(async (tx) => {
+        await lockHousehold(tx, cat.householdId as number);
+        const lockedCats = await tx.select().from(schema.categories).where(eq(schema.categories.id, args.id)).for("update").limit(1);
+        const lockedCat = lockedCats[0];
+        if (!lockedCat || lockedCat.householdId !== cat.householdId) throw new Error("La categoría no existe.");
+        const used = await tx
+          .select({ id: schema.products.id })
+          .from(schema.products)
+          .where(
+            and(
+              eq(schema.products.category, lockedCat.name),
+              eq(schema.products.section, lockedCat.section),
+              eq(schema.products.householdId, cat.householdId as number),
+            ),
+          )
+          .limit(1);
+        if (used.length > 0) {
+          throw new Error(
+            "Hay productos en esta categoría; muévelos antes de eliminarla.",
+          );
+        }
+        await tx.delete(schema.categories).where(eq(schema.categories.id, args.id));
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -4978,6 +5921,10 @@ export const Actions = {
         throw new Error("Indica la cantidad a partir de la que avisar.");
       }
       assertPackageUnitsCompatible(args.unit, args.packageUnit ?? args.unit);
+      // Tope comprobado antes de subir fotos (la transacción lo
+      // revalida con bloqueo): no dejar fotos huérfanas por un
+      // registro que ya se sabe que va a fallar.
+      await assertHouseholdCap(db, "products", hid, 1000, "productos");
       let photoBlobKey: string | null = null;
       let nutritionPhotoBlobKey: string | null = null;
       let ingredientsPhotoBlobKey: string | null = null;
@@ -4999,12 +5946,13 @@ export const Actions = {
             await lockHousehold(tx, hid);
             const countRows = await tx.select({ count: sql<number>`count(*)`.mapWith(Number) }).from(schema.products).where(eq(schema.products.householdId, hid));
             if ((countRows[0]?.count ?? 0) >= 1000) throw new Error("Este grupo ya tiene 1000 productos.");
+            const categoryName = await ensureCategory(tx, hid, args.category, args.section);
             const rows = await tx
               .insert(schema.products)
               .values({
                 name: args.name,
                 brand: args.brand ?? null,
-                category: args.category,
+                category: categoryName,
                 section: args.section,
                 packageQuantity: args.packageQuantity,
                 currentQuantity: args.currentQuantity,
@@ -5141,15 +6089,10 @@ export const Actions = {
           const oldInNewUnit = convertForProduct(product.currentQuantity, product.unit, finalUnit, product) ?? product.currentQuantity;
           const delta = args.currentQuantity - oldInNewUnit;
           if (delta !== 0) movements.push({ delta, note: `Cantidad corregida al editar la ficha: ${args.currentQuantity} ${finalUnit}` });
-        } else if (args.packageQuantity != null) {
-          const packageInCurrentUnit = convertForProduct(finalPackageQuantity, finalPackageUnit, finalUnit, {
-            unit: finalUnit, packageQuantity: finalPackageQuantity, packageUnit: finalPackageUnit,
-          });
-          if (packageInCurrentUnit != null && finalCurrentQuantity > packageInCurrentUnit) {
-            movements.push({ delta: packageInCurrentUnit - finalCurrentQuantity, note: `Envase cambiado a ${finalPackageQuantity} ${finalPackageUnit}` });
-            finalCurrentQuantity = packageInCurrentUnit;
-          }
         }
+        // Decisión 11 (N-A5): cambiar el tamaño del envase NO toca
+        // la cantidad que hay, aunque haya más de un envase (el
+        // porcentaje real puede pasar del 100 %).
         const set: Record<string, unknown> = { updatedAt: new Date() };
         const { id: _id, photo: _photo, nutritionPhoto: _np, ingredientsPhoto: _ip, sessionToken: _st, packageQuantity: _pq, currentQuantity: _cq, unit: _u, packageUnit: _pu, lowStockMode: _lm, lowStockAmount: _la, ...fields } = args;
         for (const [k, v] of Object.entries(fields)) {
@@ -5186,6 +6129,16 @@ export const Actions = {
           if (nutritionPhoto !== undefined) oldKeys.push(product.nutritionPhotoBlobKey);
           if (ingredientsPhoto !== undefined) oldKeys.push(product.ingredientsPhotoBlobKey);
           const { set, movements } = compute(product);
+          if (args.category !== undefined || args.section !== undefined) {
+            const finalSection = (args.section ?? safeSection(product.section)) as "food" | "home";
+            set.category = await ensureCategory(
+              tx,
+              product.householdId as number,
+              args.category ?? product.category,
+              finalSection,
+            );
+            set.section = finalSection;
+          }
           Object.assign(set, photoSet);
           const updated = await tx.update(schema.products).set(set).where(eq(schema.products.id, args.id)).returning();
           const updatedProduct = updated[0];
@@ -5237,15 +6190,7 @@ export const Actions = {
           if (existingProducts.some((prod) => normalizeProductName(prod.name) === wantedName && normalizeProductName(prod.brand ?? "") === wantedBrand)) {
             throw new Error(`«${catalog.name}» ya está registrado en este hogar. No se ha creado otro igual.`);
           }
-          const categories = await tx.select().from(schema.categories).where(eq(schema.categories.householdId, args.householdId));
-          const existingCategory = categories.find((c) => normalizeProductName(c.name) === normalizeProductName(catalog.category));
-          let categoryName = catalog.category;
-          if (existingCategory) {
-            categoryName = existingCategory.name;
-          } else {
-            if (categories.length >= 200) throw new Error("Este grupo ya tiene 200 categorías.");
-            await tx.insert(schema.categories).values({ name: catalog.category, section: safeSection(catalog.section), householdId: args.householdId });
-          }
+          const categoryName = await ensureCategory(tx, args.householdId, catalog.category, safeSection(catalog.section));
           const rows = await tx.insert(schema.products).values({
             name: catalog.name, brand: catalog.brand, category: categoryName, section: safeSection(catalog.section),
             packageQuantity: catalog.packageQuantity, currentQuantity: args.currentQuantity, unit: catalog.unit,
@@ -5259,6 +6204,8 @@ export const Actions = {
           }).returning({ id: schema.products.id });
           insertedId = rows[0]?.id ?? null;
           if (insertedId == null) throw new Error("No se pudo añadir el producto.");
+          // Decisión 16: la copia nueva queda enlazada a la ficha.
+          await linkCatalogCopy(tx, account.id, catalog.id, insertedId);
           await linkPendingShoppingItems(tx, args.householdId);
           if (args.currentQuantity > 0) {
             await tx.insert(schema.stockMovements).values({ productId: insertedId, delta: args.currentQuantity, reason: "initial", note: "Añadido desde tus productos guardados", memberId: args.memberId ?? null, householdId: args.householdId });
@@ -5329,36 +6276,25 @@ export const Actions = {
 
   adjustStock: defineAction({
     description:
-      "Ajusta manualmente la cantidad disponible de un producto y registra el movimiento con su motivo.",
+      "Ajusta manualmente la cantidad disponible de un producto y registra el movimiento con su motivo. Acepta la unidad en la que viene la cantidad: si el producto cambió de unidad, se convierte o se rechaza, nunca se guarda el número tal cual en otra unidad.",
     request: z.object({
       productId: z.number().int().positive(),
       newQuantity: z.number().min(0).max(1_000_000),
+      unit: unitField.optional(),
       memberId: z.number().int().positive().nullable().optional(),
       note: optText(300),
+      idempotencyKey: z.string().trim().min(1).max(100).optional(),
       ...sessionField,
     }),
     response: okOut,
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
+      return withIdempotency(db, account.id, "adjustStock", args.idempotencyKey, async () => {
       const product = await assertProductAccess(db, account, args.productId);
       if (args.memberId != null) {
-        if (product.householdId != null) {
-          await assertActingMember(
-            db,
-            account,
-            product.householdId,
-            args.memberId,
-          );
-        } else {
-          await actingMemberHousehold(db, account, args.memberId);
-        }
+        await assertActingMember(db, account, product.householdId as number, args.memberId);
       }
-      // Atómico con bloqueo de fila: se bloquea el producto (FOR UPDATE),
-      // se lee su cantidad actual dentro de la transacción y se escribe
-      // el ajuste con su movimiento. Dos ajustes simultáneos ya no
-      // pierden uno (antes se leía la cantidad fuera de la transacción y
-      // se escribía el valor absoluto, como la compra antes de PATCH-2).
       await db.transaction(async (tx) => {
         const locked = await tx
           .select()
@@ -5367,12 +6303,25 @@ export const Actions = {
           .for("update")
           .limit(1);
         const current = locked[0];
-        if (!current) throw new Error("El producto no existe.");
-        const delta = args.newQuantity - current.currentQuantity;
+        if (!current || current.householdId !== product.householdId) throw new Error("El producto no existe.");
+        let newQuantity = args.newQuantity;
+        if (args.unit != null && args.unit !== current.unit) {
+          const converted = convertForProduct(args.newQuantity, args.unit, current.unit, current);
+          if (converted == null) {
+            throw new Error(
+              `La cantidad viene en «${args.unit}» y el producto ahora se mide en «${current.unit}»: no se pueden convertir. Revisa la cantidad.`,
+            );
+          }
+          newQuantity = converted;
+        }
+        if (newQuantity > 1_000_000) {
+          throw new Error("Esa cantidad es demasiado grande. Revisa la cantidad y la unidad.");
+        }
+        const delta = newQuantity - current.currentQuantity;
         if (delta === 0) return;
         await tx
           .update(schema.products)
-          .set({ currentQuantity: args.newQuantity, updatedAt: new Date() })
+          .set({ currentQuantity: newQuantity, updatedAt: new Date() })
           .where(eq(schema.products.id, args.productId));
         await tx.insert(schema.stockMovements).values({
           productId: args.productId,
@@ -5385,9 +6334,53 @@ export const Actions = {
       });
       ctx.invalidateQueries();
       return { ok: true as const };
+      }, { ...args, sessionToken: undefined, idempotencyKey: undefined });
     },
   }),
 
+  deleteCatalogProduct: defineAction({
+    description:
+      "Borra una ficha de tus productos guardados (catálogo de la cuenta). Solo fichas propias; los productos de los hogares no se tocan.",
+    request: z.object({
+      id: z.number().int().positive(),
+      ...sessionField,
+    }),
+    response: okOut,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const account = await requireSession(db, args.sessionToken);
+      let photoKeys: Array<string | null> = [];
+      await db.transaction(async (tx) => {
+        const rows = await tx
+          .select()
+          .from(schema.accountProducts)
+          .where(
+            and(
+              eq(schema.accountProducts.id, args.id),
+              eq(schema.accountProducts.accountId, account.id),
+            ),
+          )
+          .for("update")
+          .limit(1);
+        const catalog = rows[0];
+        if (!catalog) throw new Error("Ese producto no está en tus productos guardados.");
+        photoKeys = [
+          catalog.photoBlobKey,
+          catalog.nutritionPhotoBlobKey,
+          catalog.ingredientsPhotoBlobKey,
+        ];
+        await tx
+          .delete(schema.accountProductSources)
+          .where(eq(schema.accountProductSources.accountProductId, args.id));
+        await tx
+          .delete(schema.accountProducts)
+          .where(eq(schema.accountProducts.id, args.id));
+      });
+      await deleteBlobsIfUnreferenced(ctx, db, photoKeys);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
   rateProduct: defineAction({
     description:
       "Guarda o actualiza la valoración personal de un miembro sobre un producto (estrellas, positivo/negativo, comentario y si volvería a comprarlo).",
@@ -5584,11 +6577,26 @@ export const Actions = {
             const targetKey = normalizeProductName(
               product?.name ?? freeName ?? "",
             );
+            // N-M5: una fila libre ambigua (varios productos con ese
+            // nombre, p. ej. dos marcas de leche) no se la queda
+            // ninguna marca al añadir: solo se fusiona con la fila
+            // ya vinculada a este producto.
+            let ambiguousFreeName = false;
+            if (product != null) {
+              const sameName = await tx
+                .select({ name: schema.products.name })
+                .from(schema.products)
+                .where(eq(schema.products.householdId, hid))
+                .limit(1000);
+              ambiguousFreeName =
+                sameName.filter(
+                  (row) => normalizeProductName(row.name) === targetKey,
+                ).length > 1;
+            }
             const candidates = pending.filter((s) => {
-              // Nunca robar la fila vinculada a otro producto ni
-              // adivinar marca: solo mismo producto o filas libres.
               if (product != null && s.productId === product.id) return true;
               if (s.productId != null) return false;
+              if (ambiguousFreeName) return false;
               return s.freeName != null && normalizeProductName(s.freeName) === targetKey;
             });
             // Fila a la que sumar: primero la vinculada al producto,
@@ -5635,8 +6643,14 @@ export const Actions = {
               if (existingInRowUnit + addedInRowUnit > 1_000_000) {
                 throw new Error("Esa cantidad es demasiado grande. Revisa la cantidad y la unidad.");
               }
+              // La nota nueva no se pierde cortada: si no caben las
+              // dos, manda la nueva y la vieja se recorta con «…».
               const mergedNote = found.note && args.note && found.note !== args.note
-                ? `${found.note} · ${args.note}`.slice(0, 300)
+                ? `${found.note} · ${args.note}`.length <= 300
+                  ? `${found.note} · ${args.note}`
+                  : args.note.length < 295
+                    ? `${args.note} · ${found.note.slice(0, 295 - args.note.length)}…`
+                    : args.note.slice(0, 300)
                 : found.note ?? args.note ?? null;
               await tx
                 .update(schema.shoppingItems)
@@ -5726,20 +6740,18 @@ export const Actions = {
         .select()
         .from(schema.shoppingItems)
         .where(inArray(schema.shoppingItems.id, ids));
-      if (itemRows.length === 0)
+      if (itemRows.length === 0 || itemRows.some((r) => r.householdId == null))
         throw new Error("Ese producto ya no está en la lista.");
-      for (const hid of [
-        ...new Set(
-          itemRows
-            .map((r) => r.householdId)
-            .filter((v): v is number => v != null),
-        ),
-      ]) {
+      const householdIds = [...new Set(itemRows.map((r) => r.householdId as number))];
+      for (const hid of householdIds) {
         await assertHouseholdAccess(db, account, hid);
       }
-      await db
-        .delete(schema.shoppingItems)
-        .where(inArray(schema.shoppingItems.id, ids));
+      await db.transaction(async (tx) => {
+        for (const hid of householdIds) await lockHousehold(tx, hid);
+        await tx
+          .delete(schema.shoppingItems)
+          .where(inArray(schema.shoppingItems.id, ids));
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -5765,6 +6777,9 @@ export const Actions = {
         .max(50)
         .optional(),
       linkProductId: z.number().int().positive().nullable().optional(),
+      // Decisión 15: vincular/registrar un producto con otro nombre
+      // distinto del de la fila exige confirmación expresa.
+      confirmDifferentName: z.boolean().optional(),
       createProduct: z
         .object({
           ...productFields,
@@ -5777,7 +6792,18 @@ export const Actions = {
       idempotencyKey: z.string().trim().min(1).max(100).optional(),
       ...sessionField,
     }),
-    response: okOut,
+    response: z.object({
+      ok: z.literal(true),
+      // Decisión 7: parte que no se sumó al inventario, visible.
+      skipped: z.array(
+        z.object({
+          name: z.string(),
+          quantity: z.number(),
+          unit: z.string(),
+          reason: z.string(),
+        }),
+      ),
+    }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
@@ -5805,18 +6831,16 @@ export const Actions = {
       }
       const rows = items as Array<(typeof itemRows)[number]>;
       const item = rows[0]!;
-      const householdIds = [
-        ...new Set(
-          rows.map((r) => r.householdId).filter((v): v is number => v != null),
-        ),
-      ];
+      if (rows.some((r) => r.householdId == null)) {
+        throw new Error("Ese producto ya no está en la lista de la compra.");
+      }
+      const householdIds = [...new Set(rows.map((r) => r.householdId as number))];
       if (householdIds.length > 1) {
         throw new Error("Esas cantidades no son del mismo grupo.");
       }
-      if (item.householdId != null)
-        await assertHouseholdAccess(db, account, item.householdId);
+      await assertHouseholdAccess(db, account, item.householdId as number);
       const buyerHid = await actingMemberHousehold(db, account, args.boughtBy);
-      if (item.householdId != null && buyerHid !== item.householdId)
+      if (buyerHid !== item.householdId)
         throw new Error("El comprador no pertenece a ese grupo.");
       const already = await db
         .select()
@@ -5826,7 +6850,7 @@ export const Actions = {
       if (already.length > 0) {
         throw new Error("Este producto ya se marcó como comprado.");
       }
-      const purchaseHouseholdId: number = item.householdId ?? buyerHid;
+      const purchaseHouseholdId: number = item.householdId as number;
       const linkedIds = [
         ...new Set(
           rows.map((r) => r.productId).filter((v): v is number => v != null),
@@ -5876,6 +6900,22 @@ export const Actions = {
         if (!product) throw new Error("El producto vinculado no existe.");
         if (product.householdId !== purchaseHouseholdId)
           throw new Error("El producto vinculado no pertenece a tu grupo.");
+      }
+
+      // Decisión 15: vincular o registrar un producto con un nombre
+      // distinto del de la fila se rechaza salvo confirmación
+      // expresa (antes la leche sumaba al AOVE en silencio).
+      const targetName = product?.name ?? args.createProduct?.name ?? null;
+      const rowName = rowLabels[0] ?? null;
+      if (
+        targetName &&
+        rowName &&
+        normalizeProductName(targetName) !== normalizeProductName(rowName) &&
+        args.confirmDifferentName !== true
+      ) {
+        throw new Error(
+          `En la lista pone «${rowName}» y el producto es «${targetName}»: son nombres distintos. Confirma que es ese producto o elige el de la lista.`,
+        );
       }
 
       // Cantidades compradas por fila, con su unidad. Sin unidad
@@ -5981,97 +7021,158 @@ export const Actions = {
         product?.name ??
         args.createProduct?.name ??
         displayProductName(item.freeName ?? "Producto");
-      const steps: Array<(tx: Tx) => Promise<unknown>> = [];
-
-      // Producto nuevo: se registra dentro de la misma transacción que
-      // la compra, con la suma de todas las cantidades convertidas, y
-      // su ficha queda en el catálogo de la cuenta (v1.0.52).
-      if (productId == null && args.createProduct) {
-        const cp = args.createProduct;
-        const photoKeys = newPhotoKeys ?? {
-          photoBlobKey: null,
-          nutritionPhotoBlobKey: null,
-          ingredientsPhotoBlobKey: null,
-        };
-        displayName = cp.name;
-        steps.push(async (tx) => {
+      const skippedParts = convertedParts
+        .filter((part) => !part.countsToStock)
+        .map((part) => ({
+          name: displayName,
+          quantity: part.purchaseQty,
+          unit: part.purchaseUnit,
+          reason:
+            "No se sumó al inventario porque esa unidad no se puede convertir a la del producto; queda anotada en el historial.",
+        }));
+      try {
+        await db.transaction(async (tx) => {
+          // N-M4: bloquear hogar, filas y producto y revalidar
+          // dentro: añadir/quitar de la lista o cambiar la unidad
+          // a la vez ya no pierde cantidades ni suma en otra unidad.
           await lockHousehold(tx, purchaseHouseholdId);
-          const countRows = await tx.select({ count: sql<number>`count(*)`.mapWith(Number) }).from(schema.products).where(eq(schema.products.householdId, purchaseHouseholdId));
-          if ((countRows[0]?.count ?? 0) >= 1000) throw new Error("Este grupo ya tiene 1000 productos.");
-          const insertedRows = await tx
-            .insert(schema.products)
-            .values({
-              name: cp.name,
-              brand: cp.brand ?? null,
-              category: cp.category,
-              section: cp.section,
-              packageQuantity: cp.packageQuantity,
-              currentQuantity: cp.currentQuantity > 0 ? cp.currentQuantity : totalPurchaseQty,
-              unit: cp.unit,
-              packageUnit: cp.packageUnit ?? cp.unit,
-              lowThreshold: cp.lowThreshold,
-              lowStockMode: cp.lowStockMode,
-              lowStockAmount:
-                cp.lowStockMode === "amount" ? (cp.lowStockAmount ?? null) : null,
-              ingredients: cp.ingredients ?? null,
-              nutrition: cp.nutrition ? JSON.stringify(cp.nutrition) : null,
-              notes: cp.notes ?? null,
-              manufacturerInstructions: cp.manufacturerInstructions ?? null,
-              typicalDurationDays: cp.typicalDurationDays ?? null,
-              photoBlobKey: photoKeys.photoBlobKey,
-              nutritionPhotoBlobKey: photoKeys.nutritionPhotoBlobKey,
-              ingredientsPhotoBlobKey: photoKeys.ingredientsPhotoBlobKey,
-              householdId: purchaseHouseholdId,
-            })
-            .returning();
-          const inserted = insertedRows[0];
-          if (!inserted) throw new Error("No se pudo registrar el producto.");
-          productId = inserted.id;
-          await syncAccountCatalog(tx, account.id, inserted);
-          await tx.insert(schema.stockMovements).values({
-            productId: inserted.id,
-            delta: cp.currentQuantity > 0 ? cp.currentQuantity : totalPurchaseQty,
-            reason: "initial",
-            note: "Registro al comprarlo por primera vez",
-            memberId: args.boughtBy,
-            householdId: purchaseHouseholdId,
-          });
-        });
-      } else if (product != null) {
-        const linkedProductId = product.id;
-        displayName = product.name;
-        steps.push(
-          (tx) =>
-            tx
-              .update(schema.products)
-              .set({
-                // Incremento en SQL, no lectura+escritura: dos compras
-                // simultáneas del mismo producto ya no pierden una suma.
-                currentQuantity: sql`${schema.products.currentQuantity} + ${totalPurchaseQty}`,
-                updatedAt: new Date(),
+          const lockedRows = await tx
+            .select()
+            .from(schema.shoppingItems)
+            .where(inArray(schema.shoppingItems.id, partIds))
+            .orderBy(schema.shoppingItems.id)
+            .for("update");
+          if (lockedRows.length !== partIds.length) {
+            throw new Error("Ese producto ya no está en la lista de la compra.");
+          }
+          const lockedById = new Map(lockedRows.map((r) => [r.id, r]));
+          for (const row of rows) {
+            const locked = lockedById.get(row.id);
+            if (
+              !locked ||
+              locked.householdId !== purchaseHouseholdId ||
+              locked.productId !== row.productId ||
+              locked.freeName !== row.freeName ||
+              locked.quantity !== row.quantity ||
+              locked.unit !== row.unit
+            ) {
+              throw new Error(
+                "La lista de la compra acaba de cambiar. Revisa la cantidad y vuelve a intentarlo.",
+              );
+            }
+          }
+          const alreadyTx = await tx
+            .select({ id: schema.purchases.id })
+            .from(schema.purchases)
+            .where(inArray(schema.purchases.shoppingItemId, partIds))
+            .limit(1);
+          if (alreadyTx.length > 0) {
+            throw new Error("Este producto ya se marcó como comprado.");
+          }
+          if (productId == null && args.createProduct) {
+            const cp = args.createProduct;
+            const photoKeys = newPhotoKeys ?? {
+              photoBlobKey: null,
+              nutritionPhotoBlobKey: null,
+              ingredientsPhotoBlobKey: null,
+            };
+            displayName = cp.name;
+            const countRows = await tx.select({ count: sql<number>`count(*)`.mapWith(Number) }).from(schema.products).where(eq(schema.products.householdId, purchaseHouseholdId));
+            if ((countRows[0]?.count ?? 0) >= 1000) throw new Error("Este grupo ya tiene 1000 productos.");
+            const categoryName = await ensureCategory(tx, purchaseHouseholdId, cp.category, cp.section);
+            // Decisión 15: currentQuantity es lo que ya había en
+            // casa; la compra suma encima (200 + 500 = 700).
+            const insertedRows = await tx
+              .insert(schema.products)
+              .values({
+                name: cp.name,
+                brand: cp.brand ?? null,
+                category: categoryName,
+                section: cp.section,
+                packageQuantity: cp.packageQuantity,
+                currentQuantity: cp.currentQuantity + totalPurchaseQty,
+                unit: cp.unit,
+                packageUnit: cp.packageUnit ?? cp.unit,
+                lowThreshold: cp.lowThreshold,
+                lowStockMode: cp.lowStockMode,
+                lowStockAmount:
+                  cp.lowStockMode === "amount" ? (cp.lowStockAmount ?? null) : null,
+                ingredients: cp.ingredients ?? null,
+                nutrition: cp.nutrition ? JSON.stringify(cp.nutrition) : null,
+                notes: cp.notes ?? null,
+                manufacturerInstructions: cp.manufacturerInstructions ?? null,
+                typicalDurationDays: cp.typicalDurationDays ?? null,
+                photoBlobKey: photoKeys.photoBlobKey,
+                nutritionPhotoBlobKey: photoKeys.nutritionPhotoBlobKey,
+                ingredientsPhotoBlobKey: photoKeys.ingredientsPhotoBlobKey,
+                householdId: purchaseHouseholdId,
               })
-              .where(eq(schema.products.id, linkedProductId)),
-          ...convertedParts.filter((part) => part.countsToStock).map(
-            (part) => (tx: Tx) =>
-              tx.insert(schema.stockMovements).values({
-                productId: linkedProductId,
+              .returning();
+            const inserted = insertedRows[0];
+            if (!inserted) throw new Error("No se pudo registrar el producto.");
+            productId = inserted.id;
+            await syncAccountCatalog(tx, account.id, inserted);
+            if (cp.currentQuantity > 0) {
+              await tx.insert(schema.stockMovements).values({
+                productId: inserted.id,
+                delta: cp.currentQuantity,
+                reason: "initial",
+                note: "Lo que ya había en casa al registrarlo",
+                memberId: args.boughtBy,
+                householdId: purchaseHouseholdId,
+              });
+            }
+            for (const part of convertedParts.filter((p) => p.countsToStock)) {
+              await tx.insert(schema.stockMovements).values({
+                productId: inserted.id,
                 delta: part.purchaseQty,
                 reason: "purchase",
                 note: "Compra desde la lista de la compra",
                 memberId: args.boughtBy,
                 householdId: purchaseHouseholdId,
-              }),
-          ),
-        );
-      }
-
-      // Historial: una compra por cantidad, sin perder ninguna; el
-      // precio (si lo hay) va solo en la primera para no contarlo
-      // dos veces.
-      steps.push(
-        ...convertedParts.map(
-          (part, i) => (tx: Tx) =>
-            tx.insert(schema.purchases).values({
+              });
+            }
+          } else if (product != null) {
+            displayName = product.name;
+            const lockedProductRows = await tx
+              .select()
+              .from(schema.products)
+              .where(eq(schema.products.id, product.id))
+              .for("update")
+              .limit(1);
+            const lockedProduct = lockedProductRows[0];
+            if (
+              !lockedProduct ||
+              lockedProduct.householdId !== purchaseHouseholdId ||
+              lockedProduct.unit !== product.unit ||
+              lockedProduct.packageQuantity !== product.packageQuantity ||
+              (lockedProduct.packageUnit ?? lockedProduct.unit) !==
+                (product.packageUnit ?? product.unit)
+            ) {
+              throw new Error(
+                "El producto acaba de cambiar. Revisa la cantidad y vuelve a intentarlo.",
+              );
+            }
+            await tx
+              .update(schema.products)
+              .set({
+                currentQuantity: sql`${schema.products.currentQuantity} + ${totalPurchaseQty}`,
+                updatedAt: new Date(),
+              })
+              .where(eq(schema.products.id, product.id));
+            for (const part of convertedParts.filter((p) => p.countsToStock)) {
+              await tx.insert(schema.stockMovements).values({
+                productId: product.id,
+                delta: part.purchaseQty,
+                reason: "purchase",
+                note: "Compra desde la lista de la compra",
+                memberId: args.boughtBy,
+                householdId: purchaseHouseholdId,
+              });
+            }
+          }
+          for (const [i, part] of convertedParts.entries()) {
+            await tx.insert(schema.purchases).values({
               productId: part.countsToStock ? productId : null,
               name:
                 product?.name ??
@@ -6083,33 +7184,20 @@ export const Actions = {
               boughtBy: args.boughtBy,
               shoppingItemId: part.row.id,
               householdId: purchaseHouseholdId,
-            }),
-        ),
-        (tx) =>
-          tx
+            });
+          }
+          await tx
             .delete(schema.shoppingItems)
-            .where(inArray(schema.shoppingItems.id, partIds)),
-      );
-      // v1.0.54: si al comprar se registró el producto, las
-      // demás filas pendientes con ese nombre quedan vinculadas
-      // en la misma transacción.
-      steps.push(async (tx) => {
-        await linkPendingShoppingItems(tx, purchaseHouseholdId);
-      });
-      try {
-        await inTransaction(db, steps);
+            .where(inArray(schema.shoppingItems.id, partIds));
+          await linkPendingShoppingItems(tx, purchaseHouseholdId);
+        });
       } catch (err) {
         await deleteUploadedBlobs(ctx, uploadedKeys, db);
-        // C-B3: dos compras a la vez pueden pasar la comprobación de
-        // arriba; el índice único rechaza la segunda con 23505 y se
-        // traduce al mismo mensaje claro (antes, un error genérico).
         if (isUniqueViolationError(err)) {
           throw new Error("Este producto ya se marcó como comprado.");
         }
         throw err;
       }
-      // Best-effort (C-M4): la compra ya está guardada; si el
-      // registro de actividad falla, no se devuelve un error.
       const partsLabel = convertedParts
         .map((part) => `${part.purchaseQty} ${part.purchaseUnit}`)
         .join(" + ");
@@ -6117,11 +7205,11 @@ export const Actions = {
         db,
         args.boughtBy,
         "purchase",
-        `${await memberNameBestEffort(db, args.boughtBy)} ha comprado «${displayName}» (${partsLabel})`,
+        `${await memberNameBestEffort(db, args.boughtBy)} ha comprado «${displayName}» (${partsLabel})${skippedParts.length ? `; no sumado al inventario: ${skippedParts.map((s) => `${s.quantity} ${s.unit}`).join(", ")}` : ""}`,
         purchaseHouseholdId,
       );
       ctx.invalidateQueries();
-      return { ok: true as const };
+      return { ok: true as const, skipped: skippedParts };
       }, { ...args, sessionToken: undefined, idempotencyKey: undefined });
     },
   }),
@@ -6278,18 +7366,27 @@ export const Actions = {
         .max(40)
         .optional(),
     }),
-    response: okOut,
+    response: z.object({
+      ok: z.literal(true),
+      skipped: z.array(z.string()),
+    }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
       const recipe = await assertRecipeAccess(db, account, args.id);
+      if (args.ingredients) {
+        const ids = args.ingredients.map((i) => i.id).filter((v) => v != null);
+        if (new Set(ids).size !== ids.length) {
+          throw new Error("Un ingrediente viene repetido en la receta. Revisa la lista de ingredientes.");
+        }
+      }
       // Anti-IDOR: cada ingrediente con id debe pertenecer a esta receta
       // (antes se podía modificar un ingrediente de cualquier receta) y
       // cada productId debe ser un producto del mismo grupo (en una sola
       // consulta, P-H4; la unidad se guarda para forzarla, C-A2).
       let productUnits = new Map<
         number,
-        { unit: string; packageQuantity: number; packageUnit: string | null }
+        { unit: string; packageQuantity: number; packageUnit: string | null; name: string }
       >();
       if (args.ingredients) {
         const existingForCheck = await db
@@ -6328,82 +7425,46 @@ export const Actions = {
           newPhotoKey = set.photoBlobKey as string | null;
         } catch (err) { await deleteUploadedBlobs(ctx, [newPhotoKey], db); throw err; }
       }
-      const recipeSteps: Array<(tx: Tx) => Promise<unknown>> = [];
-      if (Object.keys(set).length > 0) recipeSteps.push((tx) => tx.update(schema.recipes).set(set).where(eq(schema.recipes.id, id)));
-      if (ingredients) {
-        const existing = await db
-          .select()
-          .from(schema.recipeIngredients)
-          .where(eq(schema.recipeIngredients.recipeId, id));
-        const keptIds = new Set(
-          ingredients.map((i) => i.id).filter((v) => v != null),
-        );
-        const steps = recipeSteps;
-        for (const old of existing) {
-          if (!keptIds.has(old.id)) {
-            steps.push(
-              (tx) =>
-                tx
-                  .delete(schema.memberPortions)
-                  .where(
-                    eq(schema.memberPortions.recipeIngredientId, old.id),
-                  ),
-              (tx) =>
-                tx
-                  .delete(schema.recipeIngredients)
-                  .where(eq(schema.recipeIngredients.id, old.id)),
-            );
+      const skipped: string[] = [];
+      try {
+        await db.transaction(async (tx) => {
+          // Bloquear la receta y leer sus ingredientes dentro: dos
+          // ediciones a la vez no se pisan ni resucitan borrados.
+          const lockedRecipe = await tx
+            .select({ id: schema.recipes.id })
+            .from(schema.recipes)
+            .where(eq(schema.recipes.id, id))
+            .for("update")
+            .limit(1);
+          if (lockedRecipe.length === 0) throw new Error("La receta no existe.");
+          if (Object.keys(set).length > 0) {
+            await tx.update(schema.recipes).set(set).where(eq(schema.recipes.id, id));
           }
-        }
-        for (let ingIndex = 0; ingIndex < ingredients.length; ingIndex++) {
-          const ing = ingredients[ingIndex]!;
-          const resolved = resolvedByInput![ingIndex]!;
-          if (ing.id != null) {
-            const ingredientId = ing.id;
-            steps.push((tx) =>
-              tx
-                .update(schema.recipeIngredients)
-                .set({
-                  productId: resolved.productId,
-                  ingredientName: resolved.name,
-                  baseQuantity: resolved.quantity,
-                  unit: resolved.unit,
-                  alternatives: resolved.alternativesJson,
-                  selectedAlternative: resolved.selectedAlternative,
-                })
-                .where(eq(schema.recipeIngredients.id, ingredientId)),
-            );
-            // v1.0.54: si la unidad del ingrediente cambia dentro de
-            // la misma familia (kg a g), las cantidades por persona
-            // se convierten para seguir significando lo mismo. Si
-            // cambia de familia (ml a g, corrección de la dieta), el
-            // número se queda: era la etiqueta la que estaba mal.
-            const oldRow = existing.find((e) => e.id === ingredientId);
-            if (oldRow && oldRow.unit !== resolved.unit) {
-              const factor = convertQty(1, oldRow.unit, resolved.unit);
-              if (factor != null && factor !== 1) {
-                steps.push(async (tx) => {
-                  const portions = await tx
-                    .select()
-                    .from(schema.memberPortions)
-                    .where(
-                      eq(
-                        schema.memberPortions.recipeIngredientId,
-                        ingredientId,
-                      ),
-                    );
-                  for (const portion of portions) {
-                    await tx
-                      .update(schema.memberPortions)
-                      .set({ quantity: portion.quantity * factor })
-                      .where(eq(schema.memberPortions.id, portion.id));
-                  }
-                });
-              }
+          if (!ingredients) return;
+          const existing = await tx
+            .select()
+            .from(schema.recipeIngredients)
+            .where(eq(schema.recipeIngredients.recipeId, id));
+          const existingIds = new Set(existing.map((i) => i.id));
+          for (const ing of ingredients) {
+            if (ing.id != null && !existingIds.has(ing.id)) {
+              throw new Error("Un ingrediente no pertenece a esa receta.");
             }
-          } else {
-            steps.push((tx) =>
-              tx.insert(schema.recipeIngredients).values({
+          }
+          const keptIds = new Set(
+            ingredients.map((i) => i.id).filter((v) => v != null),
+          );
+          for (const old of existing) {
+            if (!keptIds.has(old.id)) {
+              await tx.delete(schema.memberPortions).where(eq(schema.memberPortions.recipeIngredientId, old.id));
+              await tx.delete(schema.recipeIngredients).where(eq(schema.recipeIngredients.id, old.id));
+            }
+          }
+          for (let ingIndex = 0; ingIndex < ingredients.length; ingIndex++) {
+            const ing = ingredients[ingIndex]!;
+            const resolved = resolvedByInput![ingIndex]!;
+            if (ing.id == null) {
+              await tx.insert(schema.recipeIngredients).values({
                 recipeId: id,
                 productId: resolved.productId,
                 ingredientName: resolved.name,
@@ -6411,16 +7472,89 @@ export const Actions = {
                 unit: resolved.unit,
                 alternatives: resolved.alternativesJson,
                 selectedAlternative: resolved.selectedAlternative,
-              }),
-            );
+              });
+              continue;
+            }
+            const ingredientId = ing.id;
+            const oldRow = existing.find((e) => e.id === ingredientId);
+            await tx
+              .update(schema.recipeIngredients)
+              .set({
+                productId: resolved.productId,
+                ingredientName: resolved.name,
+                baseQuantity: resolved.quantity,
+                unit: resolved.unit,
+                alternatives: resolved.alternativesJson,
+                selectedAlternative: resolved.selectedAlternative,
+              })
+              .where(eq(schema.recipeIngredients.id, ingredientId));
+            if (!oldRow) continue;
+            // Cambiar de alternativa editando la receta limpia las
+            // cantidades personales igual que elegirla (eran de la
+            // otra opción), y se avisa.
+            const alternativeChanged =
+              parseAlternatives(oldRow.alternatives).length > 0 &&
+              oldRow.selectedAlternative !== resolved.selectedAlternative;
+            if (alternativeChanged) {
+              // Porciones por alternativa (M-04): se conservan las
+              // de cada opción, no se restablecen.
+              continue;
+            }
+            if (oldRow.unit === resolved.unit) continue;
+            // Porciones: convertir por familia o por puente de
+            // envase; corregir la etiqueta ml↔g conserva el número
+            // (era la etiqueta la que estaba mal); pasar a/desde
+            // unidades sin puente no se puede adivinar: se
+            // restablecen y se avisa, nunca quedan 45 unidades.
+            const productInfo =
+              resolved.productId != null ? productUnits.get(resolved.productId) : null;
+            const factor = productInfo
+              ? convertForProduct(1, oldRow.unit, resolved.unit, productInfo)
+              : convertQty(1, oldRow.unit, resolved.unit);
+            if (factor != null && factor !== 1) {
+              const portions = await tx
+                .select()
+                .from(schema.memberPortions)
+                .where(
+                  and(
+                    eq(schema.memberPortions.recipeIngredientId, ingredientId),
+                    eq(schema.memberPortions.alternativeIndex, resolved.selectedAlternative),
+                  ),
+                );
+              for (const portion of portions) {
+                await tx
+                  .update(schema.memberPortions)
+                  .set({ quantity: portion.quantity * factor })
+                  .where(eq(schema.memberPortions.id, portion.id));
+              }
+            } else if (
+              factor == null &&
+              (unitFamily(oldRow.unit) == null || unitFamily(resolved.unit) == null)
+            ) {
+              const deleted = await tx
+                .delete(schema.memberPortions)
+                .where(
+                  and(
+                    eq(schema.memberPortions.recipeIngredientId, ingredientId),
+                    eq(schema.memberPortions.alternativeIndex, resolved.selectedAlternative),
+                  ),
+                )
+                .returning({ id: schema.memberPortions.id });
+              if (deleted.length > 0) {
+                skipped.push(
+                  `Las cantidades personales de «${resolved.name}» se han restablecido porque la unidad cambió de «${oldRow.unit}» a «${resolved.unit}» y no se pueden convertir.`,
+                );
+              }
+            }
           }
-        }
+        });
+      } catch (err) {
+        await deleteUploadedBlobs(ctx, [newPhotoKey], db);
+        throw err;
       }
-      try { if (recipeSteps.length > 0) await inTransaction(db, recipeSteps); }
-      catch (err) { await deleteUploadedBlobs(ctx, [newPhotoKey], db); throw err; }
       if (photo !== undefined) await deleteBlobsIfUnreferenced(ctx, db, [recipe.photoBlobKey]);
       ctx.invalidateQueries();
-      return { ok: true as const };
+      return { ok: true as const, skipped };
     },
   }),
 
@@ -6469,6 +7603,7 @@ export const Actions = {
       recipeIngredientId: z.number().int().positive(),
       memberId: z.number().int().positive(),
       quantity: z.number().min(0).max(1_000_000).nullable(),
+      alternativeIndex: z.number().int().min(0).max(11).nullable().optional(),
       ...sessionField,
     }),
     response: okOut,
@@ -6488,9 +7623,14 @@ export const Actions = {
       const ing = ingRows[0];
       if (!ing || ing.recipeId !== args.recipeId)
         throw new Error("Ese ingrediente no pertenece a esa receta.");
-      // C-M5: upsert atómico (antes, leer y luego insertar o
-      // actualizar: dos toques a la vez creaban dos filas y el índice
-      // único nuevo rechazaba la segunda con un 23505).
+      // La porción pertenece a una alternativa (M-04): la indicada
+      // o la elegida ahora. La de patata no se aplica a los ñoquis
+      // y al volver a patata sigue ahí.
+      const altCount = parseAlternatives(ing.alternatives).length;
+      const alternativeIndex = args.alternativeIndex ?? ing.selectedAlternative;
+      if (altCount > 0 && alternativeIndex >= altCount) {
+        throw new Error("La alternativa elegida no existe.");
+      }
       if (args.quantity == null) {
         await db
           .delete(schema.memberPortions)
@@ -6498,6 +7638,7 @@ export const Actions = {
             and(
               eq(schema.memberPortions.recipeIngredientId, args.recipeIngredientId),
               eq(schema.memberPortions.memberId, args.memberId),
+              eq(schema.memberPortions.alternativeIndex, alternativeIndex),
             ),
           );
       } else {
@@ -6508,11 +7649,13 @@ export const Actions = {
             recipeIngredientId: args.recipeIngredientId,
             memberId: args.memberId,
             quantity: args.quantity,
+            alternativeIndex,
           })
           .onConflictDoUpdate({
             target: [
               schema.memberPortions.recipeIngredientId,
               schema.memberPortions.memberId,
+              schema.memberPortions.alternativeIndex,
             ],
             set: { quantity: args.quantity },
           });
@@ -6577,7 +7720,7 @@ export const Actions = {
               "Las alternativas no coinciden con el ingrediente guardado.",
             );
           }
-          if (!(a.quantity > 0) || a.quantity > 100_000) {
+          if (!(a.quantity >= 0) || a.quantity > 100_000) {
             throw new Error("Una alternativa tiene una cantidad no válida.");
           }
         }
@@ -6585,6 +7728,19 @@ export const Actions = {
       }
       if (args.alternativeIndex >= alts.length)
         throw new Error("La alternativa elegida no existe.");
+      // Reelegir la que ya está puesta no resetea la corrección
+      // manual ni el vínculo: solo se guardan las alternativas si
+      // la receta vieja aún no las tenía.
+      if (ing.selectedAlternative === args.alternativeIndex) {
+        if (storedAlts.length === 0) {
+          await db
+            .update(schema.recipeIngredients)
+            .set({ alternatives: JSON.stringify(alts) })
+            .where(eq(schema.recipeIngredients.id, ing.id));
+        }
+        ctx.invalidateQueries();
+        return { ok: true as const };
+      }
       const chosen = alts[args.alternativeIndex];
       if (!chosen) throw new Error("La alternativa elegida no existe.");
       // Fallo 1 del QA v1.0.36 (C6): al elegir una alternativa, el
@@ -6649,8 +7805,9 @@ export const Actions = {
               productId: altProductId,
             })
             .where(eq(schema.recipeIngredients.id, ing.id)),
-        // Solo si cambia de verdad; reelegir la misma no borra porciones.
-        ...(ing.selectedAlternative !== args.alternativeIndex ? [(tx: Tx) => tx.delete(schema.memberPortions).where(eq(schema.memberPortions.recipeIngredientId, args.recipeIngredientId))] : []),
+        // Las porciones son de cada alternativa (M-04): no se
+        // borran al cambiar; la de la otra opción no se aplica y
+        // al volver sigue ahí.
       ]);
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -6688,6 +7845,8 @@ export const Actions = {
       failed: z.number(),
       /** Última fecha efectiva de la repetición (null sin repetición). */
       repeatUntil: z.string().nullable(),
+      /** Días pedidos más allá del máximo de 4 semanas (recortados). */
+      repeatTruncated: z.number(),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -6721,13 +7880,13 @@ export const Actions = {
       // basta con que cada participante exista y sea de ese grupo.
       if (args.participantIds.length > 0) {
         const pRows = await db
-          .select({ id: schema.members.id, householdId: schema.members.householdId })
+          .select({ id: schema.members.id, householdId: schema.members.householdId, former: schema.members.former })
           .from(schema.members)
           .where(inArray(schema.members.id, [...new Set(args.participantIds)]));
         const pById = new Map(pRows.map((m) => [m.id, m]));
         for (const pid of args.participantIds) {
           const m = pById.get(pid);
-          if (!m) throw new Error("Un participante no existe.");
+          if (!m || m.former === 1) throw new Error("Un participante no existe.");
           if (m.householdId !== planHouseholdId)
             throw new Error("Un participante no pertenece a ese grupo.");
         }
@@ -6757,9 +7916,6 @@ export const Actions = {
           );
         }
       }
-      const photoBlobKey = args.photo
-        ? await storeImage(ctx, db, account.id, args.photo, "meals")
-        : null;
       // Repetición (v1.0.34): el primer día siempre, y luego los días
       // que tocan según la regla. Las apariciones son filas reales que
       // comparten `repeatGroupId`, así el planificador, el anti-duplicado
@@ -6781,154 +7937,93 @@ export const Actions = {
       const occurrences = repeat
         ? repeatOccurrences(args.date, repeat)
         : [args.date];
+      // Días pedidos más allá de las 4 semanas: se cuentan para
+      // avisar, no se recortan en silencio.
+      let repeatTruncated = 0;
+      if (repeat) {
+        const startMs = Date.parse(`${args.date}T00:00:00Z`);
+        const untilMs = Date.parse(`${repeat.until}T00:00:00Z`);
+        const capMs = startMs + 28 * 86400000;
+        if (untilMs > capMs) repeatTruncated = Math.round((untilMs - capMs) / 86400000);
+      }
+      const photoBlobKey = args.photo
+        ? await storeImage(ctx, db, account.id, args.photo, "meals")
+        : null;
       const repeatGroupId = repeat
-        ? `repeat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+        ? `repeat-${crypto.randomUUID()}`
         : null;
       const repeatUntil = repeat ? occurrences[occurrences.length - 1] ?? null : null;
-      const isDuplicateError = (err: unknown) => {
-        // Drizzle envuelve el error de Postgres en `cause` (el código
-        // 23505 va en cause.code, no en err.code) y el mensaje es
-        // "Failed query: ..." sin el nombre del índice.
-        const code = (err as { code?: unknown })?.code;
-        const cause = (err as {
-          cause?: { code?: unknown; message?: string; detail?: string };
-        })?.cause;
-        const msg = err instanceof Error ? err.message : "";
-        return (
-          code === "23505" ||
-          cause?.code === "23505" ||
-          msg.includes("meal_plans_unique") ||
-          (cause?.message ?? "").includes("meal_plans_unique") ||
-          (cause?.detail ?? "").includes("meal_plans_unique")
-        );
-      };
-      const insertOne = async (date: string, tx?: Tx): Promise<number> => {
-        const insertInto = async (dbOrTx: typeof db | Tx) => {
-          const rows = await dbOrTx
-            .insert(schema.mealPlans)
-            .values({
-              householdId: planHouseholdId,
-              date,
-              mealSlot: args.mealSlot,
-              recipeId: args.recipeId ?? null,
-              dishName: args.dishName,
-              note: args.note ?? null,
-              externalUrl: args.externalUrl ?? null,
-              videoUrl: args.videoUrl ?? null,
-              photoBlobKey,
-              createdBy: args.createdBy ?? null,
-              repeatGroupId,
-              repeatRule: repeat ? JSON.stringify(repeat) : null,
-              repeatUntil,
-            })
-            .returning({ id: schema.mealPlans.id });
-          const inserted = rows[0];
-          if (!inserted) throw new Error("No se pudo planificar la comida.");
-          const uniqueParticipants = [...new Set(args.participantIds)];
-          if (uniqueParticipants.length > 0) {
-            await dbOrTx.insert(schema.mealParticipants).values(
-              uniqueParticipants.map((memberId) => ({
-                mealPlanId: inserted.id,
-                memberId,
-              })),
-            );
-          }
-          return inserted.id;
-        };
-        if (tx) return insertInto(tx);
-        // C-M3: cada aparición posterior va en su propia transacción
-        // (antes, la fila del plan y sus participantes se escribían
-        // por separado: si fallaba la segunda, quedaba un plan sin
-        // comensales).
-        let id: number | null = null;
-        await inTransaction(db, [
-          async (t) => {
-            id = await insertInto(t);
-          },
-        ]);
-        if (id == null) throw new Error("No se pudo planificar la comida.");
-        return id;
-      };
-      // La comida y sus participantes van en una única transacción (todo
-      // o nada). Si algo falla después de subir la foto, se borra para
-      // no dejar un blob huérfano.
-      // C-M2: el primer día que choca ya no aborta toda la serie: se
-      // salta y se cuenta, como los demás días. Si NINGÚN día se crea,
-      // se devuelve un error claro (y la foto se borra, porque nadie
-      // la usa). C-B2: los días que fallan por otro motivo se cuentan
-      // en `failed` y no rompen el resto de la serie.
+      // Serie atómica (N-M6): todas las apariciones en una sola
+      // transacción; los días que chocan se saltan con
+      // ON CONFLICT DO NOTHING y se cuentan. Si algo falla, no
+      // queda media serie y el reintento con la misma clave de
+      // idempotencia no duplica.
       let insertedId: number | null = null;
       let created = 0;
       let skipped = 0;
-      let failed = 0;
-      // C-M2: el repeatUntil efectivo es el último día creado de
-      // verdad, no el último de la lista (ese día puede haberse
-      // saltado y la ficha diría que se repite hasta un día sin
-      // aparición).
+      const failed = 0;
       let lastCreatedDate: string | null = null;
       try {
-        insertedId = await (async () => {
-          let id: number | null = null;
-          await inTransaction(db, [
-            async (tx) => {
-              id = await insertOne(args.date, tx);
-            },
-          ]);
-          return id;
-        })();
-        created = 1;
-        lastCreatedDate = args.date;
-      } catch (err) {
-        if (isDuplicateError(err)) {
-          skipped = 1;
-        } else {
-          await deleteUploadedBlobs(ctx, [photoBlobKey], db);
-          throw err;
-        }
-      }
-      // Resto de apariciones: si en un día esa receta ya está
-      // planificada (anti-duplicado v1.0.33), se salta ese día y se
-      // cuenta, sin romper la serie. El plato libre (recipeId null)
-      // nunca choca. La foto ya está en uso por la primera aparición,
-      // así que un fallo aquí no la borra.
-      for (const date of occurrences.slice(1)) {
-        try {
-          const id = await insertOne(date);
-          if (insertedId == null) insertedId = id;
-          created += 1;
-          lastCreatedDate = date;
-        } catch (err) {
-          if (isDuplicateError(err)) {
-            skipped += 1;
-            continue;
+        await db.transaction(async (tx) => {
+          await lockHousehold(tx, planHouseholdId);
+          for (const date of occurrences) {
+            const rows = await tx
+              .insert(schema.mealPlans)
+              .values({
+                householdId: planHouseholdId,
+                date,
+                mealSlot: args.mealSlot,
+                recipeId: args.recipeId ?? null,
+                dishName: args.dishName,
+                note: args.note ?? null,
+                externalUrl: args.externalUrl ?? null,
+                videoUrl: args.videoUrl ?? null,
+                photoBlobKey,
+                createdBy: args.createdBy ?? null,
+                repeatGroupId,
+                repeatRule: repeat ? JSON.stringify(repeat) : null,
+                repeatUntil,
+              })
+              .onConflictDoNothing()
+              .returning({ id: schema.mealPlans.id });
+            const inserted = rows[0];
+            if (!inserted) {
+              skipped += 1;
+              continue;
+            }
+            const uniqueParticipants = [...new Set(args.participantIds)];
+            if (uniqueParticipants.length > 0) {
+              await tx.insert(schema.mealParticipants).values(
+                uniqueParticipants.map((memberId) => ({
+                  mealPlanId: inserted.id,
+                  memberId,
+                })),
+              );
+            }
+            if (insertedId == null) insertedId = inserted.id;
+            created += 1;
+            lastCreatedDate = date;
           }
-          failed += 1;
-          console.error(
-            "[home-stuff] no se pudo crear una aparición repetida:",
-            err instanceof Error ? err.message : err,
-          );
-        }
-      }
-      if (created === 0) {
-        // Ningún día se creó: la foto no la usa nadie.
+          if (created === 0) {
+            throw new Error(
+              repeat
+                ? "Esa receta ya está planificada en todos esos días."
+                : "Esa receta ya está planificada para ese día y esa comida.",
+            );
+          }
+          if (repeatGroupId && lastCreatedDate !== repeatUntil) {
+            await tx
+              .update(schema.mealPlans)
+              .set({ repeatUntil: lastCreatedDate })
+              .where(eq(schema.mealPlans.repeatGroupId, repeatGroupId));
+          }
+        });
+      } catch (err) {
         await deleteUploadedBlobs(ctx, [photoBlobKey], db);
-        throw new Error(
-          repeat
-            ? "Esa receta ya está planificada en todos esos días."
-            : "Esa receta ya está planificada para ese día y esa comida.",
-        );
+        throw err;
       }
       if (insertedId == null) throw new Error("No se pudo planificar la comida.");
       const effectiveRepeatUntil = repeat ? lastCreatedDate : null;
-      // Si el último día de la lista se saltó, corregir el valor
-      // guardado en toda la serie para que la ficha no diga que se
-      // repite hasta un día sin aparición.
-      if (repeatGroupId && effectiveRepeatUntil !== repeatUntil) {
-        await db
-          .update(schema.mealPlans)
-          .set({ repeatUntil: effectiveRepeatUntil })
-          .where(eq(schema.mealPlans.repeatGroupId, repeatGroupId));
-      }
       // Best-effort (C-M4): la serie ya está guardada; si el
       // registro de actividad falla, no se devuelve un error.
       await logActivityBestEffort(
@@ -6941,31 +8036,25 @@ export const Actions = {
         planHouseholdId,
       );
       ctx.invalidateQueries();
-      return { id: insertedId, created, skipped, failed, repeatUntil: effectiveRepeatUntil };
+      return { id: insertedId, created, skipped, failed, repeatUntil: effectiveRepeatUntil, repeatTruncated };
       }, { ...args, sessionToken: undefined, idempotencyKey: undefined });
     },
   }),
 
   updateMealPlan: defineAction({
     description:
-      "Cambia la fecha y/o la franja de una comida planificada, o los días y la fecha de fin de toda su serie repetida (v1.0.50, petición de Pablo: una vez creada, poder modificar los días sin borrar y crear de nuevo). Solo el autor o un admin (M3). En una serie, las apariciones ya preparadas se quedan como están y las demás se regeneran con los días nuevos; una comida suelta que se mueve se separa de su serie.",
+      "Cambia la fecha y/o la franja de una comida planificada, o los días y la fecha de fin de toda su serie repetida. Solo el autor o un admin. Cambiar solo la franja no toca el descuento; una comida «no se hizo» sigue «no se hizo» al moverla y una ya descontada movida a un día pasado sigue descontada (decisiones 9 y 10). Moverla a un día futuro devuelve lo descontado. En una serie, las apariciones con estado no se recrean aunque cambie la franja.",
     request: z.object({
       mealPlanId: z.number().int().positive(),
-      /** "single" = solo esta comida; "series" = toda la serie. */
       scope: z.enum(["single", "series"]).default("single"),
-      /** Nueva fecha (solo scope single). */
       date: dateField.optional(),
-      /** Nueva franja (una comida o toda la serie). */
       mealSlot: mealSlotField.optional(),
-      /** Días de la semana de la serie (0=domingo…6=sábado, scope series). */
       repeatDays: z.array(z.number().int().min(0).max(6)).min(1).max(7).optional(),
-      /** Nueva fecha de fin de la serie (scope series). */
       repeatUntil: dateField.optional(),
       ...sessionField,
     }),
     response: z.object({
       ok: z.literal(true),
-      /** Id de la comida movida (scope single) o de la primera creada. */
       id: z.number().nullable(),
       created: z.number(),
       skipped: z.number(),
@@ -6978,22 +8067,11 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
-      const planRows = await db
-        .select()
-        .from(schema.mealPlans)
-        .where(eq(schema.mealPlans.id, args.mealPlanId))
-        .limit(1);
+      const planRows = await db.select().from(schema.mealPlans).where(eq(schema.mealPlans.id, args.mealPlanId)).limit(1);
       const plan = planRows[0];
-      if (!plan) throw new Error("La comida planificada no existe.");
-      if (plan.householdId != null)
-        await assertHouseholdAccess(db, account, plan.householdId);
-      const hid =
-        plan.householdId ??
-        (plan.createdBy != null
-          ? await memberHouseholdId(db, plan.createdBy)
-          : null);
-      if (hid == null)
-        throw new Error("No se puede determinar el grupo de esta comida.");
+      if (!plan || plan.householdId == null) throw new Error("La comida planificada no existe.");
+      const hid = plan.householdId;
+      await assertHouseholdAccess(db, account, hid);
       const myMember = await myMemberIn(db, account, hid);
       const admin = await isHouseholdAdmin(db, account, hid);
       const parseDay = (s: string) => {
@@ -7015,7 +8093,7 @@ export const Actions = {
         let movedDate = plan.date;
         await db.transaction(async (tx) => {
           const current = await lockMealPlan(tx, plan.id);
-          if (current.householdId !== plan.householdId) throw new Error("La comida cambió de grupo. Vuelve a intentarlo.");
+          if (current.householdId !== hid) throw new Error("La comida cambió de grupo. Vuelve a intentarlo.");
           const newDate = args.date ?? current.date;
           const newSlot = args.mealSlot ?? current.mealSlot;
           movedDate = newDate;
@@ -7023,15 +8101,32 @@ export const Actions = {
             const dup = await tx.select({ id: schema.mealPlans.id }).from(schema.mealPlans).where(and(eq(schema.mealPlans.householdId, hid), eq(schema.mealPlans.date, newDate), eq(schema.mealPlans.mealSlot, newSlot), eq(schema.mealPlans.recipeId, current.recipeId), ne(schema.mealPlans.id, current.id))).limit(1);
             if (dup.length > 0) throw new Error("Esa receta ya está planificada para ese día y esa comida.");
           }
-          const changed = newDate !== current.date || newSlot !== current.mealSlot;
-          if (changed && mealIsDeducted(current)) {
-            const result = await returnDeduction(tx, planDeductionRecord(current).deducted, { householdId: hid, memberId: current.createdBy, note: `Comida movida «${current.dishName}»: devuelto al inventario` });
-            returned = result.returned; skippedDeduction = result.skipped;
+          const dateChanged = newDate !== current.date;
+          // Decisiones 9 y 10: cambiar solo la franja no toca el
+          // descuento; «no se hizo» se conserva al mover; descontada
+          // movida a hoy o a un día pasado sigue descontada tal cual.
+          // Solo al moverla a un día futuro se devuelve y se limpia
+          // el estado, para que se descuente cuando llegue ese día.
+          const moveToFuture = dateChanged && newDate > madridToday();
+          let clearState = false;
+          if (moveToFuture && mealIsDeducted(current)) {
+            const record = planDeductionRecord(current);
+            const result = await returnDeduction(tx, record.deducted, { householdId: hid, memberId: current.createdBy, note: `Comida movida «${current.dishName}»: devuelto al inventario` });
+            returned = result.returned;
+            skippedDeduction = [...result.skipped];
+            const legacyWarning = legacyRecordWarning(current, record);
+            if (legacyWarning) skippedDeduction.push(legacyWarning);
+            clearState = true;
+          } else if (moveToFuture && current.notMadeAt != null) {
+            // «No se hizo» movida al futuro sigue «no se hizo»
+            // (decisión 9) hasta que se diga «sí se hizo».
+            clearState = false;
           }
           await tx.update(schema.mealPlans).set({
-            date: newDate, mealSlot: newSlot,
+            date: newDate,
+            mealSlot: newSlot,
             ...(current.repeatGroupId ? { repeatGroupId: null, repeatRule: null, repeatUntil: null } : {}),
-            ...(changed ? { preparedAt: null, autoDeductedAt: null, autoDeduction: null, deduction: null, notMadeAt: null } : {}),
+            ...(clearState ? { preparedAt: null, autoDeductedAt: null, autoDeduction: null, deduction: null } : {}),
           }).where(eq(schema.mealPlans.id, current.id));
         });
         await logActivityBestEffort(db, plan.createdBy, "plan", `${await memberNameBestEffort(db, plan.createdBy)} ha movido «${plan.dishName}» al ${movedDate}${returned.length ? ` (devuelto al inventario: ${returned.map((r) => `${r.name} ${r.quantity} ${r.unit}`).join(", ")})` : ""}${skippedDeduction.length ? `; no se pudo devolver: ${skippedDeduction.join("; ")}` : ""}`, hid);
@@ -7043,114 +8138,78 @@ export const Actions = {
       if (!plan.repeatGroupId) {
         throw new Error("Esa comida no forma parte de una serie repetida.");
       }
-      const series = await db
-        .select()
-        .from(schema.mealPlans)
-        .where(eq(schema.mealPlans.repeatGroupId, plan.repeatGroupId));
-      if (series.length === 0)
-        throw new Error("No hay ninguna comida en esa serie.");
+      const series = await db.select().from(schema.mealPlans).where(eq(schema.mealPlans.repeatGroupId, plan.repeatGroupId));
+      if (series.length === 0) throw new Error("No hay ninguna comida en esa serie.");
       for (const p of series) {
-        if (p.householdId != null && p.householdId !== hid)
-          throw new Error("La serie mezcla grupos distintos.");
+        if (p.householdId !== hid) throw new Error("La serie mezcla grupos distintos.");
       }
-      // M3: la serie solo la cambia quien la creó (autor de TODAS sus
-      // apariciones) o un admin, igual que al borrarla.
-      const seriesAuthor = series.every(
-        (p) => p.createdBy != null && p.createdBy === myMember?.id,
-      );
+      const seriesAuthor = series.every((p) => p.createdBy != null && p.createdBy === myMember?.id);
       if (!seriesAuthor && !admin) {
-        throw new Error(
-          "Solo quien creó la serie o un administrador puede cambiarla.",
-        );
+        throw new Error("Solo quien creó la serie o un administrador puede cambiarla.");
       }
-      const days = [...new Set(args.repeatDays ?? [])];
-      if (days.length === 0) {
-        throw new Error("Elige al menos un día de la semana para la serie.");
-      }
-      const sorted = [...series].sort((a, b) =>
-        a.date < b.date ? -1 : a.date > b.date ? 1 : 0,
-      );
+      const sorted = [...series].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
       const start = sorted[0]!.date;
-      const until =
-        args.repeatUntil ?? plan.repeatUntil ?? sorted[sorted.length - 1]!.date;
-      if (until < start) {
-        throw new Error(
-          "La serie tiene que terminar el mismo día o después de empezar.",
-        );
-      }
-      if (until > addDays(start, 28)) {
-        throw new Error(
-          "La serie puede durar como mucho 4 semanas desde el primer día.",
-        );
-      }
+      // Sin repeatDays (solo cambiar franja o fin), se conservan los
+      // días que ya tenía la serie.
+      const days = [...new Set(args.repeatDays ?? sorted.map((p) => parseDay(p.date).getUTCDay()))];
+      if (days.length === 0) throw new Error("Elige al menos un día de la semana para la serie.");
+      const until = args.repeatUntil ?? plan.repeatUntil ?? sorted[sorted.length - 1]!.date;
+      if (until < start) throw new Error("La serie tiene que terminar el mismo día o después de empezar.");
+      if (until > addDays(start, 28)) throw new Error("La serie puede durar como mucho 4 semanas desde el primer día.");
       const newSlot = args.mealSlot ?? plan.mealSlot;
       const prepared = series.filter((p) => p.preparedAt != null || p.autoDeductedAt != null || p.notMadeAt != null);
       const unprepared = series.filter((p) => p.preparedAt == null && p.autoDeductedAt == null && p.notMadeAt == null);
-      // Fechas nuevas: los días elegidos entre el inicio y el fin.
       const wanted = new Set(days);
       const dates: string[] = [];
       for (let d = start; d <= until; d = addDays(d, 1)) {
         if (wanted.has(parseDay(d).getUTCDay())) dates.push(d);
       }
       if (dates.length === 0) {
-        throw new Error(
-          "Con esos días no queda ninguna comida en la serie. Elige otros días o alarga la fecha de fin.",
-        );
+        throw new Error("Con esos días no queda ninguna comida en la serie. Elige otros días o alarga la fecha de fin.");
       }
-      // Choques con planes de fuera de la serie (misma receta, día y
-      // franja): esos días se saltan y se cuentan, como al crearla.
-      // Las apariciones ya preparadas de la propia serie también
-      // ocupan su día: no se duplican.
       const seriesIds = new Set(series.map((p) => p.id));
-      const preparedKeys = new Set(
-        prepared.map((p) => `${p.date}|${p.mealSlot}`),
-      );
+      // N-A1: una fecha ocupada por una aparición con estado no se
+      // recrea aunque cambie la franja (antes se duplicaba el día
+      // pasado y el automático lo descontaba otra vez).
+      const preparedDates = new Set(prepared.map((p) => p.date));
       let colliding = new Set<string>();
       if (plan.recipeId != null) {
         const others = await db
-          .select({
-            id: schema.mealPlans.id,
-            date: schema.mealPlans.date,
-            mealSlot: schema.mealPlans.mealSlot,
-          })
+          .select({ id: schema.mealPlans.id, date: schema.mealPlans.date, mealSlot: schema.mealPlans.mealSlot })
           .from(schema.mealPlans)
-          .where(
-            and(
-              eq(schema.mealPlans.householdId, hid),
-              eq(schema.mealPlans.recipeId, plan.recipeId),
-              eq(schema.mealPlans.mealSlot, newSlot),
-            ),
-          );
-        colliding = new Set(
-          others
-            .filter((o) => !seriesIds.has(o.id))
-            .map((o) => o.date),
-        );
+          .where(and(eq(schema.mealPlans.householdId, hid), eq(schema.mealPlans.recipeId, plan.recipeId), eq(schema.mealPlans.mealSlot, newSlot)));
+        colliding = new Set(others.filter((o) => !seriesIds.has(o.id)).map((o) => o.date));
       }
-      const toCreate = dates.filter(
-        (d) => !colliding.has(d) && !preparedKeys.has(`${d}|${newSlot}`),
-      );
+      const toCreate = dates.filter((d) => !colliding.has(d) && !preparedDates.has(d));
       const skipped = dates.length - toCreate.length;
-      if (toCreate.length === 0 && unprepared.length > 0) {
-        throw new Error(
-          "Esa receta ya está planificada en todos esos días: la serie se queda como estaba.",
-        );
+      // N-M11: acortar la serie hasta dejar solo días ya descontados
+      // es válido (toCreate vacío porque esos días ya están): se
+      // borran las apariciones sin estado y no se crea nada. Solo se
+      // rechaza si todos los días chocan con comidas de fuera.
+      const allDatesAlreadyInSeries = dates.every((d) => preparedDates.has(d));
+      if (toCreate.length === 0 && unprepared.length > 0 && !allDatesAlreadyInSeries) {
+        throw new Error("Esa receta ya está planificada en todos esos días: la serie se queda como estaba.");
       }
-      // Comensales de las apariciones nuevas: los de la comida desde
-      // la que se edita.
-      const participantRows = await db
-        .select()
-        .from(schema.mealParticipants)
-        .where(eq(schema.mealParticipants.mealPlanId, plan.id));
-      const participantIds = participantRows.map((r) => r.memberId);
+      // Ajustes por fecha (N-M11): comensales/nota/foto de cada
+      // aparición sin estado se conservan al recrearla en su fecha;
+      // las fechas nuevas heredan los de la comida editada.
+      const unpreparedByDate = new Map(unprepared.map((p) => [p.date, p]));
+      const participantRowsAll = unprepared.length > 0
+        ? await db.select().from(schema.mealParticipants).where(inArray(schema.mealParticipants.mealPlanId, unprepared.map((p) => p.id)))
+        : [];
+      const participantsByPlanId = new Map<number, number[]>();
+      for (const r of participantRowsAll) {
+        const list = participantsByPlanId.get(r.mealPlanId) ?? [];
+        list.push(r.memberId);
+        participantsByPlanId.set(r.mealPlanId, list);
+      }
+      const editedParticipantRows = await db.select().from(schema.mealParticipants).where(eq(schema.mealParticipants.mealPlanId, plan.id));
+      const editedParticipantIds = editedParticipantRows.map((r) => r.memberId);
       const rule = { kind: "custom" as const, days, until };
-      const effectiveUntil =
-        [...toCreate, ...prepared.map((p) => p.date)].sort().pop() ?? until;
+      const effectiveUntil = [...toCreate, ...prepared.map((p) => p.date)].sort().pop() ?? until;
       let firstId: number | null = null;
       await db.transaction(async (tx) => {
-        // Bloquear toda la serie y revalidar que ninguna aparición
-        // sin estado pasó a descontada mientras se preparaba el cambio.
-        const locked = await tx.select().from(schema.mealPlans).where(eq(schema.mealPlans.repeatGroupId, plan.repeatGroupId!)).for("update");
+        const locked = await tx.select().from(schema.mealPlans).where(eq(schema.mealPlans.repeatGroupId, plan.repeatGroupId!)).orderBy(schema.mealPlans.id).for("update");
         const lockedById = new Map(locked.map((row) => [row.id, row]));
         for (const row of unprepared) {
           const current = lockedById.get(row.id);
@@ -7164,31 +8223,47 @@ export const Actions = {
           await tx.delete(schema.mealPlans).where(inArray(schema.mealPlans.id, ids));
         }
         for (const date of toCreate) {
+          const previous = unpreparedByDate.get(date);
           const rows = await tx.insert(schema.mealPlans).values({
-            householdId: hid, date, mealSlot: newSlot, recipeId: plan.recipeId,
-            dishName: plan.dishName, note: plan.note, externalUrl: plan.externalUrl,
-            videoUrl: plan.videoUrl, photoBlobKey: plan.photoBlobKey,
-            createdBy: plan.createdBy, repeatGroupId: plan.repeatGroupId,
-            repeatRule: JSON.stringify(rule), repeatUntil: effectiveUntil,
+            householdId: hid,
+            date,
+            mealSlot: newSlot,
+            recipeId: plan.recipeId,
+            dishName: plan.dishName,
+            note: previous ? previous.note : plan.note,
+            externalUrl: previous ? previous.externalUrl : plan.externalUrl,
+            videoUrl: previous ? previous.videoUrl : plan.videoUrl,
+            photoBlobKey: previous ? previous.photoBlobKey : plan.photoBlobKey,
+            createdBy: previous ? previous.createdBy : plan.createdBy,
+            repeatGroupId: plan.repeatGroupId,
+            repeatRule: JSON.stringify(rule),
+            repeatUntil: effectiveUntil,
           }).returning({ id: schema.mealPlans.id });
           const inserted = rows[0];
           if (!inserted) throw new Error("No se pudo actualizar la serie.");
           if (firstId == null) firstId = inserted.id;
+          const participantIds = previous
+            ? (participantsByPlanId.get(previous.id) ?? [])
+            : editedParticipantIds;
           if (participantIds.length > 0) {
             await tx.insert(schema.mealParticipants).values(participantIds.map((memberId) => ({ mealPlanId: inserted.id, memberId })));
           }
         }
         if (prepared.length > 0) {
-          await tx.update(schema.mealPlans).set({ repeatRule: JSON.stringify(rule), repeatUntil: effectiveUntil }).where(inArray(schema.mealPlans.id, prepared.map((row) => row.id)));
+          // Las apariciones con estado conservan su descuento; solo
+          // cambian de franja si la nueva está libre ese día.
+          for (const row of prepared) {
+            const slotFree = !colliding.has(row.date);
+            await tx.update(schema.mealPlans).set({
+              repeatRule: JSON.stringify(rule),
+              repeatUntil: effectiveUntil,
+              ...(slotFree && row.mealSlot !== newSlot ? { mealSlot: newSlot } : {}),
+            }).where(eq(schema.mealPlans.id, row.id));
+          }
         }
       });
-      await logActivityBestEffort(
-        db,
-        plan.createdBy,
-        "plan",
-        `${await memberNameBestEffort(db, plan.createdBy)} ha cambiado los días de «${plan.dishName}» (ahora hasta el ${effectiveUntil})`,
-        hid,
-      );
+      if (firstId == null) firstId = prepared[0]?.id ?? null;
+      await logActivityBestEffort(db, plan.createdBy, "plan", `${await memberNameBestEffort(db, plan.createdBy)} ha cambiado los días de «${plan.dishName}» (ahora hasta el ${effectiveUntil})`, hid);
       ctx.invalidateQueries();
       return {
         ok: true as const,
@@ -7196,11 +8271,13 @@ export const Actions = {
         created: toCreate.length,
         skipped,
         repeatUntil: effectiveUntil,
-        deducted: [], returned: [], skippedDeduction: [], shortfall: [],
+        deducted: [],
+        returned: [],
+        skippedDeduction: [],
+        shortfall: [],
       };
     },
   }),
-
   deleteMealPlan: defineAction({
     description: "Elimina una comida planificada y sus participantes.",
     request: z.object({ id: z.number().int().positive(), ...sessionField }),
@@ -7214,20 +8291,13 @@ export const Actions = {
         .where(eq(schema.mealPlans.id, args.id))
         .limit(1);
       const planRow = planRows[0];
-      if (!planRow) throw new Error("La comida planificada no existe.");
-      if (planRow.householdId != null)
-        await assertHouseholdAccess(db, account, planRow.householdId);
+      if (!planRow || planRow.householdId == null) throw new Error("La comida planificada no existe.");
+      await assertHouseholdAccess(db, account, planRow.householdId);
       // M3 (v1.0.47): una comida planificada solo la borra su autor o
       // un admin del grupo. Sin autor registrado (createdBy null, planes
       // viejos) solo un admin puede borrarla: sin autor no se puede
       // comprobar que quien borra es quien la puso.
-      const planHid =
-        planRow.householdId ??
-        (planRow.createdBy != null
-          ? await memberHouseholdId(db, planRow.createdBy)
-          : null);
-      if (planHid == null)
-        throw new Error("No se puede determinar el grupo de esta comida.");
+      const planHid = planRow.householdId;
       const myPlanMember = await myMemberIn(db, account, planHid);
       const planAdmin = await isHouseholdAdmin(db, account, planHid);
       const planAuthor =
@@ -7242,8 +8312,11 @@ export const Actions = {
       await db.transaction(async (tx) => {
         const current = await lockMealPlan(tx, args.id);
         if (mealIsDeducted(current)) {
-          const result = await returnDeduction(tx, planDeductionRecord(current).deducted, { householdId: planHid, memberId: current.createdBy, note: `Comida borrada «${current.dishName}»: devuelto al inventario` });
-          returned = result.returned; skipped = result.skipped;
+          const record = planDeductionRecord(current);
+          const result = await returnDeduction(tx, record.deducted, { householdId: planHid, memberId: current.createdBy, note: `Comida borrada «${current.dishName}»: devuelto al inventario` });
+          returned = result.returned; skipped = [...result.skipped];
+          const legacyWarning = legacyRecordWarning(current, record);
+          if (legacyWarning) skipped.push(legacyWarning);
         }
         await tx.delete(schema.mealParticipants).where(eq(schema.mealParticipants.mealPlanId, args.id));
         await tx.delete(schema.mealPlans).where(eq(schema.mealPlans.id, args.id));
@@ -7293,15 +8366,16 @@ export const Actions = {
       if (plans.length === 0)
         throw new Error("No hay ninguna comida en esa serie.");
       const hid = plans[0]?.householdId;
-      if (hid != null) await assertHouseholdAccess(db, account, hid);
+      if (hid == null) throw new Error("No hay ninguna comida en esa serie.");
+      await assertHouseholdAccess(db, account, hid);
       for (const p of plans) {
-        if (p.householdId != null && p.householdId !== hid)
+        if (p.householdId !== hid)
           throw new Error("La serie mezcla grupos distintos.");
       }
       // M3 (v1.0.47): una serie solo la borra quien la creó (autor de
       // TODAS sus apariciones) o un admin. Si alguna aparición no tiene
       // autor registrado o es de otro, solo un admin puede borrarla.
-      if (hid != null) {
+      {
         const mySeriesMember = await myMemberIn(db, account, hid);
         const seriesAdmin = await isHouseholdAdmin(db, account, hid);
         const seriesAuthor =
@@ -7324,9 +8398,12 @@ export const Actions = {
         if (locked.length !== plans.length) throw new Error("La serie acaba de cambiar. Vuelve a intentarlo.");
         for (const current of locked) {
           if (!mealIsDeducted(current)) continue;
-          const result = await returnDeduction(tx, planDeductionRecord(current).deducted, { householdId: hid, memberId: current.createdBy, note: `Serie borrada «${current.dishName}»: devuelto al inventario` });
+          const record = planDeductionRecord(current);
+          const result = await returnDeduction(tx, record.deducted, { householdId: hid, memberId: current.createdBy, note: `Serie borrada «${current.dishName}»: devuelto al inventario` });
           returned = mergeEntries(returned, result.returned, 1);
           skipped.push(...result.skipped);
+          const legacyWarning = legacyRecordWarning(current, record);
+          if (legacyWarning && !skipped.includes(legacyWarning)) skipped.push(legacyWarning);
         }
         await tx.delete(schema.mealParticipants).where(inArray(schema.mealParticipants.mealPlanId, ids));
         await tx.delete(schema.mealPlans).where(eq(schema.mealPlans.repeatGroupId, args.repeatGroupId));
@@ -7361,7 +8438,7 @@ export const Actions = {
 
   setMealParticipant: defineAction({
     description:
-      "Apunta o desapunta a un miembro de una comida planificada compartida. Si la comida ya estaba descontada, ajusta solo la diferencia de ese comensal.",
+      "Apunta o desapunta a un miembro de una comida planificada compartida. Si la comida ya estaba descontada, ajusta solo la diferencia de ese comensal según el registro guardado.",
     request: z.object({
       mealPlanId: z.number().int().positive(),
       memberId: z.number().int().positive(),
@@ -7374,11 +8451,10 @@ export const Actions = {
       const account = await requireSession(db, args.sessionToken);
       const planRows2 = await db.select().from(schema.mealPlans).where(eq(schema.mealPlans.id, args.mealPlanId)).limit(1);
       const planRow2 = planRows2[0];
-      if (!planRow2) throw new Error("La comida planificada no existe.");
-      if (planRow2.householdId != null) await assertHouseholdAccess(db, account, planRow2.householdId);
-      if (planRow2.householdId != null) await assertActingMember(db, account, planRow2.householdId, args.memberId);
-      else await actingMemberHousehold(db, account, args.memberId);
-      const result: { deducted: DeductionEntry[]; returned: DeductionEntry[]; skipped: string[]; shortfall: DeductionEntry[] } = { deducted: [], returned: [], skipped: [], shortfall: [] };
+      if (!planRow2 || planRow2.householdId == null) throw new Error("La comida planificada no existe.");
+      await assertHouseholdAccess(db, account, planRow2.householdId);
+      await assertActingMember(db, account, planRow2.householdId, args.memberId);
+      let result: { deducted: DeductionEntry[]; returned: DeductionEntry[]; skipped: string[]; shortfall: DeductionEntry[] } = { deducted: [], returned: [], skipped: [], shortfall: [] };
       await db.transaction(async (tx) => {
         const current = await lockMealPlan(tx, args.mealPlanId);
         if (current.householdId !== planRow2.householdId) throw new Error("La comida cambió de grupo. Vuelve a intentarlo.");
@@ -7392,75 +8468,7 @@ export const Actions = {
         } else {
           await tx.delete(schema.mealParticipants).where(and(eq(schema.mealParticipants.mealPlanId, current.id), eq(schema.mealParticipants.memberId, args.memberId)));
         }
-        if (current.recipeId == null || (!mealIsDeducted(current) && current.notMadeAt == null)) return;
-        const oldCalc = await computeMealDeductions(tx, current, oldIds);
-        const newCalc = await computeMealDeductions(tx, current, newIds);
-        for (const name of newCalc.skipped) if (!result.skipped.includes(name)) result.skipped.push(name);
-        const record = planDeductionRecord(current);
-        let deducted = record.deducted.map((e) => ({ ...e }));
-        let shortfall = record.shortfall.map((e) => ({ ...e }));
-        let wanted = recordWanted(record).map((e) => ({ ...e }));
-        const ids = [...new Set([...oldCalc.totals.keys(), ...newCalc.totals.keys()])].sort((a, b) => a - b);
-        for (const productId of ids) {
-          const oldEntry = oldCalc.totals.get(productId);
-          const newEntry = newCalc.totals.get(productId);
-          const template = newEntry ?? oldEntry!;
-          const diff = (newEntry?.quantity ?? 0) - (oldEntry?.quantity ?? 0);
-          if (Math.abs(diff) <= 1e-9) continue;
-          wanted = mergeEntries(wanted, [{ ...template, quantity: Math.abs(diff) }], diff > 0 ? 1 : -1);
-          if (current.notMadeAt != null) continue;
-          if (diff > 0) {
-            const applied = await applyDeduction(tx, new Map([[productId, { ...template, quantity: diff }]]), { householdId: current.householdId, memberId: args.memberId, note: `Comensal añadido a «${current.dishName}»: descuento ajustado` });
-            deducted = mergeEntries(deducted, applied.deducted, 1);
-            shortfall = mergeEntries(shortfall, applied.shortfall, 1);
-            result.deducted = mergeEntries(result.deducted, applied.deducted, 1);
-            result.shortfall = mergeEntries(result.shortfall, applied.shortfall, 1);
-          } else {
-            const reduction = Math.abs(diff);
-            const productRows = await tx.select().from(schema.products).where(eq(schema.products.id, productId)).limit(1);
-            const product = productRows[0];
-            const shortEntry = shortfall.find((e) => e.productId === productId);
-            let remaining = reduction;
-            if (shortEntry && product) {
-              const shortInDiff = convertForProduct(shortEntry.quantity, shortEntry.unit, template.unit, product);
-              if (shortInDiff != null) {
-                const reduceShort = Math.min(shortInDiff, remaining);
-                const back = convertForProduct(reduceShort, template.unit, shortEntry.unit, product);
-                if (back != null) shortEntry.quantity -= back;
-                remaining -= reduceShort;
-              }
-            } else if (shortEntry && !product) {
-              const reduceShort = Math.min(shortEntry.quantity, remaining);
-              shortEntry.quantity -= reduceShort;
-              remaining -= reduceShort;
-            }
-            const deductedEntry = deducted.find((e) => e.productId === productId);
-            let returnedQty = 0;
-            if (remaining > 1e-9 && deductedEntry && product) {
-              const deductedInDiff = convertForProduct(deductedEntry.quantity, deductedEntry.unit, template.unit, product);
-              if (deductedInDiff != null) {
-                const toReturn = Math.min(deductedInDiff, remaining);
-                if (toReturn > 1e-9) {
-                  const back = await returnDeduction(tx, [{ productId, name: template.name, quantity: toReturn, unit: template.unit }], { householdId: current.householdId, memberId: args.memberId, note: `Comensal retirado de «${current.dishName}»: devuelto al inventario` });
-                  result.returned = mergeEntries(result.returned, back.returned, 1);
-                  result.skipped.push(...back.skipped);
-                  returnedQty = back.returned.reduce((sum, e) => sum + (convertForProduct(e.quantity, e.unit, template.unit, product) ?? 0), 0);
-                  deductedEntry.quantity = Math.max(0, deductedInDiff - returnedQty);
-                  deductedEntry.unit = template.unit;
-                  deductedEntry.name = template.name;
-                }
-              }
-            }
-            if (remaining - returnedQty > 1e-9) {
-              result.skipped.push(`${template.name}: no se pudieron devolver ${Math.round((remaining - returnedQty) * 1000) / 1000} ${template.unit} porque no constaban como descontados`);
-            }
-          }
-        }
-        deducted = deducted.filter((e) => e.quantity > 1e-9);
-        shortfall = shortfall.filter((e) => e.quantity > 1e-9);
-        wanted = wanted.filter((e) => e.quantity > 1e-9);
-        const nextRecord: AutoDeduction = { deducted, skipped: [...new Set([...record.skipped, ...result.skipped, ...shortfall.map(shortfallText)])], shortfall, wanted };
-        await tx.update(schema.mealPlans).set({ deduction: JSON.stringify(nextRecord), ...(current.autoDeductedAt != null ? { autoDeduction: JSON.stringify(nextRecord) } : {}) }).where(eq(schema.mealPlans.id, current.id));
+        result = await adjustDeductionForParticipantChange(tx, current, oldIds, newIds, args.memberId);
         if (result.deducted.length || result.returned.length || result.shortfall.length || result.skipped.length) {
           await tx.insert(schema.activityLog).values({ householdId: current.householdId, memberId: args.memberId, type: "meal", description: `Comensales de «${current.dishName}» cambiados${result.deducted.length ? `; descontado de más: ${result.deducted.map((d) => `${d.name} ${d.quantity} ${d.unit}`).join(", ")}` : ""}${result.returned.length ? `; devuelto: ${result.returned.map((d) => `${d.name} ${d.quantity} ${d.unit}`).join(", ")}` : ""}${result.shortfall.length ? `; faltó por descontar: ${result.shortfall.map((d) => `${d.name} ${d.quantity} ${d.unit}`).join(", ")}` : ""}${result.skipped.length ? `; sin ajustar: ${result.skipped.join("; ")}` : ""}` });
         }
@@ -7469,7 +8477,6 @@ export const Actions = {
       return { ok: true as const, ...result };
     },
   }),
-
   markMealPrepared: defineAction({
     description:
       "Marca una comida como preparada y descuenta del inventario. Devuelve lo descontado, lo saltado y lo que faltó por descontar. No puede descontarse dos veces.",
@@ -7490,13 +8497,13 @@ export const Actions = {
       const account = await requireSession(db, args.sessionToken);
       const plans = await db.select().from(schema.mealPlans).where(eq(schema.mealPlans.id, args.mealPlanId)).limit(1);
       const plan = plans[0];
-      if (!plan) throw new Error("La comida planificada no existe.");
-      if (plan.householdId != null) await assertHouseholdAccess(db, account, plan.householdId);
+      if (!plan || plan.householdId == null) throw new Error("La comida planificada no existe.");
+      await assertHouseholdAccess(db, account, plan.householdId);
       if (args.memberId != null) {
-        if (plan.householdId != null) await assertActingMember(db, account, plan.householdId, args.memberId);
-        else await actingMemberHousehold(db, account, args.memberId);
+        await assertActingMember(db, account, plan.householdId, args.memberId);
       }
       let outcome: { deducted: DeductionEntry[]; skipped: string[]; shortfall: DeductionEntry[] } = { deducted: [], skipped: [], shortfall: [] };
+      let preparedByMember = new Map<number, DeductionEntry[]>();
       await db.transaction(async (tx) => {
         const current = await lockMealPlan(tx, args.mealPlanId);
         if (current.householdId !== plan.householdId) throw new Error("La comida cambió de grupo. Vuelve a intentarlo.");
@@ -7525,8 +8532,11 @@ export const Actions = {
         if (current.recipeId != null) {
           const participantRows = await tx.select().from(schema.mealParticipants).where(eq(schema.mealParticipants.mealPlanId, current.id));
           const participantIds = participantRows.map((row) => row.memberId);
-          if (participantIds.length === 0) throw new Error("Esta comida no tiene comensales. Añade al menos un comensal antes de marcarla como preparada.");
+          // Decisión 12: sin comensales cuenta quien planificó,
+          // también al prepararla a mano.
+          if (participantIds.length === 0 && current.createdBy == null) throw new Error("Esta comida no tiene comensales. Añade al menos un comensal antes de marcarla como preparada.");
           const computed = await computeMealDeductions(tx, current, participantIds);
+          preparedByMember = computed.byMember;
           skipped.push(...computed.skipped);
           for (const [productId, entry] of computed.totals) {
             if (!clientQty.has(productId)) { wanted.set(productId, { ...entry }); continue; }
@@ -7558,7 +8568,7 @@ export const Actions = {
         }
         const applied = await applyDeduction(tx, wanted, { householdId: current.householdId, memberId: args.memberId ?? null, note: `Preparación de «${current.dishName}»` });
         const allSkipped = [...new Set([...skipped, ...applied.shortfall.map(shortfallText)])];
-        const record: AutoDeduction = { deducted: applied.deducted, skipped: allSkipped, shortfall: applied.shortfall, wanted: [...wanted.values()] };
+        const record: AutoDeduction = { deducted: applied.deducted, skipped: allSkipped, shortfall: applied.shortfall, wanted: [...wanted.values()], byMember: byMemberRecord(preparedByMember) };
         await tx.update(schema.mealPlans).set({ preparedAt: new Date(), notMadeAt: null, deduction: JSON.stringify(record) }).where(eq(schema.mealPlans.id, current.id));
         const who = await memberName(tx, args.memberId ?? null);
         await tx.insert(schema.activityLog).values({ householdId: current.householdId, memberId: args.memberId ?? null, type: "meal", description: `${who} ha preparado «${current.dishName}»${applied.deducted.length ? ` (descontado: ${applied.deducted.map((d) => `${d.name} −${d.quantity} ${d.unit}`).join(", ")})` : ""}${applied.shortfall.length ? `; faltó por descontar: ${applied.shortfall.map((d) => `${d.name} ${d.quantity} ${d.unit}`).join(", ")} (no había bastante)` : ""}${skipped.length ? `; sin descontar: ${skipped.join("; ")}` : ""}` });
@@ -7584,9 +8594,9 @@ export const Actions = {
       const account = await requireSession(db, args.sessionToken);
       const plans = await db.select().from(schema.mealPlans).where(eq(schema.mealPlans.id, args.mealPlanId)).limit(1);
       const plan = plans[0];
-      if (!plan) throw new Error("La comida planificada no existe.");
-      if (plan.householdId != null) await assertHouseholdAccess(db, account, plan.householdId);
-      if (args.memberId != null && plan.householdId != null) await assertActingMember(db, account, plan.householdId, args.memberId);
+      if (!plan || plan.householdId == null) throw new Error("La comida planificada no existe.");
+      await assertHouseholdAccess(db, account, plan.householdId);
+      if (args.memberId != null) await assertActingMember(db, account, plan.householdId, args.memberId);
       const result: { deducted: DeductionEntry[]; returned: DeductionEntry[]; skipped: string[]; shortfall: DeductionEntry[] } = { deducted: [], returned: [], skipped: [], shortfall: [] };
       await db.transaction(async (tx) => {
         const current = await lockMealPlan(tx, args.mealPlanId);
@@ -7598,18 +8608,39 @@ export const Actions = {
           if (current.notMadeAt != null) return;
           const back = await returnDeduction(tx, record.deducted, { householdId: current.householdId, memberId: args.memberId ?? null, note: `No se hizo «${current.dishName}»: devuelto al inventario` });
           result.returned = back.returned;
-          result.skipped = back.skipped;
+          result.skipped = [...back.skipped];
+          const legacyWarning = legacyRecordWarning(current, record);
+          if (legacyWarning) result.skipped.push(legacyWarning);
+          // El aviso de devolución fallida queda guardado en el
+          // registro, no solo en la respuesta (M4 residual).
+          const nextRecord: AutoDeduction = {
+            ...record,
+            skipped: [...new Set([...record.skipped, ...result.skipped])],
+          };
+          await tx.update(schema.mealPlans).set({ deduction: JSON.stringify(nextRecord), autoDeduction: JSON.stringify(nextRecord) }).where(eq(schema.mealPlans.id, current.id));
           await tx.update(schema.mealPlans).set({ notMadeAt: new Date() }).where(eq(schema.mealPlans.id, current.id));
           await tx.insert(schema.activityLog).values({ householdId: current.householdId, memberId: args.memberId ?? null, type: "meal", description: `«${current.dishName}» no se hizo${back.returned.length ? `: ha vuelto al inventario ${back.returned.map((d) => `${d.name} ${d.quantity} ${d.unit}`).join(", ")}` : ""}${back.skipped.length ? `; no se pudo devolver: ${back.skipped.join("; ")}` : ""}` });
         } else {
           if (current.notMadeAt == null) return;
-          const wantedEntries = recordWanted(record);
+          // N-M2: registro heredado sin wanted: se recalcula desde
+          // la receta para no re-descontar solo lo que constaba, y
+          // se avisa de que es una reconstrucción.
+          let wantedEntries = recordWanted(record);
+          let byMember = record.byMember;
+          const legacyWarning = legacyRecordWarning(current, record);
+          if (record.legacy && current.recipeId != null) {
+            const calc = await computeMealDeductions(tx, current);
+            if (calc.totals.size > 0) {
+              wantedEntries = [...calc.totals.values()];
+              byMember = byMemberRecord(calc.byMember);
+            }
+          }
           const wanted = new Map(wantedEntries.map((e) => [e.productId, { ...e }]));
           const applied = await applyDeduction(tx, wanted, { householdId: current.householdId, memberId: args.memberId ?? null, note: `Sí se hizo «${current.dishName}»: descuento automático` });
           result.deducted = applied.deducted;
           result.shortfall = applied.shortfall;
-          result.skipped = [...new Set([...record.skipped.filter((s) => !s.includes("faltaron")), ...applied.shortfall.map(shortfallText)])];
-          const nextRecord: AutoDeduction = { deducted: applied.deducted, skipped: result.skipped, shortfall: applied.shortfall, wanted: wantedEntries };
+          result.skipped = [...new Set([...record.skipped.filter((s) => !s.includes("faltaron")), ...(legacyWarning ? [legacyWarning] : []), ...applied.shortfall.map(shortfallText)])];
+          const nextRecord: AutoDeduction = { deducted: applied.deducted, skipped: result.skipped, shortfall: applied.shortfall, wanted: wantedEntries, ...(byMember ? { byMember } : {}), ...(record.legacy ? { legacy: true } : {}) };
           await tx.update(schema.mealPlans).set({ notMadeAt: null, autoDeduction: JSON.stringify(nextRecord), deduction: JSON.stringify(nextRecord) }).where(eq(schema.mealPlans.id, current.id));
           await tx.insert(schema.activityLog).values({ householdId: current.householdId, memberId: args.memberId ?? null, type: "meal", description: `«${current.dishName}» sí se hizo: se ha vuelto a descontar del inventario${applied.deducted.length ? ` (${applied.deducted.map((d) => `${d.name} −${d.quantity} ${d.unit}`).join(", ")})` : ""}${applied.shortfall.length ? `; faltó por descontar: ${applied.shortfall.map((d) => `${d.name} ${d.quantity} ${d.unit}`).join(", ")}` : ""}` });
         }
@@ -7701,14 +8732,9 @@ export const Actions = {
         .where(eq(schema.mealProposals.id, args.id))
         .limit(1);
       const propRow = propRows[0];
-      if (!propRow) throw new Error("La propuesta no existe.");
-      if (propRow.householdId != null)
-        await assertHouseholdAccess(db, account, propRow.householdId);
-      // M3 (v1.0.47): una propuesta solo la borra su autor o un admin
-      // del grupo. Antes cualquier miembro borraba la propuesta de otro.
-      const propHid =
-        propRow.householdId ??
-        (await memberHouseholdId(db, propRow.proposedBy));
+      if (!propRow || propRow.householdId == null) throw new Error("La propuesta no existe.");
+      await assertHouseholdAccess(db, account, propRow.householdId);
+      const propHid = propRow.householdId;
       const myPropMember = await myMemberIn(db, account, propHid);
       const propAdmin = await isHouseholdAdmin(db, account, propHid);
       if (propRow.proposedBy !== myPropMember?.id && !propAdmin) {
@@ -7754,14 +8780,9 @@ export const Actions = {
         .where(eq(schema.mealProposals.id, args.proposalId))
         .limit(1);
       const propRow2 = propRows2[0];
-      if (!propRow2) throw new Error("La propuesta no existe.");
-      if (propRow2.householdId != null)
-        await assertHouseholdAccess(db, account, propRow2.householdId);
-      if (propRow2.householdId != null) {
-        await assertActingMember(db, account, propRow2.householdId, args.memberId);
-      } else {
-        await actingMemberHousehold(db, account, args.memberId);
-      }
+      if (!propRow2 || propRow2.householdId == null) throw new Error("La propuesta no existe.");
+      await assertHouseholdAccess(db, account, propRow2.householdId);
+      await assertActingMember(db, account, propRow2.householdId, args.memberId);
       let expired = false;
       await db.transaction(async (tx) => {
         const lockedRows = await tx.select().from(schema.mealProposals).where(eq(schema.mealProposals.id, args.proposalId)).for("update").limit(1);
@@ -7781,7 +8802,7 @@ export const Actions = {
         }
       });
       if (expired) {
-        if (propRow2.householdId != null) await resolveExpiredProposals(db, propRow2.householdId);
+        await resolveExpiredProposals(db, propRow2.householdId as number);
         throw new Error("La votación ya está cerrada: pasó la fecha límite para votar.");
       }
       ctx.invalidateQueries();
@@ -7810,14 +8831,9 @@ export const Actions = {
         .where(eq(schema.mealProposals.id, args.proposalId))
         .limit(1);
       const propRow = propRows[0];
-      if (!propRow) throw new Error("La propuesta no existe.");
-      if (propRow.householdId != null)
-        await assertHouseholdAccess(db, account, propRow.householdId);
-      if (propRow.householdId != null) {
-        await assertActingMember(db, account, propRow.householdId, args.memberId);
-      } else {
-        await actingMemberHousehold(db, account, args.memberId);
-      }
+      if (!propRow || propRow.householdId == null) throw new Error("La propuesta no existe.");
+      await assertHouseholdAccess(db, account, propRow.householdId);
+      await assertActingMember(db, account, propRow.householdId, args.memberId);
       const commentCount = await db.select({ count: sql<number>`count(*)`.mapWith(Number) }).from(schema.proposalComments).where(eq(schema.proposalComments.proposalId, args.proposalId));
       if ((commentCount[0]?.count ?? 0) >= 1000) throw new Error("Esta propuesta ya tiene demasiados comentarios.");
       const rows = await db
@@ -7840,6 +8856,7 @@ export const Actions = {
       "Lista los comentarios de una propuesta, en orden, con el nombre y el color de quien escribió cada uno.",
     request: z.object({
       proposalId: z.number().int().positive(),
+      beforeId: z.number().int().positive().optional(),
       ...sessionField,
     }),
     response: z.object({
@@ -7864,13 +8881,19 @@ export const Actions = {
         .where(eq(schema.mealProposals.id, args.proposalId))
         .limit(1);
       const propRow = propRows[0];
-      if (!propRow) throw new Error("La propuesta no existe.");
-      if (propRow.householdId != null)
-        await assertHouseholdAccess(db, account, propRow.householdId);
+      if (!propRow || propRow.householdId == null) throw new Error("La propuesta no existe.");
+      await assertHouseholdAccess(db, account, propRow.householdId);
       const latest = await db
         .select()
         .from(schema.proposalComments)
-        .where(eq(schema.proposalComments.proposalId, args.proposalId))
+        .where(
+          args.beforeId != null
+            ? and(
+                eq(schema.proposalComments.proposalId, args.proposalId),
+                lt(schema.proposalComments.id, args.beforeId),
+              )
+            : eq(schema.proposalComments.proposalId, args.proposalId),
+        )
         .orderBy(desc(schema.proposalComments.id))
         .limit(100);
       const rows = [...latest].reverse();
@@ -7926,11 +8949,21 @@ export const Actions = {
       const mem = await db
         .select()
         .from(schema.members)
-        .where(inArray(schema.members.householdId, ids));
-      const prod = await db
-        .select({ id: schema.products.id, householdId: schema.products.householdId })
+        .where(
+          and(
+            inArray(schema.members.householdId, ids),
+            eq(schema.members.former, 0),
+          ),
+        );
+      const prodCounts = await db
+        .select({
+          householdId: schema.products.householdId,
+          count: sql<number>`count(*)`.mapWith(Number),
+        })
         .from(schema.products)
-        .where(inArray(schema.products.householdId, ids));
+        .where(inArray(schema.products.householdId, ids))
+        .groupBy(schema.products.householdId);
+      const prodCountById = new Map(prodCounts.map((r) => [r.householdId, r.count]));
       return {
         households: rows.map((h) => ({
           id: h.id,
@@ -7946,7 +8979,7 @@ export const Actions = {
               ? h.inviteCode
               : "",
           memberCount: mem.filter((m) => m.householdId === h.id).length,
-          productCount: prod.filter((pr) => pr.householdId === h.id).length,
+          productCount: prodCountById.get(h.id) ?? 0,
           isAdmin:
             h.createdByAccountId === account.id ||
             mem.some(
@@ -7967,12 +9000,14 @@ export const Actions = {
       memberName: z.string().trim().max(120).optional(),
       memberColor: z.string().trim().min(1).max(20).default("#059669"),
       accountId: z.number().int().positive().nullable().optional(),
+      idempotencyKey: z.string().trim().min(1).max(100).optional(),
       ...sessionField,
     }),
     response: z.object({ id: z.number(), inviteCode: z.string(), memberId: z.number().nullable() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
+      return withIdempotency(db, account.id, "createHousehold", args.idempotencyKey, async () => {
       let inviteCode = generateInviteCode();
       for (let attempt = 0; attempt < 5; attempt++) {
         const existing = await db.select().from(schema.households).where(eq(schema.households.inviteCode, inviteCode)).limit(1);
@@ -7998,6 +9033,7 @@ export const Actions = {
       if (memberId != null) await logActivityBestEffort(db, memberId, "member", `${memberNameTrimmed} ha creado el grupo «${args.name}»`, insertedId);
       ctx.invalidateQueries();
       return { id: insertedId, inviteCode, memberId };
+      }, { ...args, sessionToken: undefined, idempotencyKey: undefined });
     },
   }),
 
@@ -8052,6 +9088,7 @@ export const Actions = {
             and(
               eq(schema.members.householdId, target.id),
               eq(schema.members.accountId, account.id),
+              eq(schema.members.former, 0),
             ),
           )
           .limit(1);
@@ -8081,6 +9118,7 @@ export const Actions = {
               eq(schema.members.householdId, target.id),
               isNull(schema.members.accountId),
               eq(schema.members.role, "member"),
+              eq(schema.members.former, 0),
             ),
           )
           .orderBy(schema.members.id);
@@ -8097,7 +9135,7 @@ export const Actions = {
           created = true;
           return;
         }
-        const memberCount = await tx.select({ count: sql<number>`count(*)`.mapWith(Number) }).from(schema.members).where(eq(schema.members.householdId, target.id));
+        const memberCount = await tx.select({ count: sql<number>`count(*)`.mapWith(Number) }).from(schema.members).where(and(eq(schema.members.householdId, target.id), eq(schema.members.former, 0)));
         if ((memberCount[0]?.count ?? 0) >= 20) throw new Error("Este grupo ya tiene 20 miembros.");
         const mrows = await tx
           .insert(schema.members)
@@ -8124,8 +9162,12 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
-      await assertHouseholdAdmin(db, account, args.id);
-      await db.update(schema.households).set({ name: args.name }).where(eq(schema.households.id, args.id));
+      await db.transaction(async (tx) => {
+        await lockHousehold(tx, args.id);
+        await assertHouseholdAdmin(tx, account, args.id);
+        const updated = await tx.update(schema.households).set({ name: args.name }).where(eq(schema.households.id, args.id)).returning({ id: schema.households.id });
+        if (updated.length === 0) throw new Error("El grupo no existe.");
+      });
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -8138,14 +9180,18 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
-      await assertHouseholdAdmin(db, account, args.id);
       let inviteCode = generateInviteCode();
       for (let attempt = 0; attempt < 5; attempt++) {
         const existing = await db.select().from(schema.households).where(eq(schema.households.inviteCode, inviteCode)).limit(1);
         if (existing.length === 0) break;
         inviteCode = generateInviteCode();
       }
-      await db.update(schema.households).set({ inviteCode }).where(eq(schema.households.id, args.id));
+      await db.transaction(async (tx) => {
+        await lockHousehold(tx, args.id);
+        await assertHouseholdAdmin(tx, account, args.id);
+        const updated = await tx.update(schema.households).set({ inviteCode }).where(eq(schema.households.id, args.id)).returning({ id: schema.households.id });
+        if (updated.length === 0) throw new Error("El grupo no existe.");
+      });
       ctx.invalidateQueries();
       return { inviteCode };
     },
@@ -8181,10 +9227,18 @@ export const Actions = {
       // bucket público para siempre y se seguían sirviendo sin
       // autenticación aunque el grupo ya no existiera.
       const photoKeys = await householdPhotoKeys(db, args.id);
-      // Todo o nada en una transacción: las mismas sentencias que al
-      // borrar una cuenta (ver deleteHouseholdContents), incluido el
-      // grupo en sí.
-      await inTransaction(db, [(tx) => deleteHouseholdContents(tx, args.id)]);
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT "id" FROM "accounts" WHERE "id" = ${account.id} FOR UPDATE`);
+        await lockHousehold(tx, args.id);
+        await assertHouseholdAdmin(tx, account, args.id);
+        const idsTx = await accessibleHouseholdIds(tx, account);
+        if (idsTx.filter((x) => x !== args.id).length === 0) {
+          throw new Error(
+            "No puedes borrar tu único grupo. Crea otro grupo antes, o únete a uno, para poder borrar este.",
+          );
+        }
+        await deleteHouseholdContents(tx, args.id);
+      });
       // v1.0.52: las fotos que el catálogo de alguna cuenta sigue
       // referenciando no se borran (el producto sigue guardado en
       // esa cuenta aunque el hogar desaparezca).
@@ -8284,7 +9338,10 @@ export const Actions = {
       if (!passwordOk) {
         // Con 2FA y sin código todavía, se pide el código igual:
         // la respuesta no revela si la contraseña era correcta.
+        // Pero el intento fallido SÍ cuenta para el límite: si no,
+        // se podían probar contraseñas sin límite sin mandar código.
         if (acc.twoFactorEnabled === 1 && !args.twoFactorCode) {
+          await rateLimitHit(db, loginKey, 5, 900_000, 900_000);
           return { account: null, requiresTwoFactor: true, sessionToken: null };
         }
         await rateLimitHit(db, loginKey, 5, 900_000, 900_000);
@@ -8372,27 +9429,34 @@ export const Actions = {
       const candidatePhotoKeys: string[] = [];
       for (const hid of candidateHouseholdIds) candidatePhotoKeys.push(...(await householdPhotoKeys(db, hid)));
       await db.transaction(async (tx) => {
-        const households = candidateHouseholdIds.length
-          ? await tx.select().from(schema.households).where(inArray(schema.households.id, candidateHouseholdIds)).orderBy(schema.households.id).for("update")
+        await tx.execute(sql`SELECT "id" FROM "accounts" WHERE "id" = ${args.accountId} FOR UPDATE`);
+        // Recoger de nuevo dentro: un grupo creado/unido a la vez
+        // también se trata (huérfano o promoción), no queda colgado.
+        const freshMembers = await tx.select().from(schema.members).where(eq(schema.members.accountId, args.accountId));
+        const freshOwned = await tx.select({ id: schema.households.id }).from(schema.households).where(eq(schema.households.createdByAccountId, args.accountId));
+        const allCandidateIds = [...new Set([...candidateHouseholdIds, ...freshMembers.map((m) => m.householdId).filter((v): v is number => v != null), ...freshOwned.map((h) => h.id)])].sort((a, b) => a - b);
+        const households = allCandidateIds.length
+          ? await tx.select().from(schema.households).where(inArray(schema.households.id, allCandidateIds)).orderBy(schema.households.id).for("update")
           : [];
-        const allMembers = candidateHouseholdIds.length
-          ? await tx.select().from(schema.members).where(inArray(schema.members.householdId, candidateHouseholdIds)).orderBy(schema.members.id)
+        const allMembersFresh = allCandidateIds.length
+          ? await tx.select().from(schema.members).where(inArray(schema.members.householdId, allCandidateIds)).orderBy(schema.members.id)
           : [];
-        const orphanIds: number[] = [];
-        const promoteIds: number[] = [];
+        const orphanIdsFresh: number[] = [];
+        const promoteIdsFresh: number[] = [];
         for (const household of households) {
-          const members = allMembers.filter((m) => m.householdId === household.id);
+          const members = allMembersFresh.filter((m) => m.householdId === household.id && m.former === 0);
           const remainingLinked = members.filter((m) => m.accountId != null && m.accountId !== args.accountId);
-          if (remainingLinked.length === 0) { orphanIds.push(household.id); continue; }
+          if (remainingLinked.length === 0) { orphanIdsFresh.push(household.id); continue; }
           const creatorRemains = household.createdByAccountId != null && household.createdByAccountId !== args.accountId;
           const adminRemains = remainingLinked.some((m) => m.role === "admin");
-          if (!creatorRemains && !adminRemains) promoteIds.push(remainingLinked[0]!.id);
+          if (!creatorRemains && !adminRemains) promoteIdsFresh.push(remainingLinked[0]!.id);
         }
         await tx.delete(schema.sessions).where(eq(schema.sessions.accountId, args.accountId));
-        await deleteMemberData(tx, memberIds);
-        for (const hid of orphanIds) await deleteHouseholdContents(tx, hid);
-        if (promoteIds.length > 0) await tx.update(schema.members).set({ role: "admin" }).where(inArray(schema.members.id, promoteIds));
+        await deleteMemberData(tx, freshMembers.map((m) => m.id));
+        for (const hid of orphanIdsFresh) await deleteHouseholdContents(tx, hid);
+        if (promoteIdsFresh.length > 0) await tx.update(schema.members).set({ role: "admin" }).where(inArray(schema.members.id, promoteIdsFresh));
         await tx.update(schema.households).set({ createdByAccountId: null }).where(eq(schema.households.createdByAccountId, args.accountId));
+        await tx.delete(schema.accountProductSources).where(eq(schema.accountProductSources.accountId, args.accountId));
         await tx.delete(schema.accountProducts).where(eq(schema.accountProducts.accountId, args.accountId));
         await tx.delete(schema.idempotencyKeys).where(eq(schema.idempotencyKeys.accountId, args.accountId));
         await tx.delete(schema.photoBlobs).where(eq(schema.photoBlobs.accountId, args.accountId));
@@ -8559,13 +9623,20 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       assertPasswordPolicy(args.newPassword);
-      const acc = await findAccountByEmail(db, args.email);
-      if (!acc || !acc.resetCodeHash) throw new Error("Código de recuperación incorrecto.");
-      if (!acc.resetExpiresAt || acc.resetExpiresAt.getTime() < Date.now()) throw new Error("El código de recuperación ha caducado. Pide uno nuevo.");
-      if (acc.resetAttempts >= 5) {
-        await db.update(schema.accounts).set({ resetCodeHash: null, resetExpiresAt: null, resetAttempts: 0 }).where(eq(schema.accounts.id, acc.id));
-        throw new Error("Demasiados intentos con el código. Pide uno nuevo.");
+      const email = args.email.trim().toLowerCase();
+      // Límite por email e IP también al usar el código, no solo al
+      // pedirlo.
+      const resetUseKey = `reset-use:${email}`;
+      if (await rateLimitBlocked(db, resetUseKey))
+        throw new Error("Demasiados intentos de recuperación. Espera un rato e inténtalo de nuevo.");
+      if (await rateLimitIpExceeded(db, ctx, "reset-use", 20, 3600_000, 3600_000))
+        throw new Error("Demasiados intentos de recuperación desde esta conexión. Espera un rato e inténtalo de nuevo.");
+      const acc = await findAccountByEmail(db, email);
+      if (!acc || !acc.resetCodeHash) {
+        await rateLimitHit(db, resetUseKey, 10, 3600_000, 3600_000);
+        throw new Error("Código de recuperación incorrecto.");
       }
+      if (!acc.resetExpiresAt || acc.resetExpiresAt.getTime() < Date.now()) throw new Error("El código de recuperación ha caducado. Pide uno nuevo.");
       const matches = await sixDigitCodeMatches(
         acc.id,
         acc.codeSalt,
@@ -8573,24 +9644,44 @@ export const Actions = {
         acc.resetCodeHash,
       );
       if (!matches) {
-        // Incremento atómico en SQL (resetAttempts + 1): dos intentos
-        // simultáneos ya no leen el mismo contador y pierden uno.
-        await db
+        await rateLimitHit(db, resetUseKey, 10, 3600_000, 3600_000);
+        // Incremento atómico y tope comprobado sobre el valor ya
+        // incrementado: intentos en paralelo no pasan de 5.
+        const updated = await db
           .update(schema.accounts)
           .set({ resetAttempts: sql`${schema.accounts.resetAttempts} + 1` })
-          .where(eq(schema.accounts.id, acc.id));
+          .where(eq(schema.accounts.id, acc.id))
+          .returning({ resetAttempts: schema.accounts.resetAttempts });
+        if ((updated[0]?.resetAttempts ?? 0) >= 5) {
+          await db.update(schema.accounts).set({ resetCodeHash: null, resetExpiresAt: null, resetAttempts: 0 }).where(eq(schema.accounts.id, acc.id));
+          throw new Error("Demasiados intentos con el código. Pide uno nuevo.");
+        }
+        throw new Error("Código de recuperación incorrecto.");
+      }
+      // Reclamar el código atómicamente: el mismo código usado a la
+      // vez en dos peticiones solo vale en una.
+      const claimed = await db
+        .update(schema.accounts)
+        .set({ resetCodeHash: null, resetAttempts: 0, resetExpiresAt: null })
+        .where(
+          and(
+            eq(schema.accounts.id, acc.id),
+            eq(schema.accounts.resetCodeHash, acc.resetCodeHash),
+          ),
+        )
+        .returning({ id: schema.accounts.id });
+      if (claimed.length === 0) {
         throw new Error("Código de recuperación incorrecto.");
       }
       const { hash, salt } = await hashPassword(args.newPassword);
-      await db.update(schema.accounts).set({ passwordHash: hash, passwordSalt: salt, passwordIterations: PASSWORD_ITERATIONS, resetCodeHash: null, resetAttempts: 0, resetExpiresAt: null }).where(eq(schema.accounts.id, acc.id));
-      // Un restablecimiento correcto invalida todas las sesiones abiertas.
+      await db.update(schema.accounts).set({ passwordHash: hash, passwordSalt: salt, passwordIterations: PASSWORD_ITERATIONS }).where(eq(schema.accounts.id, acc.id));
       await db.delete(schema.sessions).where(eq(schema.sessions.accountId, acc.id));
+      await rateLimitClear(db, resetUseKey);
       await notifySecurityChange(ctx, acc.email, "se ha restablecido la contraseña de tu cuenta de Home Stuff");
       ctx.invalidateQueries();
       return { ok: true as const };
     },
   }),
-
   beginTwoFactorSetup: defineAction({
     description: "Inicia la activación de la verificación en dos pasos: genera el secreto TOTP para añadirlo a una app de autenticación.",
     request: z.object({ accountId: z.number().int().positive(), currentPassword: z.string().min(1).max(200).optional(), twoFactorCode: z.string().trim().max(20).optional(), ...sessionField }),
@@ -8754,6 +9845,9 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const account = await requireSession(db, args.sessionToken);
+      const aiKey = `ai-analyze:${account.id}`;
+      if (await rateLimitBlocked(db, aiKey)) throw new Error("Has usado muchas veces el análisis. Espera un rato e inténtalo de nuevo.");
+      await rateLimitHit(db, aiKey, 60, 3600_000, 3600_000);
       await assertProductAccess(db, account, args.productId);
       const rows = await db
         .select()
@@ -8797,10 +9891,16 @@ export const Actions = {
         schema: aiAnalysisSchema,
         timeout_secs: 120,
       });
-      await db
+      const updatedRows = await db
         .update(schema.products)
         .set({ aiAnalysis: JSON.stringify(analysis), updatedAt: new Date() })
-        .where(eq(schema.products.id, args.productId));
+        .where(eq(schema.products.id, args.productId))
+        .returning();
+      if (updatedRows[0]) {
+        await db.transaction(async (tx) => {
+          await syncAccountCatalogIfExists(tx, account.id, updatedRows[0]!);
+        });
+      }
       ctx.invalidateQueries();
       return { analysis };
     },
