@@ -102,7 +102,7 @@ function corsHeaders(req: Request): Record<string, string> {
   return headers;
 }
 
-function json(body: unknown, status = 200, req?: Request): Response {
+async function json(body: unknown, status = 200, req?: Request): Promise<Response> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json; charset=utf-8",
     ...securityHeaders(),
@@ -122,7 +122,9 @@ function json(body: unknown, status = 200, req?: Request): Response {
     headers["Vary"] = headers["Vary"]
       ? `${headers["Vary"]}, Accept-Encoding`
       : "Accept-Encoding";
-    return new Response(Bun.gzipSync(text), { status, headers });
+    // Gzip asíncrono: no bloquea el hilo con estados grandes.
+    const stream = new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"));
+    return new Response(await new Response(stream).arrayBuffer(), { status, headers });
   }
   return new Response(text, { status, headers });
 }
@@ -455,7 +457,7 @@ const server = Bun.serve({
         });
       } else if (url.pathname === "/health" && req.method === "GET") {
         if (globalIpExceeded(clientIp(req, server))) {
-          res = json({ error: "Demasiadas peticiones desde esta conexión. Espera un minuto." }, 429, req);
+          res = await json({ error: "Demasiadas peticiones desde esta conexión. Espera un minuto." }, 429, req);
         } else {
         let dbOk = false;
         try {
@@ -464,7 +466,7 @@ const server = Bun.serve({
         } catch {
           dbOk = false;
         }
-        res = json(
+        res = await json(
           {
             ok: dbOk,
             service: "home-stuff-server",
@@ -482,7 +484,7 @@ const server = Bun.serve({
       } else if (url.pathname === "/actions" && req.method === "POST") {
         const ip = clientIp(req, server);
         if (globalIpExceeded(ip)) {
-          res = json(
+          res = await json(
             { error: "Demasiadas peticiones desde esta conexión. Espera un minuto." },
             429,
             req,
@@ -501,19 +503,19 @@ const server = Bun.serve({
           found = null;
         }
         if (!found) {
-          res = json({ error: "Foto no encontrada." }, 404, req);
+          res = await json({ error: "Foto no encontrada." }, 404, req);
         } else {
           res = new Response(found.bytes, {
             status: 200,
             headers: {
               ...safeBlobHeaders(found.contentType),
-              "Cache-Control": "public, max-age=86400",
+              "Cache-Control": "public, max-age=3600",
               ...corsHeaders(req),
             },
           });
         }
       } else if (url.pathname === "/" && req.method === "GET") {
-        res = json(
+        res = await json(
           {
             service: "home-stuff-server",
             version: VERSION,
@@ -526,11 +528,11 @@ const server = Bun.serve({
           req,
         );
       } else {
-        res = json({ error: "Ruta no encontrada." }, 404, req);
+        res = await json({ error: "Ruta no encontrada." }, 404, req);
       }
     } catch (err) {
       console.error("[http]", err instanceof Error ? err.message : err);
-      res = json({ error: "Error interno del servidor." }, 500, req);
+      res = await json({ error: "Error interno del servidor." }, 500, req);
     }
     console.log(
       `[http] ${req.method} ${url.pathname} → ${res.status} (${Date.now() - started} ms)`,

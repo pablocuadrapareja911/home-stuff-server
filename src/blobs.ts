@@ -244,7 +244,8 @@ export class SupabaseBlobStore implements BlobClient {
       .from(this.bucket)
       .upload(key, bytes, {
         contentType: options?.contentType ?? "application/octet-stream",
-        upsert: true,
+        // Clave única por subida: nunca sobrescribir otra foto.
+        upsert: false,
       });
     if (error) {
       throw new Error(
@@ -303,11 +304,18 @@ export class SupabaseBlobStore implements BlobClient {
   async list(prefix = ""): Promise<BlobMetadata[]> {
     const out: BlobMetadata[] = [];
     const walk = async (dir: string, rel: string): Promise<void> => {
-      const { data, error } = await this.client.storage
-        .from(this.bucket)
-        .list(dir === "" ? undefined : dir, { limit: 1000 });
-      if (error || !data) return;
-      for (const entry of data) {
+      // Paginado: con más de 1000 objetos en un prefijo, el resto
+      // también se ve para la limpieza de huérfanas.
+      const entries: Array<{ name: string; id?: string | null; created_at?: string | null; updated_at?: string | null; metadata?: unknown }> = [];
+      for (let offset = 0; ; offset += 1000) {
+        const { data, error } = await this.client.storage
+          .from(this.bucket)
+          .list(dir === "" ? undefined : dir, { limit: 1000, offset });
+        if (error || !data) break;
+        entries.push(...data);
+        if (data.length < 1000) break;
+      }
+      for (const entry of entries) {
         const relPath = rel ? `${rel}/${entry.name}` : entry.name;
         if (entry.metadata == null) {
           // Carpeta: bajar un nivel.
