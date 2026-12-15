@@ -13,6 +13,11 @@ RUN bun install --production --frozen-lockfile
 COPY src ./src
 COPY drizzle ./drizzle
 COPY tsconfig.json ./
+# Decisión 5 (1.0.62): Dockerfile y render.yaml entran en la
+# huella de código de /health; se copian a la imagen para que
+# la huella en Render sea la misma que la del árbol local y un
+# cambio solo en estos archivos (p. ej. plan de pago) la cambie.
+COPY Dockerfile render.yaml ./
 
 # Sin volumen: la base de datos vive en Supabase (Postgres) y las fotos en
 # Supabase Storage. BLOBS_DIR solo se usa en desarrollo local, cuando no hay
