@@ -30,6 +30,7 @@
 import { sql } from "drizzle-orm";
 import {
   bigint,
+  check,
   doublePrecision,
   index,
   integer,
@@ -69,6 +70,9 @@ export const accounts = pgTable("accounts", {
   // emitir el primer código nuevo; los viejos se aceptan como respaldo).
   codeSalt: text("code_salt"),
   photoBlobKey: text("photo_blob_key"),
+  // 1.0.59 (decisión 4): miniatura de la foto de perfil, también
+  // para fotos viejas (la genera el servidor sin resubir).
+  thumbnailBlobKey: text("thumbnail_blob_key"),
   twoFactorEnabled: integer("two_factor_enabled").notNull().default(0),
   // El secreto TOTP NO se puede hashear: para verificar un código hay
   // que poder recalcularlo con el secreto en cada inicio de sesión (es
@@ -202,6 +206,7 @@ export const members = pgTable(
       t.householdId,
       t.accountId,
     ),
+    check("members_former_flag", sql`${t.former} IN (0, 1)`),
   ],
 );
 
@@ -272,7 +277,15 @@ export const products = pgTable(
     createdAt: tsNotNull("created_at"),
     updatedAt: tsNotNull("updated_at"),
   },
-  (t) => [index("products_household_idx").on(t.householdId)],
+  (t) => [
+    index("products_household_idx").on(t.householdId),
+    check("products_current_quantity_nonnegative", sql`${t.currentQuantity} >= 0`),
+    check("products_package_quantity_positive", sql`${t.packageQuantity} > 0`),
+    check(
+      "products_low_threshold_range",
+      sql`${t.lowThreshold} >= 1 AND ${t.lowThreshold} <= 100`,
+    ),
+  ],
 );
 
 // Catálogo de productos de la cuenta (v1.0.52, petición de Pablo:
@@ -374,7 +387,10 @@ export const shoppingItems = pgTable(
     isNewProduct: integer("is_new_product").notNull().default(0),
     createdAt: tsNotNull("created_at"),
   },
-  (t) => [index("shopping_items_household_idx").on(t.householdId)],
+  (t) => [
+    index("shopping_items_household_idx").on(t.householdId),
+    check("shopping_items_quantity_positive", sql`${t.quantity} > 0`),
+  ],
 );
 
 export const purchases = pgTable(
@@ -399,6 +415,7 @@ export const purchases = pgTable(
     uniqueIndex("purchases_shopping_item_unique")
       .on(t.shoppingItemId)
       .where(sql`${t.shoppingItemId} IS NOT NULL`),
+    check("purchases_quantity_positive", sql`${t.quantity} > 0`),
   ],
 );
 
@@ -407,9 +424,10 @@ export const stockMovements = pgTable(
   {
     id: serial("id").primaryKey(),
     householdId: integer("household_id").references(() => households.id),
-    productId: integer("product_id")
-      .notNull()
-      .references(() => products.id),
+    // 1.0.59 (M5): anulable. Un movimiento heredado de otro hogar
+    // que apuntaba a un producto de este se conserva sin producto
+    // al borrar este hogar, en vez de borrarse en silencio.
+    productId: integer("product_id").references(() => products.id),
     delta: doublePrecision("delta").notNull(),
     reason: text("reason").notNull().$type<"initial" | "purchase" | "consumption" | "manual">(),
     note: text("note"),
@@ -475,8 +493,27 @@ export const recipeIngredients = pgTable(
     // descuento NO usa ese producto: la salsa yogur no descuenta
     // yogur en silencio. Nombre exacto no necesita confirmación.
     linkConfirmed: integer("link_confirmed").notNull().default(0),
+    // 1.0.59 (alto A1): la confirmación es de la PAREJA de nombres.
+    // Aquí va el nombre del producto tal como se confirmó; si el
+    // ingrediente o el producto se renombran a otro nombre, la
+    // confirmación deja de valer (renombrar «Yogur» a «Salsa yogur»
+    // ya no descuenta yogur en silencio).
+    linkConfirmedProductName: text("link_confirmed_product_name"),
   },
-  (t) => [index("recipe_ingredients_recipe_idx").on(t.recipeId)],
+  (t) => [
+    index("recipe_ingredients_recipe_idx").on(t.recipeId),
+    // B3: los CHECK de la 0018/0019 también viven en el esquema,
+    // para que una migración generada no los pierda de vista.
+    check(
+      "recipe_ingredients_base_quantity_nonnegative",
+      sql`${t.baseQuantity} >= 0`,
+    ),
+    check(
+      "recipe_ingredients_selected_alternative_nonnegative",
+      sql`${t.selectedAlternative} >= 0`,
+    ),
+    check("recipe_ingredients_link_confirmed_flag", sql`${t.linkConfirmed} IN (0, 1)`),
+  ],
 );
 
 export const memberPortions = pgTable(
@@ -494,9 +531,20 @@ export const memberPortions = pgTable(
       .references(() => members.id),
     quantity: doublePrecision("quantity").notNull(),
     alternativeIndex: integer("alternative_index").notNull().default(0),
+    // 1.0.59 (alto A2): la unidad en la que se puso la cantidad
+    // personal viaja con ella. Antes se interpretaba en la unidad
+    // del ingrediente en ese momento y 300 g acababan en 300.000 g
+    // tras g -> kg -> g entre alternativas. NULL en porciones
+    // viejas: se interpreta en la unidad de su alternativa.
+    unit: text("unit"),
   },
   (t) => [
     index("member_portions_recipe_idx").on(t.recipeId),
+    check("member_portions_quantity_nonnegative", sql`${t.quantity} >= 0`),
+    check(
+      "member_portions_alternative_index_nonnegative",
+      sql`${t.alternativeIndex} >= 0`,
+    ),
     // Una cantidad personal por miembro e ingrediente (C-M5): sin el
     // único, un doble toque creaba dos filas y la cantidad efectiva
     // era indeterminada.
@@ -621,6 +669,10 @@ export const mealProposals = pgTable(
     // de reintentar en cada lectura y se resuelve como no puesta
     // con aviso en actividad.
     resolveFailures: integer("resolve_failures").notNull().default(0),
+    // 1.0.59 (M7): cuándo fue el último fallo al resolverla. Los
+    // fallos cuentan por ventana de tiempo, para que una ráfaga de
+    // lecturas simultáneas no gaste los 5 de golpe.
+    lastResolveAttemptAt: ts("last_resolve_attempt_at"),
     createdAt: tsNotNull("created_at"),
   },
   (t) => [index("meal_proposals_household_idx").on(t.householdId)],

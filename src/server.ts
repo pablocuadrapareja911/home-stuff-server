@@ -38,6 +38,7 @@ import { createCtx } from "./ctx";
 import { createAppDb, runMigrations } from "./db";
 import { isEmailConfigured } from "./email";
 import * as schema from "./schema";
+import { backfillMissingThumbnails } from "./thumbnails";
 
 // Versión real del servidor, desde package.json (antes estaba congelada
 // en "1.0.0" y /health mentía). Debe ir al unísono con la app/web.
@@ -534,11 +535,42 @@ const server = Bun.serve({
       console.error("[http]", err instanceof Error ? err.message : err);
       res = await json({ error: "Error interno del servidor." }, 500, req);
     }
+    // La clave de una foto no va a los logs (es el enlace de acceso).
+    const logPath = url.pathname.startsWith("/blobs/")
+      ? "/blobs/<foto>"
+      : url.pathname;
     console.log(
-      `[http] ${req.method} ${url.pathname} → ${res.status} (${Date.now() - started} ms)`,
+      `[http] ${req.method} ${logPath} → ${res.status} (${Date.now() - started} ms)`,
     );
     return res;
   },
 });
 
 console.log(`[home-stuff] escuchando en http://${server.hostname}:${server.port}`);
+
+// Decisión 4 (1.0.59): miniaturas de fotos viejas en segundo plano,
+// en tandas pequeñas y sin bloquear peticiones. Si el runtime no
+// trae codificador de imágenes, no hace nada. Se puede apagar con
+// THUMBNAIL_BACKFILL=0.
+if (process.env.THUMBNAIL_BACKFILL !== "0") {
+  let backfilling = false;
+  const runBackfill = async () => {
+    if (backfilling) return;
+    backfilling = true;
+    try {
+      const made = await backfillMissingThumbnails(db, blobs, 12);
+      if (made > 0) {
+        console.log(`[fotos] miniaturas de fotos viejas generadas: ${made}`);
+      }
+    } catch (err) {
+      console.error(
+        "[fotos] miniaturas en segundo plano fallaron (sigue):",
+        err instanceof Error ? err.message : err,
+      );
+    } finally {
+      backfilling = false;
+    }
+  };
+  setTimeout(() => void runBackfill(), 3000);
+  setInterval(() => void runBackfill(), 60_000);
+}
