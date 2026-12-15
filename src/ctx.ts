@@ -97,5 +97,8 @@ export function createCtx(opts: {
   // existe y vale null.
   (ctx as unknown as { clientIp?: string | null }).clientIp =
     opts.clientIp ?? null;
+  // Avisos de foto (decisión 5): storeImage los acumula aquí y la
+  // acción los devuelve en su respuesta (photoWarning).
+  (ctx as unknown as { photoWarnings: string[] }).photoWarnings = [];
   return ctx;
 }
