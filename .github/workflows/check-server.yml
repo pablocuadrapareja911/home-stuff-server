@@ -24,6 +24,31 @@ name: Comprobar servidor Home Stuff
 # también corre este chequeo, pero Render podría desplegar antes de
 # que termine. Todo gratis: Actions en repo propio, sin tarjeta.
 #
+# ACTIVACIÓN (decisión 4 de Pablo, 1.0.61; medio 1 del code review
+# 1.0.60: la red existe pero es voluntaria hasta activarla). Al
+# publicar el servidor de la 1.0.61, en este orden exacto:
+#   1. Primer PR del servidor y ver este chequeo (job «check») en
+#      verde ENTERO antes de fusionar: es la primera vez que
+#      `bun install --frozen-lockfile` y `docker build` corren en
+#      GitHub; si sale rojo por el lockfile, la imagen oven/bun:1 o
+#      un límite de Docker Hub, distinguirlo del rojo bueno (un
+#      archivo que falta) antes de tocar nada.
+#   2. Activar en GitHub la protección de la rama main de este
+#      repo: exigir PR para fusionar y marcar el chequeo «check»
+#      como obligatorio (required status check; aparece en la lista
+#      después de que el primer PR lo haya corrido una vez), sin
+#      push directo a main. Así un PR en rojo no se puede fusionar
+#      y un filtro de rutas que impidiera correr el chequeo tampoco
+#      dejaría fusionar (sin correr no hay verde que exigir).
+#   3. Fusionar, esperar el despliegue de Render y, ANTES de
+#      publicar la app: puerta /health en verde (versión, acciones
+#      y huella codeFingerprint exactas, decisión 6) y ojo al log
+#      de arranque de Render: debe decir «miniaturas de fotos
+#      viejas: generador disponible (Bun.Image)». Si dice «SIN
+#      generador», no publicar la app hasta resolverlo o aceptar
+#      en voz alta que las listas seguirán con la foto grande y
+#      los formatos raros se rechazarán (decisión 5).
+#
 # Piezas de GitHub fijadas por versión exacta (como en la app);
 # Bun por número mayor (decisión 14 de Pablo: no fijar Node/Java/Bun
 # por parche). Sin filtro de rutas a propósito: una lista de rutas
