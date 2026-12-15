@@ -45,7 +45,7 @@ export function createAppDb() {
   return db;
 }
 
-/** Aplica las migraciones de ./drizzle en orden (0001–0017). Idempotente. */
+/** Aplica las migraciones de ./drizzle en orden (0001–0018). Idempotente. */
 export async function runMigrations(db: AppDb): Promise<void> {
   const folder = resolve(
     process.env.MIGRATIONS_DIR ??

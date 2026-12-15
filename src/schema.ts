@@ -262,6 +262,10 @@ export const products = pgTable(
     // JSON: {positives[], improvements[], additives[], processingLevel, summary}
     aiAnalysis: text("ai_analysis"),
     photoBlobKey: text("photo_blob_key"),
+    // Miniatura ligera de la foto principal (1.0.58, decisión 13):
+    // la genera el cliente al subir; NULL en fotos viejas (el
+    // cliente cae a la foto grande en las listas).
+    thumbnailBlobKey: text("thumbnail_blob_key"),
     nutritionPhotoBlobKey: text("nutrition_photo_blob_key"),
     ingredientsPhotoBlobKey: text("ingredients_photo_blob_key"),
     typicalDurationDays: doublePrecision("typical_duration_days"),
@@ -308,6 +312,10 @@ export const accountProducts = pgTable(
     manufacturerInstructions: text("manufacturer_instructions"),
     aiAnalysis: text("ai_analysis"),
     photoBlobKey: text("photo_blob_key"),
+    // Miniatura ligera de la foto principal (1.0.58, decisión 13):
+    // la genera el cliente al subir; NULL en fotos viejas (el
+    // cliente cae a la foto grande en las listas).
+    thumbnailBlobKey: text("thumbnail_blob_key"),
     nutritionPhotoBlobKey: text("nutrition_photo_blob_key"),
     ingredientsPhotoBlobKey: text("ingredients_photo_blob_key"),
     typicalDurationDays: doublePrecision("typical_duration_days"),
@@ -430,6 +438,9 @@ export const recipes = pgTable(
     videoUrl: text("video_url"),
     notes: text("notes"),
     photoBlobKey: text("photo_blob_key"),
+    // Miniatura ligera de la foto (1.0.58, decisión 13); NULL en
+    // fotos viejas.
+    thumbnailBlobKey: text("thumbnail_blob_key"),
     createdBy: integer("created_by").references(() => members.id),
     createdAt: tsNotNull("created_at"),
   },
@@ -458,6 +469,12 @@ export const recipeIngredients = pgTable(
     // Índice de la alternativa elegida en `alternatives` (0 = la
     // primera). Sin alternativas, siempre 0.
     selectedAlternative: integer("selected_alternative").notNull().default(0),
+    // 1.0.58 (decisión 4): vínculo a un producto de nombre distinto
+    // confirmado expresamente por el usuario («leche» -> «leche
+    // entera»). Sin confirmar (0) y con nombre distinto, el
+    // descuento NO usa ese producto: la salsa yogur no descuenta
+    // yogur en silencio. Nombre exacto no necesita confirmación.
+    linkConfirmed: integer("link_confirmed").notNull().default(0),
   },
   (t) => [index("recipe_ingredients_recipe_idx").on(t.recipeId)],
 );
@@ -476,7 +493,7 @@ export const memberPortions = pgTable(
       .notNull()
       .references(() => members.id),
     quantity: doublePrecision("quantity").notNull(),
-    alternativeIndex: integer("alternative_index"),
+    alternativeIndex: integer("alternative_index").notNull().default(0),
   },
   (t) => [
     index("member_portions_recipe_idx").on(t.recipeId),
@@ -502,6 +519,10 @@ export const mealPlans = pgTable(
     dishName: text("dish_name").notNull(),
     note: text("note"),
     photoBlobKey: text("photo_blob_key"),
+    // Miniatura ligera de la foto (1.0.58, decisión 13); NULL en
+    // fotos viejas. Las apariciones de una serie comparten clave,
+    // como la foto.
+    thumbnailBlobKey: text("thumbnail_blob_key"),
     externalUrl: text("external_url"),
     videoUrl: text("video_url"),
     createdBy: integer("created_by").references(() => members.id),
@@ -524,6 +545,11 @@ export const mealPlans = pgTable(
     // repite (como mucho 4 semanas desde el primer día). Sin repetición,
     // los tres son NULL. `repeatRule` guarda la regla elegida en JSON
     // ({kind: daily|weekdays|weekends|weekly|custom, days?: [0-6]}).
+    // 1.0.58 (decisión 5): alternativa elegida SOLO para esta
+    // comida, JSON {recipeIngredientId: alternativeIndex}. Null =
+    // la elegida en la receta. Cambiarla aquí no toca la receta ni
+    // las demás comidas.
+    alternativeOverrides: text("alternative_overrides"),
     repeatGroupId: text("repeat_group_id"),
     repeatRule: text("repeat_rule"),
     repeatUntil: text("repeat_until"),
@@ -591,6 +617,10 @@ export const mealProposals = pgTable(
     resolvedAt: ts("resolved_at"),
     outcome: text("outcome").$type<"planned" | "not_chosen">(),
     resolvedMealPlanId: integer("resolved_meal_plan_id"),
+    // 1.0.58 (M11): fallos seguidos al resolverla; a los 5 se deja
+    // de reintentar en cada lectura y se resuelve como no puesta
+    // con aviso en actividad.
+    resolveFailures: integer("resolve_failures").notNull().default(0),
     createdAt: tsNotNull("created_at"),
   },
   (t) => [index("meal_proposals_household_idx").on(t.householdId)],

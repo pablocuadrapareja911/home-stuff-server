@@ -3,10 +3,8 @@
 // - `db`: Drizzle/Postgres (Supabase) con el mismo esquema lógico.
 // - `blobs`: fotos en Supabase Storage si hay credenciales, en disco si
 //   no (desarrollo local, ver blobs.ts).
-// - `inference`: DESACTIVADO en la v1. Las 2 acciones de IA
-//   (`analyzeProduct`, `extractProductFromPhoto`) devuelven un error claro
-//   de "no disponible" en lugar de llamar a ningún modelo. El alta manual
-//   de productos sigue funcionando.
+// - `inference`: sin uso. Las acciones de IA se quitaron en la
+//   1.0.58 (decisión 11); el campo queda porque el SDK lo exige.
 // - `invalidateQueries`: no-op. Cada teléfono vuelve a pedir el estado al
 //   abrir la app; no hay refresco instantáneo entre dispositivos.
 // - `agent` / `tool` / `executePrivileged`: las acciones de Home Stuff no
@@ -71,9 +69,7 @@ export function createCtx(opts: {
           onPasswordResetCode: async (email: string, code: string) => {
             try {
               await sendPasswordResetCode(emailConfig, email, code);
-              console.log(
-                `[email] código de recuperación enviado a ${email} vía Resend`,
-              );
+              console.log("[email] código de recuperación enviado vía Resend");
             } catch (err) {
               // El código ya quedó guardado con hash: el usuario puede pedir
               // uno nuevo. No se registra el código en ningún caso.
