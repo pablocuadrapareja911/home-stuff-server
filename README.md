@@ -12,6 +12,30 @@ Es la misma lógica del artefacto de Muse "Home Stuff": las 43 acciones de
 APK apuntan a este servidor con `POST /actions` y los datos se comparten
 entre todos los teléfonos y la web.
 
+## Publicación mecánica (decisiones 8 y 9 de Pablo, 1.0.60)
+
+Este servidor se publica **antes que la app**, por PR con las
+**carpetas enteras desde el diff completo** (`src/`, `drizzle/`,
+`vendor/`, `scripts/`, `.github/` y los archivos de la raíz),
+nunca con una lista de archivos hecha a mano: así faltó
+`src/thumbnails.ts` al publicar el 1.0.46 y el servidor no arrancó
+hasta un segundo PR. El workflow `.github/workflows/check-server.yml`
+comprueba en cada PR, antes de fusionar, que el árbol está completo
+(`scripts/check-server-publish.mjs`: imports relativos de `src/`
+resuelven, journal de migraciones y `.sql` se corresponden, fuentes
+`COPY` del `Dockerfile` presentes), que compila (`tsc --noEmit`,
+`bun build src/server.ts`) y que la imagen de Render construye
+(`docker build`). PR en rojo no se fusiona; no empujar directo a
+`main` sin PR. Tras el despliegue, antes de publicar la app, la
+puerta `/health` del repo de la app exige la versión y el número de
+acciones exactos de este servidor (`node scripts/check-health.mjs`
+en `home-stuff-apk`).
+
+> Las cifras y listas de más abajo son históricas (época de las 44
+> acciones): no usarlas como lista de archivos a subir ni como
+> número de acciones esperado. Lo que manda es el diff completo, el
+> chequeo automático y `/health`.
+
 **Todo gratis, nada de pago** (decisión de Pablo, 2026-12-09):
 Supabase gratis (sin tarjeta), email Resend gratis, APK gratis en GitHub
 y servidor gratis en **Render** (recomendado, sin tarjeta) o Fly.io
@@ -33,8 +57,11 @@ y servidor gratis en **Render** (recomendado, sin tarjeta) o Fly.io
 | `src/db.ts` | Driver `postgres` (postgres.js) + Drizzle; `prepare: false` (obligatorio con el pooler de Supabase en modo transacción, puerto 6543); aplica las migraciones al arrancar. |
 | `src/server.ts` | HTTP con Bun: `POST /actions`, `GET /health`, `GET /blobs/*`, `GET /join`. |
 | `src/blobs.ts` | Fotos en Supabase Storage (bucket público `photos`) si hay credenciales; disco local como fallback en desarrollo. |
-| `src/ctx.ts` | Construye el `Ctx` de las acciones: DB, blobs, IA desactivada, email. |
+| `src/ctx.ts` | Construye el `Ctx` de las acciones: DB, blobs, email. |
 | `src/email.ts` | Envío del código de recuperación vía Resend. |
+| `src/thumbnails.ts` | Miniaturas de fotos (generación y backfill de las viejas). |
+| `scripts/check-server-publish.mjs` | Chequeo mecánico de publicación: imports cerrados, journal, `Dockerfile` (lo corre CI y la suite de la app). |
+| `.github/workflows/check-server.yml` | Comprobación automática en cada PR antes de desplegar (árbol completo, `tsc`, `bun build`, `docker build`). |
 | `vendor/space-sdk/` | Shim mínimo del contrato de acciones de Muse (solo `defineAction`, `z` y tipos). Evita depender del runtime de Muse. |
 | `scripts/test-local.mjs` | Pruebas funcionales contra el servidor en local (100 comprobaciones). |
 | `scripts/test-totp-encrypted.mjs` | Verificación de la 2FA con el secreto TOTP cifrado (5 comprobaciones; servidor aparte con `TOTP_ENCRYPTION_KEY`). |
@@ -61,14 +88,12 @@ y servidor gratis en **Render** (recomendado, sin tarjeta) o Fly.io
   Antes, dos peticiones simultáneas podían perder una suma/descuento o
   descontar dos veces. En uso normal el comportamiento es idéntico.
 
-### IA desactivada en la v1
+### Sin IA (1.0.58)
 
-Las 2 acciones de IA (`analyzeProduct`, `extractProductFromPhoto`)
-devuelven un error claro: *"La función de IA no está disponible en esta
-versión del servidor (v1). Puedes rellenar los datos del producto a
-mano."* El alta manual de productos, recetas y todo lo demás funciona
-igual. Para activar la IA haría falta una clave de un modelo (OpenAI,
-Anthropic…) y conectar `ctx.inference` a su API.
+Las acciones de IA (`analyzeProduct`, `extractProductFromPhoto`) se
+quitaron en la 1.0.58 (decisión 11 de Pablo): nunca funcionaron. El
+alta manual de productos y recetas es la vía. El campo `aiAnalysis`
+de las recetas se conserva en la salida solo para datos viejos.
 
 ## Adaptación SQLite → Postgres
 

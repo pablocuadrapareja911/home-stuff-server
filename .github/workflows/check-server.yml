@@ -1,0 +1,75 @@
+name: Comprobar servidor Home Stuff
+
+# Comprobación automática del servidor ANTES de desplegar (alto de
+# proceso de la 1.0.59, decisión 8 de Pablo en la 1.0.60).
+#
+# El fallo que caza: al publicar el servidor 1.0.46 la lista de
+# archivos del PR se hizo a mano y faltó el nuevo src/thumbnails.ts;
+# el servidor no arrancó hasta un segundo PR. Este workflow corre en
+# cada PR (y en push a main) y comprueba que el árbol que se va a
+# desplegar está completo y compila:
+#   1. scripts/check-server-publish.mjs — imports relativos de src/
+#      resuelven, journal de migraciones y .sql se corresponden,
+#      fuentes COPY del Dockerfile y dependencias file: existen.
+#   2. bun install --frozen-lockfile + tsc --noEmit + bun build
+#      (resuelve todos los imports: sin thumbnails.ts, falla aquí,
+#      no en Render).
+#   3. docker build — el mismo Dockerfile que despliega Render,
+#      con sus COPY de carpetas enteras (src/, drizzle/, vendor/).
+#
+# Publicar el servidor es mecánico (ver README de la app,
+# «Servidor primero»): PR con las carpetas enteras desde el diff
+# completo, este chequeo en verde, fusionar, y solo entonces Render
+# despliega. No empujar directo a main sin pasar por PR: el push
+# también corre este chequeo, pero Render podría desplegar antes de
+# que termine. Todo gratis: Actions en repo propio, sin tarjeta.
+#
+# Piezas de GitHub fijadas por versión exacta (como en la app);
+# Bun por número mayor (decisión 14 de Pablo: no fijar Node/Java/Bun
+# por parche). Sin filtro de rutas a propósito: una lista de rutas
+# es otra lista hecha a mano que puede quedarse corta.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-server-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun 1
+        uses: oven-sh/setup-bun@v2.2.0
+        with:
+          bun-version: "1.x"
+
+      - name: Árbol completo (imports, journal, Dockerfile)
+        run: bun scripts/check-server-publish.mjs
+
+      - name: Instalar dependencias (lockfile exacto)
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun x tsc --noEmit
+
+      - name: Compilar el servidor (resuelve todos los imports)
+        run: bun build src/server.ts --target=bun --outdir=/tmp/home-stuff-server-build
+
+      - name: Construir la imagen que despliega Render
+        run: docker build -t home-stuff-server-check .

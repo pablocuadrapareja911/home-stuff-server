@@ -32,12 +32,18 @@ function eq(a, b, name) {
 
 async function call(action, args, token) {
   const body = { action, args: { ...args, ...(token ? { sessionToken: token } : {}) } };
-  const res = await fetch(`${BASE}/actions`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const json = await res.json().catch(() => ({}));
+  let res;
+  let json;
+  for (let attempt = 0; attempt < 15; attempt++) {
+    res = await fetch(`${BASE}/actions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    json = await res.json().catch(() => ({}));
+    if (res.status !== 429) break;
+    await new Promise((r) => setTimeout(r, 5000));
+  }
   if (!res.ok || json.error) {
     const err = new Error(json.error ?? `HTTP ${res.status}`);
     err.status = res.status;
@@ -102,7 +108,7 @@ eq(health.ok, true, "health.ok");
 eq(health.db, "postgres", "health.db = postgres");
 eq(health.storage, "disk", "health.storage = disk (sin credenciales Supabase)");
 eq(health.actions, 60, "health.actions = 60 (1.0.58: fuera IA, entra setMealAlternative)");
-eq(health.version, "1.0.46", "health.version = 1.0.46 (desde package.json)");
+eq(health.version, "1.0.47", "health.version = 1.0.47 (desde package.json)");
 const healthRes = await fetch(`${BASE}/health`);
 check("cabecera Strict-Transport-Security", (healthRes.headers.get("strict-transport-security") ?? "").startsWith("max-age=31536000"));
 eq(healthRes.headers.get("x-content-type-options"), "nosniff", "cabecera X-Content-Type-Options: nosniff");
@@ -1205,7 +1211,7 @@ await expectError(
   "no pertenece a esa receta",
 );
 
-await call("adjustStock", { productId: pasta.id, newQuantity: 900, memberId: member.id }, pabloToken2);
+await call("adjustStock", { productId: pasta.id, newQuantity: 900, memberId: member.id, expectedQuantity: 850 }, pabloToken2);
 state = await call("getState", { householdId: miHogarId }, pabloToken2);
 pastaRow = state.products.find((p) => p.id === pasta.id);
 eq(pastaRow.currentQuantity, 900, "adjustStock: 850 → 900");
@@ -2103,7 +2109,7 @@ state56 = await call("getState", { householdId: luciaSeedId }, luciaToken);
 const planArrozState = state56.mealPlans.find((p) => p.id === planArroz56.id);
 eq(await stock56(arroz56.id), 0, "S-H2: automático descuenta lo que hay (200 g)");
 eq(planArrozState.autoShortfall[0]?.quantity, 300, "S-H2: quedan visibles los 300 g que faltaron");
-await call("updateProduct", { id: arroz56.id, currentQuantity: 1000 }, luciaToken);
+await call("updateProduct", { id: arroz56.id, currentQuantity: 1000, expectedQuantity: 0 }, luciaToken);
 const noSeHizo56 = await call("setMealNotMade", { mealPlanId: planArroz56.id, notMade: true, memberId: lucia56Member.id }, luciaToken);
 eq(noSeHizo56.returned[0]?.quantity, 200, "no se hizo devuelve lo descontado");
 eq(await stock56(arroz56.id), 1200, "no se hizo suma de vuelta");
@@ -2252,9 +2258,9 @@ st57 = await call("getState", { householdId: hid57 }, tok57);
 eq(st57.products.find((p) => p.name === "Avena QA57")?.currentQuantity, 700, "decisión 15: currentQuantity era lo que había (200) + compra (500) = 700");
 // adjustStock con unit
 const avena57 = st57.products.find((p) => p.name === "Avena QA57");
-await call("adjustStock", { productId: avena57.id, newQuantity: 1, unit: "kg", memberId: me57 }, tok57);
+await call("adjustStock", { productId: avena57.id, newQuantity: 1, unit: "kg", memberId: me57, expectedQuantity: 700 }, tok57);
 eq(await stock57(avena57.id), 1000, "adjustStock convierte la unidad indicada");
-await expectError("adjustStock unidad incompatible se rechaza", () => call("adjustStock", { productId: avena57.id, newQuantity: 3, unit: "unidades", memberId: me57 }, tok57), "no se pueden convertir");
+await expectError("adjustStock unidad incompatible se rechaza", () => call("adjustStock", { productId: avena57.id, newQuantity: 3, unit: "unidades", memberId: me57, expectedQuantity: 1000 }, tok57), "no se pueden convertir");
 // Catálogo: borrar ficha propia, no ajena
 st57 = await call("getState", { householdId: hid57 }, tok57);
 const ficha57 = st57.myProducts.find((c) => c.name === "Avena QA57");
@@ -2457,7 +2463,7 @@ st58 = await estadoInt();
 const prodInt3Row = st58.products.find((p) => p.id === prodInt3.id);
 check("miniatura: sin miniatura, photoUrl sí y thumbnailUrl null", prodInt3Row.photoUrl != null && prodInt3Row.thumbnailUrl === null);
 // Miniatura inválida: se rechaza la subida entera, sin crear el producto
-await expectError("miniatura: miniatura con magic bytes falsos se rechaza", () => call("createProduct", { name: "Foto mala INT58", category: "Despensa", section: "food", packageQuantity: 100, currentQuantity: 100, unit: "g", householdId: hid58, memberId: me58, photo: { dataBase64: PNG_1X1, mimeType: "image/png", thumbnail: { dataBase64: Buffer.from("no soy imagen").toString("base64"), mimeType: "image/png" } } }, tok58), "JPEG, PNG o WebP");
+await expectError("miniatura: miniatura con magic bytes falsos se rechaza", () => call("createProduct", { name: "Foto mala INT58", category: "Despensa", section: "food", packageQuantity: 100, currentQuantity: 100, unit: "g", householdId: hid58, memberId: me58, photo: { dataBase64: PNG_1X1, mimeType: "image/png", thumbnail: { dataBase64: Buffer.from("no soy imagen").toString("base64"), mimeType: "image/png" } } }, tok58), "debe ser JPEG");
 st58 = await estadoInt();
 check("miniatura: el producto de la miniatura mala no se creó", !st58.products.some((p) => p.name === "Foto mala INT58"));
 // Registrar comprando también guarda la miniatura
@@ -2566,7 +2572,7 @@ eq(st58.shoppingItems.find((i) => i.id === filaNota59.id).productId, null, "D3: 
 // Decisión 8: aviso segundo producto mismo nombre
 await mk59("Leche D8 QA59", 1000, "ml", { brand: "Marca A" });
 const segunda59 = await mk59("Leche D8 QA59", 1000, "ml", { brand: "Marca B" });
-check("D8: segunda Leche otra marca avisa", typeof segunda59.duplicateNameWarning === "string" && segunda59.duplicateNameWarning.includes("dos"));
+check("D8: segunda Leche otra marca avisa", typeof segunda59.duplicateNameWarning === "string" && segunda59.duplicateNameWarning.includes("habrá 2"));
 // M1: resto con puente al registrar
 const filaPavo59 = await call("addShoppingItem", { freeName: "Pavo QA59", quantity: 2, unit: "unidades", requestedBy: me58, householdId: hid58 }, tok58);
 await call("markPurchased", { shoppingItemId: filaPavo59.id, quantity: 90, quantityUnit: "g", boughtBy: me58, createProduct: { name: "Pavo QA59", category: "Despensa", section: "food", packageQuantity: 90, packageUnit: "g", currentQuantity: 0, unit: "unidades", lowThreshold: 20 } }, tok58);
@@ -2581,6 +2587,84 @@ const chunk59 = (type, data) => { const len = Buffer.alloc(4); len.writeUInt32BE
 const apng59 = Buffer.concat([png59.subarray(0, 33), chunk59("acTL", actl59), png59.subarray(33)]);
 const fotoAnim59 = await mk59("Foto animada QA59", 1, "unidades", { photo: { dataBase64: apng59.toString("base64"), mimeType: "image/png" } });
 check("D5: APNG avisa que se guarda como foto fija", typeof fotoAnim59.photoWarning === "string" && fotoAnim59.photoWarning.includes("animada"));
+
+
+// ---------- 1.0.60: decisiones y medios del servidor ----------
+console.log("== 1.0.60 servidor ==");
+// Decisión 1: decimal, «%», cirílico y ø distinguen producto
+await mk59("Leche QA60 0", 1000, "ml", { brand: "Marca QA60" });
+const lechePct60 = await mk59("Leche QA60 0%", 1000, "ml", { brand: "Marca QA60" });
+check("D1: «Leche 0%» coexiste con «Leche 0» misma marca", lechePct60.id > 0);
+await mk59("Queso QA60 3,5,6", 500, "g", { brand: "Marca QA60" });
+const quesoDec60 = await mk59("Queso QA60 3.56", 500, "g", { brand: "Marca QA60" });
+check("D1: «3,5,6» no se junta con «3.56»", quesoDec60.id > 0);
+await mk59("Молоко QA60", 1000, "ml", { brand: "Marca QA60" });
+const kefir60 = await mk59("Кефир QA60", 1000, "ml", { brand: "Marca QA60" });
+check("D1: cirílico no normaliza a vacío", kefir60.id > 0);
+await mk59("Smør QA60", 250, "g", { brand: "Marca QA60" });
+const smr60 = await mk59("Smr QA60", 250, "g", { brand: "Marca QA60" });
+check("D1: ø no desaparece", smr60.id > 0);
+// Decisión 5: expectedQuantity obligatorio
+await expectError("D5: adjustStock sin expectedQuantity se rechaza (app vieja)", () =>
+  call("adjustStock", { productId: lechePct60.id, newQuantity: 10, memberId: me58 }, tok58), "versión anterior");
+await expectError("D5: updateProduct con cantidad sin expectedQuantity se rechaza", () =>
+  call("updateProduct", { id: lechePct60.id, currentQuantity: 10 }, tok58), "versión anterior");
+await call("adjustStock", { productId: lechePct60.id, newQuantity: 900, memberId: me58, expectedQuantity: 1000 }, tok58);
+st58 = await estado59();
+eq(st58.products.find((p) => p.id === lechePct60.id).currentQuantity, 900, "D5: con expectedQuantity correcto ajusta");
+// Decisión 7/M1: renombrar elegida con alternativas pregunta
+const yogur60 = await mk59("Yogur QA60", 500, "g");
+const salsa60 = await mk59("Salsa yogur QA60", 500, "g");
+const rec60 = await call("createRecipe", { name: "Receta QA60", householdId: hid58, createdBy: me58, ingredients: [{ productId: yogur60.id, name: "Yogur QA60", quantity: 50, unit: "g", alternatives: [{ name: "Yogur QA60", quantity: 50, unit: "g" }, { name: "Ñoquis QA60", quantity: 80, unit: "g" }], selectedAlternative: 0 }] }, tok58);
+st58 = await estado59();
+const ing60 = st58.recipes.find((r) => r.id === rec60.id).ingredients[0];
+await expectError("D7: renombrar Yogur a Salsa yogur con alternativas sin confirmar se rechaza", () =>
+  call("updateRecipe", { id: rec60.id, ingredients: [{ id: ing60.id, productId: yogur60.id, name: "Salsa yogur QA60", quantity: 50, unit: "g", alternatives: [{ name: "Salsa yogur QA60", quantity: 50, unit: "g" }, { name: "Ñoquis QA60", quantity: 80, unit: "g" }], selectedAlternative: 0 }] }, tok58), "otro producto");
+st58 = await estado59();
+eq(st58.recipes.find((r) => r.id === rec60.id).ingredients[0].productId, yogur60.id, "D7: el vínculo no se soltó en silencio");
+// Cambiar de opción suelta el vínculo avisando en skipped
+const cambio60 = await call("updateRecipe", { id: rec60.id, ingredients: [{ id: ing60.id, productId: yogur60.id, name: "Ñoquis QA60", quantity: 80, unit: "g", alternatives: [{ name: "Yogur QA60", quantity: 50, unit: "g" }, { name: "Ñoquis QA60", quantity: 80, unit: "g" }], selectedAlternative: 1 }] }, tok58);
+check("D7: cambiar de opción avisa en skipped", (cambio60.skipped ?? []).some((x) => x.includes("sin vincular")));
+st58 = await estado59();
+eq(st58.recipes.find((r) => r.id === rec60.id).ingredients[0].productId, null, "D7: cambiar de opción suelta el vínculo de la otra comida");
+// Decisión 6/M2: porciones siguen a cada comida al reordenar
+const patata60 = await mk59("Patata QA60", 5000, "g");
+const noquis60 = await mk59("Ñoquis QA60", 5000, "g");
+const recAlt60 = await call("createRecipe", { name: "Alt QA60", householdId: hid58, createdBy: me58, ingredients: [{ productId: patata60.id, name: "Patata QA60", quantity: 210, unit: "g", alternatives: [{ name: "Patata QA60", quantity: 210, unit: "g" }, { name: "Ñoquis QA60", quantity: 125, unit: "g" }], selectedAlternative: 0 }] }, tok58);
+st58 = await estado59();
+const ingAlt60 = st58.recipes.find((r) => r.id === recAlt60.id).ingredients[0];
+await call("setPortion", { recipeId: recAlt60.id, recipeIngredientId: ingAlt60.id, memberId: me58, quantity: 300, alternativeIndex: 0 }, tok58);
+await call("setPortion", { recipeId: recAlt60.id, recipeIngredientId: ingAlt60.id, memberId: me58, quantity: 100, alternativeIndex: 1 }, tok58);
+await expectError("M2: setPortion índice inexistente sin alternativas se rechaza", () =>
+  call("setPortion", { recipeId: rec59.id, recipeIngredientId: ing59.id, memberId: me58, quantity: 10, alternativeIndex: 5 }, tok58), "no existe");
+await call("updateRecipe", { id: recAlt60.id, ingredients: [{ id: ingAlt60.id, productId: noquis60.id, name: "Ñoquis QA60", quantity: 125, unit: "g", alternatives: [{ name: "Ñoquis QA60", quantity: 125, unit: "g" }, { name: "Patata QA60", quantity: 210, unit: "g" }], selectedAlternative: 0 }] }, tok58);
+st58 = await estado59();
+const por60 = st58.portions.filter((p) => p.recipeIngredientId === ingAlt60.id);
+eq(por60.find((p) => p.alternativeIndex === 0)?.quantity, 100, "D6: tras reordenar, ñoquis conserva sus 100 g");
+eq(por60.find((p) => p.alternativeIndex === 1)?.quantity, 300, "D6: tras reordenar, patata conserva sus 300 g");
+// Alternativa que desaparece: porción borrada con aviso
+const quita60 = await call("updateRecipe", { id: recAlt60.id, ingredients: [{ id: ingAlt60.id, productId: noquis60.id, name: "Ñoquis QA60", quantity: 125, unit: "g" }] }, tok58);
+check("D6: quitar una opción avisa de la cantidad borrada", (quita60.skipped ?? []).some((x) => x.includes("Patata QA60") && x.includes("300")));
+st58 = await estado59();
+eq(st58.portions.filter((p) => p.recipeIngredientId === ingAlt60.id).length, 1, "D6: solo queda la porción de la comida que sigue");
+// Decisión 3: GIF como foto fija JPEG con aviso; SVG rechazado claro
+const gif60 = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
+const fotoGif60 = await mk59("Foto GIF QA60", 1, "unidades", { photo: { dataBase64: gif60.toString("base64"), mimeType: "image/gif" } });
+check("D3: GIF avisa que se guarda como foto fija en JPEG", typeof fotoGif60.photoWarning === "string" && fotoGif60.photoWarning.includes("GIF"));
+st58 = await estado59();
+const gifUrl60 = st58.products.find((p) => p.id === fotoGif60.id).photoUrl;
+const gifRes60 = await fetch(gifUrl60);
+eq(gifRes60.headers.get("content-type"), "image/jpeg", "D3: el GIF guardado es JPEG");
+await expectError("D3: SVG se rechaza con mensaje claro", () =>
+  mk59("Foto SVG QA60", 1, "unidades", { photo: { dataBase64: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>').toString("base64"), mimeType: "image/svg+xml" } }), "SVG");
+// B2: cambiar solo la marca habiendo dos no avisa de nuevo
+const lecheA60 = await mk59("Leche B2 QA60", 1000, "ml", { brand: "Marca A" });
+await mk59("Leche B2 QA60", 1000, "ml", { brand: "Marca B" });
+const cambioMarca60 = await call("updateProduct", { id: lecheA60.id, brand: "Marca C" }, tok58);
+eq(cambioMarca60.duplicateNameWarning ?? null, null, "B2: cambiar solo la marca no repite el aviso de duplicado");
+// B8: marca de propuestas fuera de ventana presente
+st58 = await estado59();
+check("B8: truncated.proposalsOutsideWindow existe", typeof st58.truncated.proposalsOutsideWindow === "boolean");
 
 
 console.log(`\nResultado: ${passed} OK, ${failed} fallos`);
