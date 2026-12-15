@@ -38,7 +38,10 @@ import { createCtx } from "./ctx";
 import { createAppDb, runMigrations } from "./db";
 import { isEmailConfigured } from "./email";
 import * as schema from "./schema";
-import { backfillMissingThumbnails } from "./thumbnails";
+import {
+  backfillMissingThumbnails,
+  thumbnailEncoderAvailable,
+} from "./thumbnails";
 
 // Versión real del servidor, desde package.json (antes estaba congelada
 // en "1.0.0" y /health mentía). Debe ir al unísono con la app/web.
@@ -216,6 +219,11 @@ console.log(
 );
 console.log(`[home-stuff] URL pública: ${PUBLIC_URL}`);
 console.log(`[home-stuff] acciones: ${ACTION_NAMES.length}`);
+// Decisión 2 (1.0.60): que conste en los registros del despliegue
+// si el generador de miniaturas de fotos viejas/perfil está.
+console.log(
+  `[home-stuff] miniaturas de fotos viejas: ${thumbnailEncoderAvailable() ? "generador disponible (Bun.Image)" : "SIN generador en este runtime: se enseñará la foto grande"}`,
+);
 console.log(`[home-stuff] IA: desactivada en v1`);
 console.log(
   `[home-stuff] email de recuperación: ${isEmailConfigured() ? "Resend configurado" : "SIN CONFIGURAR (el código no llegará por email)"}`,
@@ -265,21 +273,35 @@ function clientIp(
 const GLOBAL_IP_WINDOW_MS = 60_000;
 const GLOBAL_IP_MAX = 600;
 const globalIpBuckets = new Map<string, { count: number; windowStart: number }>();
-function globalIpExceeded(ip: string | null): boolean {
+function ipBucketExceeded(
+  buckets: Map<string, { count: number; windowStart: number }>,
+  ip: string | null,
+  max: number,
+): boolean {
   if (!ip) return false;
   const now = Date.now();
-  const bucket = globalIpBuckets.get(ip);
+  const bucket = buckets.get(ip);
   if (!bucket || now - bucket.windowStart > GLOBAL_IP_WINDOW_MS) {
-    globalIpBuckets.set(ip, { count: 1, windowStart: now });
-    if (globalIpBuckets.size > 10_000) {
-      for (const [k, v] of globalIpBuckets) {
-        if (now - v.windowStart > GLOBAL_IP_WINDOW_MS) globalIpBuckets.delete(k);
+    buckets.set(ip, { count: 1, windowStart: now });
+    if (buckets.size > 10_000) {
+      for (const [k, v] of buckets) {
+        if (now - v.windowStart > GLOBAL_IP_WINDOW_MS) buckets.delete(k);
       }
     }
     return false;
   }
   bucket.count += 1;
-  return bucket.count > GLOBAL_IP_MAX;
+  return bucket.count > max;
+}
+function globalIpExceeded(ip: string | null): boolean {
+  return ipBucketExceeded(globalIpBuckets, ip, GLOBAL_IP_MAX);
+}
+// B6 (1.0.60): /health tiene su propio cubo: el keepalive ya no
+// recibe 429 por el tráfico de acciones y parecer caído, y sigue
+// habiendo un tope contra inundación de la consulta a la base.
+const healthIpBuckets = new Map<string, { count: number; windowStart: number }>();
+function healthIpExceeded(ip: string | null): boolean {
+  return ipBucketExceeded(healthIpBuckets, ip, 300);
 }
 
 // ---------- Dispatch de acciones ----------
@@ -326,7 +348,12 @@ async function handleActions(req: Request, ip: string | null): Promise<Response>
   }
   const def = (Actions as Record<string, unknown>)[actionName];
   if (!def || !isAction(def)) {
-    return json({ error: `Acción desconocida: ${actionName}` }, 404, req);
+    // B6 (1.0.60): el nombre no se refleja en la respuesta ni va
+    // crudo a los logs (podía llevar saltos de línea).
+    console.error(
+      `[actions] acción desconocida: ${actionName.replace(/[^A-Za-z0-9_-]/g, "?").slice(0, 64)}`,
+    );
+    return json({ error: "Acción desconocida." }, 404, req);
   }
   const parsedArgs = args === undefined ? {} : args;
   if (
@@ -457,7 +484,7 @@ const server = Bun.serve({
           headers: { ...securityHeaders(), ...corsHeaders(req) },
         });
       } else if (url.pathname === "/health" && req.method === "GET") {
-        if (globalIpExceeded(clientIp(req, server))) {
+        if (healthIpExceeded(clientIp(req, server))) {
           res = await json({ error: "Demasiadas peticiones desde esta conexión. Espera un minuto." }, 429, req);
         } else {
         let dbOk = false;
@@ -510,7 +537,9 @@ const server = Bun.serve({
             status: 200,
             headers: {
               ...safeBlobHeaders(found.contentType),
-              "Cache-Control": "public, max-age=3600",
+              // B6 (1.0.60): 5 min, no 1 h: una foto borrada deja
+              // de servirse desde caché mucho antes.
+              "Cache-Control": "public, max-age=300",
               ...corsHeaders(req),
             },
           });
@@ -548,20 +577,31 @@ const server = Bun.serve({
 
 console.log(`[home-stuff] escuchando en http://${server.hostname}:${server.port}`);
 
-// Decisión 4 (1.0.59): miniaturas de fotos viejas en segundo plano,
-// en tandas pequeñas y sin bloquear peticiones. Si el runtime no
-// trae codificador de imágenes, no hace nada. Se puede apagar con
-// THUMBNAIL_BACKFILL=0.
+// Decisión 4 (1.0.59) + M7 (1.0.60): miniaturas de fotos viejas
+// y de perfil en segundo plano, en tandas pequeñas y sin bloquear
+// peticiones. Mientras quede trabajo, pasada cada minuto; cuando
+// no queda nada pendiente de reintento, se espacia a una hora (no
+// escanear la base gratuita cada minuto para siempre). Si el
+// runtime no trae codificador, avisa una vez en el log. Se puede
+// apagar con THUMBNAIL_BACKFILL=0.
 if (process.env.THUMBNAIL_BACKFILL !== "0") {
   let backfilling = false;
   const runBackfill = async () => {
     if (backfilling) return;
     backfilling = true;
+    let nextMs = 60_000;
     try {
-      const made = await backfillMissingThumbnails(db, blobs, 12);
-      if (made > 0) {
-        console.log(`[fotos] miniaturas de fotos viejas generadas: ${made}`);
+      const { generated, pending } = await backfillMissingThumbnails(
+        db,
+        blobs,
+        12,
+      );
+      if (generated > 0) {
+        console.log(
+          `[fotos] miniaturas de fotos viejas generadas: ${generated}`,
+        );
       }
+      if (pending === 0 && generated === 0) nextMs = 3600_000;
     } catch (err) {
       console.error(
         "[fotos] miniaturas en segundo plano fallaron (sigue):",
@@ -569,8 +609,8 @@ if (process.env.THUMBNAIL_BACKFILL !== "0") {
       );
     } finally {
       backfilling = false;
+      setTimeout(() => void runBackfill(), nextMs);
     }
   };
   setTimeout(() => void runBackfill(), 3000);
-  setInterval(() => void runBackfill(), 60_000);
 }

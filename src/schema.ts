@@ -51,7 +51,9 @@ const tsNotNull = (name: string) =>
     .notNull()
     .$defaultFn(() => new Date());
 
-export const accounts = pgTable("accounts", {
+export const accounts = pgTable(
+  "accounts",
+  {
   id: serial("id").primaryKey(),
   name: text("name").notNull(),
   email: text("email").notNull().unique(),
@@ -97,7 +99,15 @@ export const accounts = pgTable("accounts", {
   resetAttempts: integer("reset_attempts").notNull().default(0),
   resetExpiresAt: ts("reset_expires_at"),
   createdAt: tsNotNull("created_at"),
-});
+  },
+  (t) => [
+    // 1.0.60 (M7): buscar fotos de perfil sin miniatura sin
+    // escanear la tabla entera en cada pasada.
+    index("accounts_thumbnail_missing_idx")
+      .on(t.photoBlobKey)
+      .where(sql`${t.photoBlobKey} IS NOT NULL AND ${t.thumbnailBlobKey} IS NULL`),
+  ],
+);
 
 // Sesiones reales de servidor: solo se guarda el hash SHA-256 del token.
 export const sessions = pgTable(
@@ -267,9 +277,9 @@ export const products = pgTable(
     // JSON: {positives[], improvements[], additives[], processingLevel, summary}
     aiAnalysis: text("ai_analysis"),
     photoBlobKey: text("photo_blob_key"),
-    // Miniatura ligera de la foto principal (1.0.58, decisión 13):
-    // la genera el cliente al subir; NULL en fotos viejas (el
-    // cliente cae a la foto grande en las listas).
+    // Miniatura ligera de la foto principal: la genera el cliente
+    // al subir y el servidor para las fotos viejas (decisión 4,
+    // 1.0.59); NULL solo mientras no se ha podido generar.
     thumbnailBlobKey: text("thumbnail_blob_key"),
     nutritionPhotoBlobKey: text("nutrition_photo_blob_key"),
     ingredientsPhotoBlobKey: text("ingredients_photo_blob_key"),
@@ -279,6 +289,9 @@ export const products = pgTable(
   },
   (t) => [
     index("products_household_idx").on(t.householdId),
+    index("products_thumbnail_missing_idx")
+      .on(t.photoBlobKey)
+      .where(sql`${t.photoBlobKey} IS NOT NULL AND ${t.thumbnailBlobKey} IS NULL`),
     check("products_current_quantity_nonnegative", sql`${t.currentQuantity} >= 0`),
     check("products_package_quantity_positive", sql`${t.packageQuantity} > 0`),
     check(
@@ -325,9 +338,8 @@ export const accountProducts = pgTable(
     manufacturerInstructions: text("manufacturer_instructions"),
     aiAnalysis: text("ai_analysis"),
     photoBlobKey: text("photo_blob_key"),
-    // Miniatura ligera de la foto principal (1.0.58, decisión 13):
-    // la genera el cliente al subir; NULL en fotos viejas (el
-    // cliente cae a la foto grande en las listas).
+    // Miniatura ligera de la foto principal: cliente al subir y
+    // servidor para las viejas (decisión 4, 1.0.59).
     thumbnailBlobKey: text("thumbnail_blob_key"),
     nutritionPhotoBlobKey: text("nutrition_photo_blob_key"),
     ingredientsPhotoBlobKey: text("ingredients_photo_blob_key"),
@@ -340,6 +352,14 @@ export const accountProducts = pgTable(
     uniqueIndex("account_products_account_source_unique").on(
       t.accountId,
       t.sourceProductId,
+    ),
+    index("account_products_thumbnail_missing_idx")
+      .on(t.photoBlobKey)
+      .where(sql`${t.photoBlobKey} IS NOT NULL AND ${t.thumbnailBlobKey} IS NULL`),
+    // B5 (1.0.60): el CHECK de la 0019 también en el esquema.
+    check(
+      "account_products_package_quantity_positive",
+      sql`${t.packageQuantity} > 0`,
     ),
   ],
 );
@@ -462,7 +482,12 @@ export const recipes = pgTable(
     createdBy: integer("created_by").references(() => members.id),
     createdAt: tsNotNull("created_at"),
   },
-  (t) => [index("recipes_household_idx").on(t.householdId)],
+  (t) => [
+    index("recipes_household_idx").on(t.householdId),
+    index("recipes_thumbnail_missing_idx")
+      .on(t.photoBlobKey)
+      .where(sql`${t.photoBlobKey} IS NOT NULL AND ${t.thumbnailBlobKey} IS NULL`),
+  ],
 );
 
 export const recipeIngredients = pgTable(
@@ -606,6 +631,9 @@ export const mealPlans = pgTable(
   (t) => [
     index("meal_plans_household_idx").on(t.householdId),
     index("meal_plans_repeat_group_idx").on(t.repeatGroupId),
+    index("meal_plans_thumbnail_missing_idx")
+      .on(t.photoBlobKey)
+      .where(sql`${t.photoBlobKey} IS NOT NULL AND ${t.thumbnailBlobKey} IS NULL`),
     // Una misma receta no se puede planificar dos veces el mismo día
     // en la misma franja (v1.0.33): el índice único lo impide aunque
     // dos peticiones lleguen a la vez; `recipe_id` NULL (plato libre)
@@ -675,7 +703,14 @@ export const mealProposals = pgTable(
     lastResolveAttemptAt: ts("last_resolve_attempt_at"),
     createdAt: tsNotNull("created_at"),
   },
-  (t) => [index("meal_proposals_household_idx").on(t.householdId)],
+  (t) => [
+    index("meal_proposals_household_idx").on(t.householdId),
+    // B5 (1.0.60): el CHECK de la 0019 también en el esquema.
+    check(
+      "meal_proposals_resolve_failures_nonnegative",
+      sql`${t.resolveFailures} >= 0`,
+    ),
+  ],
 );
 
 export const proposalVotes = pgTable(
@@ -699,6 +734,9 @@ export const proposalVotes = pgTable(
       t.proposalId,
       t.memberId,
     ),
+    // B8 (1.0.60): un voto solo puede ser sí o no; un valor
+    // heredado distinto ya no cuenta como sí en el código.
+    check("proposal_votes_vote_yes_no", sql`${t.vote} IN ('yes', 'no')`),
   ],
 );
 
@@ -825,4 +863,22 @@ export const accountProductSources = pgTable(
     ),
     index("account_product_sources_catalog_idx").on(t.accountProductId),
   ],
+);
+
+// 1.0.60 (M7, decisión 2): intentos de generar la miniatura de una
+// foto vieja. Antes vivían solo en memoria: una tanda de fotos
+// imposibles (ya pequeñas, corruptas, cuenta en su límite) ocupaba
+// siempre los huecos y las de detrás no se generaban nunca, y al
+// reiniciar se reintentaba todo. Ahora consta en base cuándo toca
+// reintentar cada clave y por qué no se pudo; lo permanente (foto
+// ya pequeña o con dimensiones enormes) no se reintenta en meses.
+export const thumbnailAttempts = pgTable(
+  "thumbnail_attempts",
+  {
+    photoBlobKey: text("photo_blob_key").primaryKey(),
+    outcome: text("outcome").notNull(),
+    nextAttemptAt: ts("next_attempt_at").notNull(),
+    updatedAt: tsNotNull("updated_at"),
+  },
+  (t) => [index("thumbnail_attempts_next_idx").on(t.nextAttemptAt)],
 );
