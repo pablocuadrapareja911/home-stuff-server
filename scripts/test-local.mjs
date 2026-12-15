@@ -108,7 +108,9 @@ eq(health.ok, true, "health.ok");
 eq(health.db, "postgres", "health.db = postgres");
 eq(health.storage, "disk", "health.storage = disk (sin credenciales Supabase)");
 eq(health.actions, 60, "health.actions = 60 (1.0.58: fuera IA, entra setMealAlternative)");
-eq(health.version, "1.0.47", "health.version = 1.0.47 (desde package.json)");
+eq(health.version, "1.0.48", "health.version = 1.0.48 (desde package.json)");
+check("health.codeFingerprint: 12 hex", /^[0-9a-f]{12}$/.test(health.codeFingerprint ?? ""), `(obtenido ${health.codeFingerprint})`);
+check("health.imageEncoder conocido", ["bun", "sharp"].includes(health.imageEncoder), `(obtenido ${health.imageEncoder})`);
 const healthRes = await fetch(`${BASE}/health`);
 check("cabecera Strict-Transport-Security", (healthRes.headers.get("strict-transport-security") ?? "").startsWith("max-age=31536000"));
 eq(healthRes.headers.get("x-content-type-options"), "nosniff", "cabecera X-Content-Type-Options: nosniff");
@@ -2665,6 +2667,110 @@ eq(cambioMarca60.duplicateNameWarning ?? null, null, "B2: cambiar solo la marca 
 // B8: marca de propuestas fuera de ventana presente
 st58 = await estado59();
 check("B8: truncated.proposalsOutsideWindow existe", typeof st58.truncated.proposalsOutsideWindow === "boolean");
+
+
+
+// ---------- 1.0.61: decisiones y medios del servidor ----------
+console.log("== 1.0.61 servidor ==");
+// Decisión 1: números equivalentes en el nombre = mismo producto
+await mk59("Leche QA61 1.000", 1000, "ml", { brand: "Marca QA61" });
+await expectError("D1: «Leche 1.000» y «Leche 1000» misma marca duplican", () =>
+  mk59("Leche QA61 1000", 1000, "ml", { brand: "Marca QA61" }), "ya está registrado");
+await mk59("Leche QA61 3,50", 1000, "ml", { brand: "Marca QA61" });
+await expectError("D1: «3,50» y «3,5» duplican", () =>
+  mk59("Leche QA61 3,5", 1000, "ml", { brand: "Marca QA61" }), "ya está registrado");
+await mk59("Leche QA61 .5%", 1000, "ml", { brand: "Marca QA61" });
+const leche5pct61 = await mk59("Leche QA61 5%", 1000, "ml", { brand: "Marca QA61" });
+check("D1: «.5%» no se junta con «5%»", leche5pct61.id > 0);
+await expectError("D1: «.5%» y «0,5%» duplican", () =>
+  mk59("Leche QA61 0,5%", 1000, "ml", { brand: "Marca QA61" }), "ya está registrado");
+await mk59("!!!", 1, "unidades", { brand: "Marca QA61" });
+await expectError("D1: puntuación idéntica duplica", () =>
+  mk59("!!!", 1, "unidades", { brand: "Marca QA61" }), "ya está registrado");
+const otraPunt61 = await mk59("???", 1, "unidades", { brand: "Marca QA61" });
+check("D1: puntuación distinta no se junta", otraPunt61.id > 0);
+// Avena vinculada por nombre exacto (caso real)
+const avena61 = await mk59("Avena de sabor QA61", 1000, "g");
+const filaAvena61 = await call("addShoppingItem", { freeName: "avena de sabor qa61", quantity: 420, unit: "g", requestedBy: me58, householdId: hid58 }, tok58);
+st58 = await estado59();
+eq(st58.shoppingItems.find((i) => i.id === filaAvena61.id).productId, avena61.id, "avena: la fila libre se vincula sola, sin pendiente");
+// Salsa yogur separada del yogur griego light, también al renombrar
+const yogur61 = await mk59("Yogur griego light QA61", 500, "g");
+const salsa61 = await mk59("Salsa yogur QA61", 500, "g");
+check("salsa yogur y yogur griego light coexisten", yogur61.id !== salsa61.id);
+const recSalsa61 = await call("createRecipe", { name: "Salsa QA61", householdId: hid58, createdBy: me58, ingredients: [{ productId: salsa61.id, name: "Salsa yogur QA61", quantity: 50, unit: "g" }] }, tok58);
+st58 = await estado59();
+const ingSalsa61 = st58.recipes.find((r) => r.id === recSalsa61.id).ingredients[0];
+await expectError("salsa yogur: renombrar el ingrediente a yogur griego light sin confirmar se rechaza", () =>
+  call("updateRecipe", { id: recSalsa61.id, ingredients: [{ id: ingSalsa61.id, productId: salsa61.id, name: "Yogur griego light QA61", quantity: 50, unit: "g" }] }, tok58), "otro producto");
+st58 = await estado59();
+eq(st58.recipes.find((r) => r.id === recSalsa61.id).ingredients[0].productId, salsa61.id, "salsa yogur: el vínculo sigue en la salsa");
+// Decisión 3: reorden puro, el vínculo y la elegida siguen a su opción
+const patata61 = await mk59("Patata QA61", 5000, "g");
+const noquis61 = await mk59("Ñoquis QA61", 5000, "g");
+const recAlt61 = await call("createRecipe", { name: "Alt QA61", householdId: hid58, createdBy: me58, ingredients: [{ productId: patata61.id, name: "Patata QA61", quantity: 210, unit: "g", alternatives: [{ name: "Patata QA61", quantity: 210, unit: "g" }, { name: "Ñoquis QA61", quantity: 125, unit: "g" }], selectedAlternative: 0 }] }, tok58);
+st58 = await estado59();
+const ingAlt61 = st58.recipes.find((r) => r.id === recAlt61.id).ingredients[0];
+await call("setPortion", { recipeId: recAlt61.id, recipeIngredientId: ingAlt61.id, memberId: me58, quantity: 300, alternativeIndex: 0 }, tok58);
+await call("setPortion", { recipeId: recAlt61.id, recipeIngredientId: ingAlt61.id, memberId: me58, quantity: 100, alternativeIndex: 1 }, tok58);
+// El cliente reordena y manda el índice viejo (0), que ahora es ñoquis.
+await call("updateRecipe", { id: recAlt61.id, ingredients: [{ id: ingAlt61.id, productId: patata61.id, name: "Patata QA61", quantity: 210, unit: "g", alternatives: [{ name: "Ñoquis QA61", quantity: 125, unit: "g" }, { name: "Patata QA61", quantity: 210, unit: "g" }], selectedAlternative: 0 }] }, tok58);
+st58 = await estado59();
+const ingAlt61b = st58.recipes.find((r) => r.id === recAlt61.id).ingredients[0];
+eq(ingAlt61b.selectedAlternative, 1, "D3: la elegida sigue siendo patata tras reordenar");
+eq(ingAlt61b.productId, patata61.id, "D3: el vínculo sigue a su opción (patata)");
+const por61 = st58.portions.filter((p) => p.recipeIngredientId === ingAlt61.id);
+eq(por61.find((p) => p.alternativeIndex === 1)?.quantity, 300, "D3: patata conserva sus 300 g");
+eq(por61.find((p) => p.alternativeIndex === 0)?.quantity, 100, "D3: ñoquis conserva sus 100 g");
+await expectError("D3: dos opciones con el mismo nombre normalizado se rechazan", () =>
+  call("createRecipe", { name: "Dup QA61", householdId: hid58, createdBy: me58, ingredients: [{ name: "Patata QA61 1.000", quantity: 1, unit: "g", alternatives: [{ name: "Patata QA61 1.000", quantity: 1, unit: "g" }, { name: "Patata QA61 1000", quantity: 1, unit: "g" }], selectedAlternative: 0 }] }, tok58));
+// Decisión 2: borrar un ingrediente avisa de las cantidades de otros
+const inv61 = await call("createMember", { name: "Invitado QA61", householdId: hid58 }, tok58);
+const arroz61 = await mk59("Arroz QA61", 5000, "g");
+const recBorra61 = await call("createRecipe", { name: "Borra QA61", householdId: hid58, createdBy: me58, ingredients: [{ productId: arroz61.id, name: "Arroz QA61", quantity: 100, unit: "g" }] }, tok58);
+st58 = await estado59();
+const ingBorra61 = st58.recipes.find((r) => r.id === recBorra61.id).ingredients[0];
+await call("setPortion", { recipeId: recBorra61.id, recipeIngredientId: ingBorra61.id, memberId: inv61.id, quantity: 123, alternativeIndex: 0 }, tok58);
+const borra61 = await call("updateRecipe", { id: recBorra61.id, ingredients: [] }, tok58);
+check("D2: borrar ingrediente avisa de la cantidad de otro (123)", (borra61.skipped ?? []).some((x) => x.includes("123") && x.includes("Arroz QA61")), JSON.stringify(borra61.skipped));
+st58 = await estado59();
+eq(st58.portions.filter((p) => p.recipeIngredientId === ingBorra61.id).length, 0, "D2: la cantidad se borró solo con aviso");
+// Comida ya descontada: su alternativa sigue a su comida al reordenar
+const recDesc61 = await call("createRecipe", { name: "Desc QA61", householdId: hid58, createdBy: me58, ingredients: [{ productId: patata61.id, name: "Patata QA61", quantity: 210, unit: "g", alternatives: [{ name: "Patata QA61", quantity: 210, unit: "g" }, { name: "Ñoquis QA61", quantity: 125, unit: "g" }], selectedAlternative: 0 }] }, tok58);
+st58 = await estado59();
+const ingDesc61 = st58.recipes.find((r) => r.id === recDesc61.id).ingredients[0];
+const planDesc61 = await call("planMeal", { date: yesterday56, mealSlot: "merienda", recipeId: recDesc61.id, dishName: "Desc QA61", participantIds: [me58], createdBy: me58, householdId: hid58, alternativeOverrides: { [ingDesc61.id]: 1 } }, tok58);
+st58 = await estado59();
+const noquisTras61 = st58.products.find((p) => p.id === noquis61.id).currentQuantity;
+const patataTras61 = st58.products.find((p) => p.id === patata61.id).currentQuantity;
+eq(noquisTras61, 4875, "desc: la comida descontó ñoquis (125)");
+await call("updateRecipe", { id: recDesc61.id, ingredients: [{ id: ingDesc61.id, productId: patata61.id, name: "Patata QA61", quantity: 210, unit: "g", alternatives: [{ name: "Ñoquis QA61", quantity: 125, unit: "g" }, { name: "Patata QA61", quantity: 210, unit: "g" }], selectedAlternative: 0 }] }, tok58);
+st58 = await estado59();
+eq(st58.products.find((p) => p.id === noquis61.id).currentQuantity, noquisTras61, "desc: reordenar no vuelve a descontar");
+await call("setMealParticipant", { mealPlanId: planDesc61.id, memberId: inv61.id, joined: true }, tok58);
+st58 = await estado59();
+eq(st58.products.find((p) => p.id === noquis61.id).currentQuantity, noquisTras61 - 125, "desc: el comensal nuevo descuenta ñoquis, la opción de esa comida");
+eq(st58.products.find((p) => p.id === patata61.id).currentQuantity, patataTras61, "desc: la patata no se tocó");
+// Sin doble descuento al recargar
+await estado59(); await estado59();
+st58 = await estado59();
+eq(st58.products.find((p) => p.id === noquis61.id).currentQuantity, noquisTras61 - 125, "sin doble descuento al recargar el estado");
+// Cero personal trasladado avisa
+const recCero61 = await call("createRecipe", { name: "Cero QA61", householdId: hid58, createdBy: me58, ingredients: [{ name: "Patata QA61", quantity: 210, unit: "g", alternatives: [{ name: "Patata QA61", quantity: 210, unit: "g" }, { name: "Ñoquis QA61", quantity: 125, unit: "g" }], selectedAlternative: 0 }] }, tok58);
+st58 = await estado59();
+const ingCero61 = st58.recipes.find((r) => r.id === recCero61.id).ingredients[0];
+await call("setPortion", { recipeId: recCero61.id, recipeIngredientId: ingCero61.id, memberId: me58, quantity: 0, alternativeIndex: 1 }, tok58);
+const cero61 = await call("updateRecipe", { id: recCero61.id, ingredients: [{ id: ingCero61.id, name: "Patata QA61", quantity: 210, unit: "g" }] }, tok58);
+check("cero trasladado avisa en skipped", (cero61.skipped ?? []).some((x) => x.includes("0")), JSON.stringify(cero61.skipped));
+// GIF fijo: aviso sin hablar de movimiento perdido
+const gif61 = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
+const fotoGif61 = await mk59("Foto GIF QA61", 1, "unidades", { photo: { dataBase64: gif61.toString("base64"), mimeType: "image/gif" } });
+check("GIF fijo avisa sin decir que se perdió movimiento", typeof fotoGif61.photoWarning === "string" && fotoGif61.photoWarning.includes("GIF") && !fotoGif61.photoWarning.includes("movimiento"), fotoGif61.photoWarning);
+// Foto normal con dimensiones enormes en cabecera se rechaza
+const pngGrande61 = Buffer.from(PNG_1X1, "base64");
+pngGrande61.writeUInt32BE(9000, 16); pngGrande61.writeUInt32BE(9000, 20);
+await expectError("PNG 9000x9000 se rechaza por dimensiones", () =>
+  mk59("Foto enorme QA61", 1, "unidades", { photo: { dataBase64: pngGrande61.toString("base64"), mimeType: "image/png" } }));
 
 
 console.log(`\nResultado: ${passed} OK, ${failed} fallos`);
