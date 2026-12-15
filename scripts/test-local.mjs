@@ -101,8 +101,8 @@ const health = await fetch(`${BASE}/health`).then((r) => r.json());
 eq(health.ok, true, "health.ok");
 eq(health.db, "postgres", "health.db = postgres");
 eq(health.storage, "disk", "health.storage = disk (sin credenciales Supabase)");
-eq(health.actions, 61, "health.actions = 61 (deleteCatalogProduct, v1.0.57)");
-eq(health.version, "1.0.44", "health.version = 1.0.44 (desde package.json)");
+eq(health.actions, 60, "health.actions = 60 (1.0.58: fuera IA, entra setMealAlternative)");
+eq(health.version, "1.0.45", "health.version = 1.0.45 (desde package.json)");
 const healthRes = await fetch(`${BASE}/health`);
 check("cabecera Strict-Transport-Security", (healthRes.headers.get("strict-transport-security") ?? "").startsWith("max-age=31536000"));
 eq(healthRes.headers.get("x-content-type-options"), "nosniff", "cabecera X-Content-Type-Options: nosniff");
@@ -1157,7 +1157,7 @@ const recetaSuegra = await call(
     name: "Receta Suegra",
     householdId: suegraId,
     createdBy: pabloSuegraMember.id,
-    ingredients: [{ productId: aceiteSuegra.id, name: "Aceite", quantity: 10, unit: "ml" }],
+    ingredients: [{ productId: aceiteSuegra.id, name: "Aceite", quantity: 10, unit: "ml", confirmDifferentName: true }],
   },
   pabloToken2,
 );
@@ -1188,7 +1188,7 @@ await expectError(
         name: "Receta robada",
         householdId: miHogarId,
         createdBy: member.id,
-        ingredients: [{ productId: aceiteSuegra.id, name: "Aceite", quantity: 10, unit: "ml" }],
+        ingredients: [{ productId: aceiteSuegra.id, name: "Aceite", quantity: 10, unit: "ml", confirmDifferentName: true }],
       },
       pabloToken2,
     ),
@@ -1272,7 +1272,7 @@ const recipeDup = await call(
     createdBy: member.id,
     ingredients: [
       { productId: pasta.id, name: "Pasta", quantity: 100, unit: "g" },
-      { productId: pasta.id, name: "Pasta extra", quantity: 50, unit: "g" },
+      { productId: pasta.id, name: "Pasta extra", quantity: 50, unit: "g", confirmDifferentName: true },
     ],
   },
   pabloToken2,
@@ -1716,7 +1716,7 @@ const recetaKg = await call(
     name: "Arroz con kg",
     householdId: miHogarId,
     createdBy: member.id,
-    ingredients: [{ productId: arrozTest.id, name: "Arroz", quantity: 0.2, unit: "kg" }],
+    ingredients: [{ productId: arrozTest.id, name: "Arroz", quantity: 0.2, unit: "kg", confirmDifferentName: true }],
   },
   pabloToken2,
 );
@@ -2232,16 +2232,15 @@ await call("updateRecipe", { id: rA4.id, ingredients: [{ id: ingA4.id, productId
 const quitA4 = await call("setMealParticipant", { mealPlanId: planA4.id, memberId: inv57.id, joined: false }, tok57);
 eq(quitA4.returned[0]?.quantity, 500, "N-A4: quitar comensal devuelve su parte guardada (500), no la receta de hoy");
 eq(await stock57(pA4.id), 4500, "N-A4: stock correcto");
-// Sin comensales cuenta quien planificó
+// Decisión 3 (1.0.58): sin comensales no cuenta a nadie solo
 const pA4b = await mkP57("Arroz A4b", 5000);
 const rA4b = await mkR57("RA4b", pA4b.id, "Arroz A4b", 500);
 const planA4b = await call("planMeal", { date: yesterday56, mealSlot: "cena", recipeId: rA4b.id, dishName: "RA4b", participantIds: [], createdBy: me57, householdId: hid57 }, tok57);
-eq(await stock57(pA4b.id), 4500, "decisión 12: sin comensales el automático cuenta a quien planificó");
+eq(await stock57(pA4b.id), 5000, "decisión 3: sin comensales el automático no descuenta a nadie");
 await call("setMealParticipant", { mealPlanId: planA4b.id, memberId: inv57.id, joined: true }, tok57);
-eq(await stock57(pA4b.id), 4500, "decisión 12: primer comensal sustituye al implícito, sin doble");
+eq(await stock57(pA4b.id), 4500, "decisión 3: al apuntar al primer comensal descuenta su parte");
 const planHoy57 = await call("planMeal", { date: madridDay(0), mealSlot: "cena", recipeId: rA4b.id, dishName: "RA4b", participantIds: [], createdBy: me57, householdId: hid57 }, tok57);
-const prep57 = await call("markMealPrepared", { mealPlanId: planHoy57.id, memberId: me57, deductions: [] }, tok57);
-eq(prep57.deducted[0]?.quantity, 500, "decisión 12: preparar sin comensales descuenta a quien planificó");
+await expectError("decisión 3: preparar sin comensales pide apuntar a alguien", () => call("markMealPrepared", { mealPlanId: planHoy57.id, memberId: me57, deductions: [] }, tok57), "no tiene comensales");
 // Compra: nombre distinto, currentQuantity encima, skipped
 const fila57 = await call("addShoppingItem", { freeName: "Leche QA57", quantity: 1, unit: "l", requestedBy: me57, householdId: hid57 }, tok57);
 const aove57 = await mkP57("AOVE QA57", 500, "ml");
@@ -2321,6 +2320,205 @@ eq(porcion57?.quantity, 300, "M-04: cambiar a ñoquis no borra la porción de pa
 await call("setPortion", { recipeId: rAlt57.id, recipeIngredientId: ingAlt57.id, memberId: me57, quantity: 120, alternativeIndex: 1 }, tok57);
 st57 = await call("getState", { householdId: hid57 }, tok57);
 eq(st57.portions.filter((p) => p.recipeIngredientId === ingAlt57.id).length, 2, "M-04: una porción por alternativa");
+
+
+// ---------- 1.0.58 (code review 1.0.57) ----------
+console.log("== 1.0.58 ==");
+const reg58 = await call("registerAccount", { name: "QA58", email: `qa58-${stamp}@test.local`, password: "clave-larga-58-segura" });
+const tok58 = reg58.sessionToken;
+const house58 = await call("createHousehold", { name: "Casa QA58", memberName: "QA58" }, tok58);
+const hid58 = house58.id;
+let st58 = await call("getState", { householdId: hid58 }, tok58);
+const me58 = st58.myMemberId;
+const mkP58 = (name, qty, unit = "g") => call("createProduct", { name, category: "Despensa", section: "food", packageQuantity: qty, currentQuantity: qty, unit, householdId: hid58, memberId: me58 }, tok58);
+const stock58 = async (id) => (await call("getState", { householdId: hid58 }, tok58)).products.find((p) => p.id === id)?.currentQuantity;
+// Alto 2: vínculo por contención sin confirmar se rechaza; confirmado descuenta lo confirmado
+const yogur58 = await mkP58("Yogur", 500, "ml");
+await expectError("alto 2: salsa yogur vinculada a yogur sin confirmar se rechaza", () => call("createRecipe", { name: "Salsa QA58", householdId: hid58, createdBy: me58, ingredients: [{ productId: yogur58.id, name: "Salsa yogur", quantity: 50, unit: "ml" }] }, tok58), "otro producto");
+eq(await stock58(yogur58.id), 500, "alto 2: el yogur no se tocó");
+const salsa58 = await call("createRecipe", { name: "Salsa QA58", householdId: hid58, createdBy: me58, ingredients: [{ productId: yogur58.id, name: "Salsa yogur", quantity: 50, unit: "ml", confirmDifferentName: true }] }, tok58);
+st58 = await call("getState", { householdId: hid58 }, tok58);
+eq(st58.recipes.find((r) => r.id === salsa58.id).ingredients[0].linkConfirmed, true, "alto 2: la confirmación queda guardada");
+await call("planMeal", { date: yesterday56, mealSlot: "almuerzo", recipeId: salsa58.id, dishName: "Salsa QA58", participantIds: [me58], createdBy: me58, householdId: hid58 }, tok58);
+eq(await stock58(yogur58.id), 450, "alto 2: vínculo confirmado a propósito sí descuenta");
+// Alto 4 / decisión 1: compra parcial deja el resto
+const fila58 = await call("addShoppingItem", { freeName: "Leche QA58", quantity: 1000, unit: "ml", requestedBy: me58, householdId: hid58 }, tok58);
+const leche58 = await call("createProduct", { name: "Leche QA58", category: "Despensa", section: "food", packageQuantity: 1000, currentQuantity: 0, unit: "ml", householdId: hid58, memberId: me58 }, tok58);
+const compra58 = await call("markPurchased", { shoppingItemId: fila58.id, quantity: 500, quantityUnit: "ml", boughtBy: me58, linkProductId: leche58.id }, tok58);
+eq(compra58.remaining[0]?.quantity, 500, "decisión 1: la respuesta dice el resto (500)");
+st58 = await call("getState", { householdId: hid58 }, tok58);
+check("decisión 1: el resto sigue en la lista", st58.shoppingItems.some((i) => i.quantity === 500 && i.unit === "ml"));
+eq(await stock58(leche58.id), 500, "decisión 1: lo comprado sumó");
+// Avena real: 1000 + 420 = 1420 vinculada por nombre exacto
+const avena58 = await mkP58("Avena de sabor QA58", 1000);
+const filaAvena58 = await call("addShoppingItem", { productId: avena58.id, quantity: 420, unit: "g", requestedBy: me58, householdId: hid58 }, tok58);
+await call("markPurchased", { shoppingItemId: filaAvena58.id, quantity: 420, quantityUnit: "g", boughtBy: me58 }, tok58);
+eq(await stock58(avena58.id), 1420, "avena: 1000 + 420 = 1420");
+// Decisión 2: quitar y re-apuntar tras editar la receta es neutro
+const arroz58 = await mkP58("Arroz QA58", 5000);
+const r58 = await call("createRecipe", { name: "Arroz QA58", householdId: hid58, createdBy: me58, ingredients: [{ productId: arroz58.id, name: "Arroz QA58", quantity: 500, unit: "g" }] }, tok58);
+const inv58 = await call("createMember", { name: "Invitado QA58", householdId: hid58 }, tok58);
+const plan58 = await call("planMeal", { date: yesterday56, mealSlot: "cena", recipeId: r58.id, dishName: "Arroz QA58", participantIds: [me58, inv58.id], createdBy: me58, householdId: hid58 }, tok58);
+eq(await stock58(arroz58.id), 4000, "decisión 2: 2 comensales descuentan 1000");
+st58 = await call("getState", { householdId: hid58 }, tok58);
+const ing58 = st58.recipes.find((r) => r.id === r58.id).ingredients[0];
+await call("updateRecipe", { id: r58.id, ingredients: [{ id: ing58.id, productId: arroz58.id, name: "Arroz QA58", quantity: 800, unit: "g" }] }, tok58);
+await call("setMealParticipant", { mealPlanId: plan58.id, memberId: inv58.id, joined: false }, tok58);
+eq(await stock58(arroz58.id), 4500, "decisión 2: quitar devuelve lo guardado (500)");
+await call("setMealParticipant", { mealPlanId: plan58.id, memberId: inv58.id, joined: true }, tok58);
+eq(await stock58(arroz58.id), 4000, "decisión 2: re-apuntar descuenta lo devuelto, no la receta de hoy (800)");
+// Decisión 5: alternativa solo para esa comida
+const patata58 = await mkP58("Patata QA58", 2000);
+const noquis58 = await mkP58("Ñoquis QA58", 2000);
+const rAlt58 = await call("createRecipe", { name: "Patata o ñoquis QA58", householdId: hid58, createdBy: me58, ingredients: [{ name: "Patata QA58", quantity: 200, unit: "g", alternatives: [{ name: "Patata QA58", quantity: 200, unit: "g" }, { name: "Ñoquis QA58", quantity: 150, unit: "g" }], selectedAlternative: 0 }] }, tok58);
+st58 = await call("getState", { householdId: hid58 }, tok58);
+const ingAlt58 = st58.recipes.find((r) => r.id === rAlt58.id).ingredients[0];
+const planAlt58 = await call("planMeal", { date: yesterday56, mealSlot: "almuerzo", recipeId: rAlt58.id, dishName: "Patata o ñoquis QA58", participantIds: [me58], createdBy: me58, householdId: hid58, alternativeOverrides: { [ingAlt58.id]: 1 } }, tok58);
+eq(await stock58(noquis58.id), 1850, "decisión 5: esa comida descuenta ñoquis (150)");
+eq(await stock58(patata58.id), 2000, "decisión 5: la patata no se tocó");
+st58 = await call("getState", { householdId: hid58 }, tok58);
+eq(st58.recipes.find((r) => r.id === rAlt58.id).ingredients[0].selectedAlternative, 0, "decisión 5: la receta sigue en patata");
+await expectError("decisión 5: comida ya descontada no cambia de alternativa", () => call("setMealAlternative", { mealPlanId: planAlt58.id, recipeIngredientId: ingAlt58.id, alternativeIndex: 0 }, tok58), "ya se descontó");
+const planAlt58b = await call("planMeal", { date: tomorrow56, mealSlot: "almuerzo", recipeId: rAlt58.id, dishName: "Patata o ñoquis QA58", participantIds: [me58], createdBy: me58, householdId: hid58 }, tok58);
+const alt58 = await call("setMealAlternative", { mealPlanId: planAlt58b.id, recipeIngredientId: ingAlt58.id, alternativeIndex: 1 }, tok58);
+eq(alt58.alternativeOverrides[String(ingAlt58.id)], 1, "setMealAlternative guarda la elección de esa comida");
+// Decisión 10: día descontado fuera del patrón se queda
+const serie58 = await call("planMeal", { date: yesterday56, mealSlot: "desayuno", recipeId: r58.id, dishName: "Serie QA58", participantIds: [me58], createdBy: me58, householdId: hid58, repeat: { kind: "daily", until: tomorrow56 } }, tok58);
+st58 = await call("getState", { householdId: hid58 }, tok58);
+const serieRow58 = st58.mealPlans.find((m) => m.dishName === "Serie QA58" && m.date === yesterday56);
+const updSerie58 = await call("updateMealPlan", { mealPlanId: serieRow58.id, scope: "series", mealSlot: "desayuno", repeatDays: [new Date(`${tomorrow56}T12:00:00Z`).getUTCDay()], repeatUntil: tomorrow56 }, tok58);
+check("decisión 10: keptDeductedDates avisa del día que se queda", updSerie58.keptDeductedDates.includes(yesterday56));
+st58 = await call("getState", { householdId: hid58 }, tok58);
+check("decisión 10: el día descontado sigue en el calendario", st58.mealPlans.some((m) => m.dishName === "Serie QA58" && m.date === yesterday56));
+// Decisión 3: comentario conservado y voto de quien salió no cuenta
+const prop58 = await call("proposeMeal", { proposedBy: me58, dishName: "Propuesta QA58", date: tomorrow56, mealSlot: "cena" }, tok58);
+const reg58b = await call("registerAccount", { name: "Sale QA58", email: `sale58-${stamp}@test.local`, password: "clave-larga-58-segura" });
+st58 = await call("getState", { householdId: hid58 }, tok58);
+await call("joinHousehold", { inviteCode: st58.household.inviteCode, memberName: "Sale58" }, reg58b.sessionToken);
+const st58b = await call("getState", { householdId: hid58 }, reg58b.sessionToken);
+await call("addProposalComment", { proposalId: prop58.id, memberId: st58b.myMemberId, text: "me apunto" }, reg58b.sessionToken);
+await call("voteProposal", { proposalId: prop58.id, memberId: st58b.myMemberId, vote: "no" }, reg58b.sessionToken);
+await call("leaveHousehold", { householdId: hid58 }, reg58b.sessionToken);
+const com58 = await call("getProposalComments", { proposalId: prop58.id }, tok58);
+check("decisión 3: el comentario se conserva con nombre", com58.comments.some((c) => c.text === "me apunto" && c.memberName === "Sale58"));
+eq(com58.hasMore, false, "getProposalComments devuelve hasMore");
+st58 = await call("getState", { householdId: hid58 }, tok58);
+const propRow58 = st58.proposals.find((p) => p.id === prop58.id);
+check("decisión 10: el voto de quien salió no cuenta", !propRow58.noVoterIds.includes(st58b.myMemberId));
+// Duplicado exacto y ajuste con expected
+await expectError("duplicado exacto nombre+marca se rechaza", () => mkP58("Arroz QA58", 100), "ya está registrado");
+await expectError("adjustStock con stock cambiado se rechaza", () => call("adjustStock", { productId: arroz58.id, newQuantity: 10, memberId: me58, expectedQuantity: 999999 }, tok58), "ha cambiado mientras tanto");
+// Decisión 9: la lista sale más vieja primero
+st58 = await call("getState", { householdId: hid58 }, tok58);
+const ids58 = st58.shoppingItems.map((i) => i.id);
+check("decisión 9: lista de compra en orden de antigüedad", ids58.every((v, i) => i === 0 || ids58[i - 1] < v));
+// Decisión 11: IA fuera
+await expectError("decisión 11: analyzeProduct ya no existe", () => call("analyzeProduct", {}, tok58), "Acción desconocida");
+await expectError("decisión 11: extractProductFromPhoto ya no existe", () => call("extractProductFromPhoto", {}, tok58), "Acción desconocida");
+
+
+// ---------- Integración final 1.0.58 (cliente <-> servidor) ----------
+console.log("== Integración final 1.0.58 ==");
+const fotoInt = { dataBase64: PNG_1X1, mimeType: "image/png", thumbnail: { dataBase64: PNG_1X1, mimeType: "image/png" } };
+const estadoInt = () => call("getState", { householdId: hid58 }, tok58);
+const statusInt = async (url) => (await fetch(url)).status;
+// Miniatura de producto: guardada, devuelta y compartida con el catálogo
+const prodInt = await call("createProduct", { name: "Foto INT58", category: "Despensa", section: "food", packageQuantity: 100, currentQuantity: 100, unit: "g", householdId: hid58, memberId: me58, photo: fotoInt }, tok58);
+st58 = await estadoInt();
+const prodIntRow = st58.products.find((p) => p.id === prodInt.id);
+check("miniatura: producto devuelve thumbnailUrl", typeof prodIntRow.thumbnailUrl === "string" && prodIntRow.thumbnailUrl.includes("/thumb-"));
+check("miniatura: thumbnailUrl distinta de photoUrl", prodIntRow.thumbnailUrl !== prodIntRow.photoUrl);
+eq(await statusInt(prodIntRow.thumbnailUrl), 200, "miniatura: se sirve (200)");
+const fichaInt = st58.myProducts.find((c) => c.name === "Foto INT58");
+eq(fichaInt?.thumbnailUrl, prodIntRow.thumbnailUrl, "miniatura: Mis productos devuelve la misma miniatura");
+// Huérfana no borrada si referenciada: borrar el producto deja la
+// miniatura viva porque la ficha del catálogo la sigue usando.
+await call("deleteProduct", { id: prodInt.id }, tok58);
+eq(await statusInt(prodIntRow.thumbnailUrl), 200, "miniatura: no se borra si el catálogo la referencia");
+await call("deleteCatalogProduct", { id: fichaInt.id }, tok58);
+eq(await statusInt(prodIntRow.thumbnailUrl), 404, "miniatura: huérfana se borra con la última referencia");
+eq(await statusInt(prodIntRow.photoUrl), 404, "miniatura: la foto grande huérfana también se borra");
+// Sustituir y quitar la foto trata la miniatura vieja igual que la foto
+const prodInt2 = await call("createProduct", { name: "Foto2 INT58", category: "Despensa", section: "food", packageQuantity: 100, currentQuantity: 100, unit: "g", householdId: hid58, memberId: me58, photo: fotoInt }, tok58);
+st58 = await estadoInt();
+const thumbInt2 = st58.products.find((p) => p.id === prodInt2.id).thumbnailUrl;
+await call("updateProduct", { id: prodInt2.id, photo: fotoInt }, tok58);
+st58 = await estadoInt();
+const thumbInt2b = st58.products.find((p) => p.id === prodInt2.id).thumbnailUrl;
+check("miniatura: al sustituir la foto cambia la miniatura", thumbInt2b !== thumbInt2);
+eq(await statusInt(thumbInt2), 404, "miniatura: la vieja se borra al sustituir la foto");
+await call("updateProduct", { id: prodInt2.id, photo: null }, tok58);
+st58 = await estadoInt();
+eq(st58.products.find((p) => p.id === prodInt2.id).thumbnailUrl, null, "miniatura: quitar la foto quita la miniatura");
+eq(await statusInt(thumbInt2b), 404, "miniatura: se borra al quitar la foto");
+// Foto sin miniatura (vieja o cliente sin miniatura): thumbnailUrl null
+const prodInt3 = await call("createProduct", { name: "Foto3 INT58", category: "Despensa", section: "food", packageQuantity: 100, currentQuantity: 100, unit: "g", householdId: hid58, memberId: me58, photo: { dataBase64: PNG_1X1, mimeType: "image/png" } }, tok58);
+st58 = await estadoInt();
+const prodInt3Row = st58.products.find((p) => p.id === prodInt3.id);
+check("miniatura: sin miniatura, photoUrl sí y thumbnailUrl null", prodInt3Row.photoUrl != null && prodInt3Row.thumbnailUrl === null);
+// Miniatura inválida: se rechaza la subida entera, sin crear el producto
+await expectError("miniatura: miniatura con magic bytes falsos se rechaza", () => call("createProduct", { name: "Foto mala INT58", category: "Despensa", section: "food", packageQuantity: 100, currentQuantity: 100, unit: "g", householdId: hid58, memberId: me58, photo: { dataBase64: PNG_1X1, mimeType: "image/png", thumbnail: { dataBase64: Buffer.from("no soy imagen").toString("base64"), mimeType: "image/png" } } }, tok58), "JPEG, PNG o WebP");
+st58 = await estadoInt();
+check("miniatura: el producto de la miniatura mala no se creó", !st58.products.some((p) => p.name === "Foto mala INT58"));
+// Registrar comprando también guarda la miniatura
+const filaInt = await call("addShoppingItem", { freeName: "Compra foto INT58", quantity: 100, unit: "g", requestedBy: me58, householdId: hid58 }, tok58);
+await call("markPurchased", { shoppingItemId: filaInt.id, quantity: 100, quantityUnit: "g", boughtBy: me58, createProduct: { name: "Compra foto INT58", category: "Despensa", section: "food", packageQuantity: 100, currentQuantity: 0, unit: "g", lowThreshold: 20, photo: fotoInt } }, tok58);
+st58 = await estadoInt();
+check("miniatura: registrar comprando guarda la miniatura", st58.products.find((p) => p.name === "Compra foto INT58")?.thumbnailUrl?.includes("/thumb-") ?? false);
+// Copiar desde el catálogo conserva la miniatura
+const fichaInt3 = st58.myProducts.find((c) => c.name === "Foto2 INT58");
+check("miniatura: la ficha conserva su sitio tras quitar la foto", fichaInt3 != null && fichaInt3.thumbnailUrl === null);
+// Receta con miniatura: devuelta y borrada con la receta
+const recetaInt = await call("createRecipe", { name: "Receta foto INT58", householdId: hid58, createdBy: me58, photo: fotoInt, ingredients: [] }, tok58);
+st58 = await estadoInt();
+const thumbRecetaInt = st58.recipes.find((r) => r.id === recetaInt.id).thumbnailUrl;
+check("miniatura: receta devuelve thumbnailUrl", thumbRecetaInt?.includes("/thumb-") ?? false);
+await call("deleteRecipe", { id: recetaInt.id }, tok58);
+eq(await statusInt(thumbRecetaInt), 404, "miniatura: se borra con la receta");
+// planMeal: createdDates en suelta, serie y serie con choque
+const recetaInt2 = await call("createRecipe", { name: "Fechas INT58", householdId: hid58, createdBy: me58, ingredients: [] }, tok58);
+const planInt1 = await call("planMeal", { date: madridDay(20), mealSlot: "cena", recipeId: recetaInt2.id, dishName: "Fechas INT58", participantIds: [me58], createdBy: me58, householdId: hid58 }, tok58);
+eq(JSON.stringify(planInt1.createdDates), JSON.stringify([madridDay(20)]), "createdDates: comida suelta devuelve su fecha");
+const planIntSerie = await call("planMeal", { date: madridDay(20), mealSlot: "cena", recipeId: recetaInt2.id, dishName: "Fechas INT58", participantIds: [me58], createdBy: me58, householdId: hid58, repeat: { kind: "daily", until: madridDay(22) } }, tok58);
+eq(planIntSerie.created, 2, "createdDates: la serie crea 2 de 3 (1 choque)");
+eq(planIntSerie.skipped, 1, "createdDates: el día que choca se salta");
+eq(JSON.stringify(planIntSerie.createdDates), JSON.stringify([madridDay(21), madridDay(22)]), "createdDates: solo las fechas creadas de verdad");
+// Comida con foto+miniatura en serie: miniatura compartida entre apariciones
+const planIntFoto = await call("planMeal", { date: madridDay(24), mealSlot: "desayuno", dishName: "Foto serie INT58", participantIds: [me58], createdBy: me58, householdId: hid58, photo: fotoInt, repeat: { kind: "daily", until: madridDay(26) } }, tok58);
+eq(JSON.stringify(planIntFoto.createdDates), JSON.stringify([madridDay(24), madridDay(25), madridDay(26)]), "createdDates: serie sin choques devuelve las 3 fechas");
+st58 = await estadoInt();
+const serieFotoInt = st58.mealPlans.filter((m) => m.dishName === "Foto serie INT58");
+const thumbComidaInt = serieFotoInt[0].thumbnailUrl;
+check("miniatura: comida devuelve thumbnailUrl en cada aparición", serieFotoInt.length === 3 && serieFotoInt.every((m) => m.thumbnailUrl === thumbComidaInt && m.thumbnailUrl.includes("/thumb-")));
+await call("deleteMealPlan", { id: serieFotoInt[0].id }, tok58);
+eq(await statusInt(thumbComidaInt), 200, "miniatura: borrar una aparición no borra la miniatura compartida");
+await call("deleteMealSeries", { repeatGroupId: serieFotoInt[0].repeatGroupId }, tok58);
+eq(await statusInt(thumbComidaInt), 404, "miniatura: borrar la serie borra la miniatura");
+// setMealAlternative con alternatives en receta vieja (sin guardar)
+const recetaViejaInt = await call("createRecipe", { name: "Vieja INT58", householdId: hid58, createdBy: me58, ingredients: [{ name: "Patata INT58 o Ñoquis INT58", quantity: 200, unit: "g" }] }, tok58);
+st58 = await estadoInt();
+const ingViejoInt = st58.recipes.find((r) => r.id === recetaViejaInt.id).ingredients[0];
+eq(ingViejoInt.alternatives.length, 0, "receta vieja: sin alternativas guardadas");
+const planViejoInt = await call("planMeal", { date: madridDay(27), mealSlot: "almuerzo", recipeId: recetaViejaInt.id, dishName: "Vieja INT58", participantIds: [me58], createdBy: me58, householdId: hid58 }, tok58);
+await expectError("setMealAlternative: sin alternatives, la vieja no puede elegir", () => call("setMealAlternative", { mealPlanId: planViejoInt.id, recipeIngredientId: ingViejoInt.id, alternativeIndex: 1 }, tok58), "no existe en ese ingrediente");
+const altsViejaInt = [{ name: "Patata INT58", quantity: 200, unit: "g" }, { name: "Ñoquis INT58", quantity: 150, unit: "g" }];
+const altViejaInt = await call("setMealAlternative", { mealPlanId: planViejoInt.id, recipeIngredientId: ingViejoInt.id, alternativeIndex: 1, alternatives: altsViejaInt }, tok58);
+eq(altViejaInt.alternativeOverrides[String(ingViejoInt.id)], 1, "setMealAlternative: con alternatives elige solo para esa comida");
+st58 = await estadoInt();
+const ingViejoInt2 = st58.recipes.find((r) => r.id === recetaViejaInt.id).ingredients[0];
+eq(ingViejoInt2.alternatives.length, 2, "setMealAlternative: las alternativas quedan guardadas");
+eq(ingViejoInt2.selectedAlternative, 0, "setMealAlternative: la elegida de la receta no cambia");
+eq(ingViejoInt2.name, "Patata INT58 o Ñoquis INT58", "setMealAlternative: el nombre del ingrediente no cambia");
+eq(st58.mealPlans.find((m) => m.id === planViejoInt.id).alternativeOverrides[String(ingViejoInt.id)], 1, "setMealAlternative: el override viaja en getState");
+// Alternativas que no derivan del nombre se rechazan (S-10) y no se guarda nada
+const recetaViejaInt2 = await call("createRecipe", { name: "Vieja2 INT58", householdId: hid58, createdBy: me58, ingredients: [{ name: "Arroz INT58 o Pasta INT58", quantity: 100, unit: "g" }] }, tok58);
+st58 = await estadoInt();
+const ingViejoInt3 = st58.recipes.find((r) => r.id === recetaViejaInt2.id).ingredients[0];
+const planViejoInt2 = await call("planMeal", { date: madridDay(28), mealSlot: "almuerzo", recipeId: recetaViejaInt2.id, dishName: "Vieja2 INT58", participantIds: [me58], createdBy: me58, householdId: hid58 }, tok58);
+await expectError("setMealAlternative: alternatives ajenas al nombre se rechazan", () => call("setMealAlternative", { mealPlanId: planViejoInt2.id, recipeIngredientId: ingViejoInt3.id, alternativeIndex: 1, alternatives: [{ name: "Oro INT58", quantity: 1, unit: "kg" }, { name: "Pasta INT58", quantity: 100, unit: "g" }] }, tok58), "no coinciden");
+st58 = await estadoInt();
+eq(st58.recipes.find((r) => r.id === recetaViejaInt2.id).ingredients[0].alternatives.length, 0, "setMealAlternative: si se rechaza, no se guarda nada");
+check("setMealAlternative: si se rechaza, no queda override", !(String(ingViejoInt3.id) in st58.mealPlans.find((m) => m.id === planViejoInt2.id).alternativeOverrides));
 
 console.log(`\nResultado: ${passed} OK, ${failed} fallos`);
 process.exit(failed ? 1 : 0);
