@@ -12,7 +12,7 @@ Es la misma lógica del artefacto de Muse "Home Stuff": las 43 acciones de
 APK apuntan a este servidor con `POST /actions` y los datos se comparten
 entre todos los teléfonos y la web.
 
-## Publicación mecánica (decisiones 8 y 9 de Pablo, 1.0.60; 4, 6 y 7 en la 1.0.61)
+## Publicación mecánica (decisiones 8 y 9 de Pablo, 1.0.60; 4, 6 y 7 en la 1.0.61; 3, 4 y 5 en la 1.0.62)
 
 Este servidor se publica **antes que la app**, por PR con las
 **carpetas enteras desde el diff completo** (`src/`, `drizzle/`,
@@ -27,33 +27,56 @@ journal de migraciones y `.sql` se corresponden, fuentes `COPY`
 del `Dockerfile` presentes, `bun.lock` no vacío, archivos de
 publicación que no se pueden olvidar —`render.yaml` con su
 `healthCheckPath`, el propio workflow, este chequeo— y la
-estructura del workflow: disparadores PR + push a `main` sin
-filtro de rutas, sin `continue-on-error`, permisos de solo
-lectura), que compila (`tsc --noEmit`, `bun build src/server.ts`)
+estructura del workflow: disparadores PR pelado + push a `main`
+sin filtro de rutas ni `branches`/`types`, sin `if:` ni
+`continue-on-error`, permisos de solo lectura y cada paso como
+`run:` real —decisión 5 de la 1.0.62: el workflow no se puede
+apagar en silencio—; `render.yaml` con `plan: free` y secretos
+`sync: false` sin valor, y `Dockerfile` con imagen/install/CMD
+exactos), que compila (`tsc --noEmit`, `bun build src/server.ts`)
 y que la imagen de Render construye (`docker build`). PR en rojo
 no se fusiona; no empujar directo a `main` sin PR.
 
-**Activación (decisión 4 de la 1.0.61):** al publicar el servidor
-de esa versión, ver el primer PR con el chequeo `check` en verde
-entero (primera vez que install/docker corren en GitHub) y activar
-la protección de la rama `main` de este repo: PR obligatorio y
-chequeo `check` como obligatorio, sin push directo. Tras el
-despliegue, antes de publicar la app: log de Render con
-«miniaturas de fotos viejas: generador disponible (Bun.Image)»
-(o «alternativa gratuita sharp» si el runtime no trajera
-Bun.Image, decisión 5; también consta en `/health` como
-`imageEncoder`) y
-puerta `/health` del repo de la app en verde
-(`node scripts/check-health.mjs` en `home-stuff-apk`), que exige
+**Activación (decisión 3 de la 1.0.62; quedó pendiente en la
+1.0.61 por el código de GitHub caducado), en este orden exacto
+al publicar el servidor 1.0.49:**
+1. Primer PR del servidor y ver el chequeo `check` en verde
+   entero antes de fusionar.
+2. Activar en GitHub la protección de la rama `main` de este
+   repo: exigir PR para fusionar y marcar el chequeo `check`
+   como obligatorio (required status check), sin push directo
+   a `main`. Comprobarlo con un PR de prueba en rojo que no se
+   pueda fusionar.
+3. Fusionar, esperar el despliegue de Render y, **antes** de
+   publicar la app (decisión 4 de la 1.0.62): puerta `/health`
+   en verde (versión 1.0.49, 60 acciones y huella exacta) y
+   comprobar el generador de miniaturas en Render: log de
+   arranque con «miniaturas de fotos viejas: generador
+   disponible (Bun.Image)» (o «alternativa gratuita sharp» si
+   el runtime no trajera Bun.Image; también consta en
+   `/health` como `imageEncoder`: `"bun"` o `"sharp"`). Si
+   dice «SIN generador» / `null`, no publicar la app hasta
+   resolverlo o aceptar en voz alta que las listas seguirán
+   con la foto grande y los formatos raros se rechazarán; si
+   no hay generador, buscar otra forma gratuita también para
+   los formatos raros.
+
+La puerta `/health` del repo de la app
+(`node scripts/check-health.mjs` en `home-stuff-apk`) exige
 versión, número de acciones y **huella del código**
-(`codeFingerprint`, decisión 6: resumen de todo lo que entra en la
-imagen —`src/`, `drizzle/`, `vendor/`, `package.json`, `bun.lock`,
-`tsconfig.json`—; caza también olvidar la *modificación* de un
-archivo que ya existía, que compila igual y diría la versión
-nueva). La receta de la huella es única:
-`computeServerFingerprint()` en `scripts/check-server-publish.mjs`
-y su copia TS en `src/code-fingerprint.ts`, comparadas por la
-suite de la app sobre el árbol real.
+(`codeFingerprint`, decisión 6 de la 1.0.61 + decisión 5 de la
+1.0.62: resumen de todo lo que entra en la imagen —`src/`,
+`drizzle/`, `vendor/`, `package.json`, `bun.lock`,
+`tsconfig.json`, `Dockerfile`, `render.yaml`—; caza también
+olvidar la *modificación* de un archivo que ya existía, que
+compila igual y diría la versión nueva, y un cambio solo en
+`Dockerfile`/`render.yaml` como un plan de pago). La receta de
+la huella es única: `computeServerFingerprint()` en
+`scripts/check-server-publish.mjs` y su copia TS en
+`src/code-fingerprint.ts`, comparadas por la suite de la app
+sobre el árbol real. El mismo chequeo vive byte a byte en
+`home-stuff-apk/tests/server-publish-check.mjs`: al tocarlo hay
+que copiarlo allí también (frente build).
 
 > Las cifras y listas de más abajo son históricas (época de las 44
 > acciones): no usarlas como lista de archivos a subir ni como

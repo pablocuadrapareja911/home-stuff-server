@@ -108,7 +108,7 @@ eq(health.ok, true, "health.ok");
 eq(health.db, "postgres", "health.db = postgres");
 eq(health.storage, "disk", "health.storage = disk (sin credenciales Supabase)");
 eq(health.actions, 60, "health.actions = 60 (1.0.58: fuera IA, entra setMealAlternative)");
-eq(health.version, "1.0.48", "health.version = 1.0.48 (desde package.json)");
+eq(health.version, "1.0.49", "health.version = 1.0.49 (desde package.json)");
 check("health.codeFingerprint: 12 hex", /^[0-9a-f]{12}$/.test(health.codeFingerprint ?? ""), `(obtenido ${health.codeFingerprint})`);
 check("health.imageEncoder conocido", ["bun", "sharp"].includes(health.imageEncoder), `(obtenido ${health.imageEncoder})`);
 const healthRes = await fetch(`${BASE}/health`);
@@ -2772,6 +2772,53 @@ pngGrande61.writeUInt32BE(9000, 16); pngGrande61.writeUInt32BE(9000, 20);
 await expectError("PNG 9000x9000 se rechaza por dimensiones", () =>
   mk59("Foto enorme QA61", 1, "unidades", { photo: { dataBase64: pngGrande61.toString("base64"), mimeType: "image/png" } }));
 
+
+// ---------- 1.0.62: alto del espacio de miles + decisión 2 ----------
+console.log("== 1.0.62 servidor ==");
+// Alto A1: «1 000» es mil, igual que «1.000», y no «10»
+const leche1000_62 = await mk59("Leche QA62 1 000", 1000, "ml", { brand: "Marca QA62" });
+await expectError("A1: «Leche 1 000» y «Leche 1000» misma marca duplican", () =>
+  mk59("Leche QA62 1000", 1000, "ml", { brand: "Marca QA62" }), "ya está registrado");
+await expectError("A1: «Leche 1 000» y «Leche 1.000» misma marca duplican", () =>
+  mk59("Leche QA62 1.000", 1000, "ml", { brand: "Marca QA62" }), "ya está registrado");
+const leche10_62 = await mk59("Leche QA62 10", 10, "ml", { brand: "Marca QA62" });
+check("A1: «Leche 10» coexiste con «Leche 1 000» (no es duplicado)", leche10_62.id !== leche1000_62.id);
+const fila62 = await call("addShoppingItem", { freeName: "Leche QA62 1 000", quantity: 1000, unit: "ml", requestedBy: me58, householdId: hid58 }, tok58);
+st58 = await estado59();
+eq(st58.shoppingItems.find((i) => i.id === fila62.id).productId, leche1000_62.id, "A1: la fila «1 000» se vincula al de mil, no al de 10");
+await mk59("Arroz QA62 2 000 g", 2000, "g", { brand: "Marca QA62" });
+const arroz20_62 = await mk59("Arroz QA62 20g", 20, "g", { brand: "Marca QA62" });
+check("A1: «2 000 g» no es «20g»", arroz20_62.id > 0);
+await mk59("Queso QA62 3 ,5", 500, "g", { brand: "Marca QA62" });
+await expectError("A1: «3 ,5» es «3,5»", () =>
+  mk59("Queso QA62 3,5", 500, "g", { brand: "Marca QA62" }), "ya está registrado");
+const queso305_62 = await mk59("Queso QA62 30,5", 500, "g", { brand: "Marca QA62" });
+check("A1: «3 ,5» no es «30,5»", queso305_62.id > 0);
+// Decisión 2: vínculo confirmado a otro nombre sigue a su opción al reordenar (índice viejo)
+const patataC62 = await mk59("PatataC QA62", 5000, "g");
+const noquis62 = await mk59("Ñoquis QA62", 5000, "g");
+const rec62 = await call("createRecipe", { name: "Reorden QA62", householdId: hid58, createdBy: me58, ingredients: [{ productId: patataC62.id, name: "Patata especial QA62", quantity: 210, unit: "g", confirmDifferentName: true, alternatives: [{ name: "Patata especial QA62", quantity: 210, unit: "g" }, { name: "Ñoquis QA62", quantity: 125, unit: "g" }], selectedAlternative: 0 }] }, tok58);
+st58 = await estado59();
+const ing62 = st58.recipes.find((r) => r.id === rec62.id).ingredients[0];
+await call("setPortion", { recipeId: rec62.id, recipeIngredientId: ing62.id, memberId: me58, quantity: 300, alternativeIndex: 0 }, tok58);
+await call("setPortion", { recipeId: rec62.id, recipeIngredientId: ing62.id, memberId: me58, quantity: 100, alternativeIndex: 1 }, tok58);
+// Reorden puro mandando el índice viejo (0, ahora ñoquis) sin reconfirmar: antes rechazaba en bucle.
+await call("updateRecipe", { id: rec62.id, ingredients: [{ id: ing62.id, productId: patataC62.id, name: "Patata especial QA62", quantity: 210, unit: "g", alternatives: [{ name: "Ñoquis QA62", quantity: 125, unit: "g" }, { name: "Patata especial QA62", quantity: 210, unit: "g" }], selectedAlternative: 0 }] }, tok58);
+st58 = await estado59();
+const ing62b = st58.recipes.find((r) => r.id === rec62.id).ingredients[0];
+eq(ing62b.selectedAlternative, 1, "D2: la elegida sigue a su opción (patata especial)");
+eq(ing62b.productId, patataC62.id, "D2: el vínculo confirmado sigue a su opción, no se suelta ni descuenta ñoquis");
+const por62 = st58.portions.filter((p) => p.recipeIngredientId === ing62.id);
+eq(por62.find((p) => p.alternativeIndex === 1)?.quantity, 300, "D2: patata especial conserva sus 300 g");
+eq(por62.find((p) => p.alternativeIndex === 0)?.quantity, 100, "D2: ñoquis conserva sus 100 g");
+// Y renombrar la elegida sigue pidiendo confirmación (salsa yogur separada también aquí)
+await expectError("D2: renombrar la elegida tras reordenar sin confirmar se rechaza", () =>
+  call("updateRecipe", { id: rec62.id, ingredients: [{ id: ing62.id, productId: patataC62.id, name: "Salsa yogur QA62", quantity: 210, unit: "g", alternatives: [{ name: "Ñoquis QA62", quantity: 125, unit: "g" }, { name: "Salsa yogur QA62", quantity: 210, unit: "g" }], selectedAlternative: 1 }] }, tok58), "otro producto");
+// B2: PNG con ancho con el bit alto puesto no se salta el tope
+const pngBit62 = Buffer.from(PNG_1X1, "base64");
+pngBit62.writeUInt32BE(2147483649, 16); pngBit62.writeUInt32BE(10, 20);
+await expectError("B2: PNG con ancho enorme (bit alto) se rechaza por dimensiones", () =>
+  mk59("Foto bit QA62", 1, "unidades", { photo: { dataBase64: pngBit62.toString("base64"), mimeType: "image/png" } }));
 
 console.log(`\nResultado: ${passed} OK, ${failed} fallos`);
 process.exit(failed ? 1 : 0);

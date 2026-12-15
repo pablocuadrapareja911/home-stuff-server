@@ -983,6 +983,13 @@ function resolveIngredientInput(
   // (mandando el producto de la nueva o ninguno) sigue el camino
   // de abajo, y renombrar sigue preguntando: la salsa yogur no se
   // junta con el yogur griego light tampoco al reordenar.
+  // Decisión 2 (1.0.62): si el reorden puro se detecta y el
+  // vínculo era de la elegida de antes (también confirmado a
+  // propósito con otro nombre), esa confirmación sigue a su
+  // opción: antes se corregía el índice pero la rama de abajo
+  // volvía a exigir previouslyConfirmed (calculado con el índice
+  // viejo que mandó el cliente) y rechazaba guardar en bucle.
+  let followedConfirmedLink = false;
   if (
     alts.length > 0 &&
     prev != null &&
@@ -1017,6 +1024,7 @@ function resolveIngredientInput(
     if (pureReorder && followedIdx >= 0 && linkBelongsToPrevChosen) {
       selectedIdx = followedIdx;
       chosenName = alts[followedIdx]!.name;
+      followedConfirmedLink = true;
     }
   }
   let linkConfirmed = 0;
@@ -1024,7 +1032,11 @@ function resolveIngredientInput(
   if (product?.name && effectiveProductId != null) {
     if (sameNormalizedName(chosenName, product.name)) {
       linkConfirmed = 1;
-    } else if (i.confirmDifferentName === true || previouslyConfirmed) {
+    } else if (
+      i.confirmDifferentName === true ||
+      previouslyConfirmed ||
+      followedConfirmedLink
+    ) {
       linkConfirmed = 1;
     } else if (
       alts.length > 0 &&
@@ -3000,6 +3012,10 @@ async function convertRarePhotoToJpeg(
     [1600, 78],
     [1200, 72],
     [800, 65],
+    // B2 (1.0.62): seguir reduciendo antes de rechazar.
+    [600, 60],
+    [400, 55],
+    [256, 50],
   ] as const) {
     if (maxSide <= side) continue;
     const scale = side / maxSide;
@@ -3032,21 +3048,30 @@ function imageDimensions(
 ): { width: number; height: number } | null {
   if (mime === "image/png") {
     if (bytes.length < 24) return null;
+    // B2 (1.0.62): sin signo (>>> 0): un ancho con el bit alto
+    // puesto salía negativo y se saltaba el tope de dimensiones.
     const width =
-      ((bytes[16] ?? 0) << 24) |
-      ((bytes[17] ?? 0) << 16) |
-      ((bytes[18] ?? 0) << 8) |
-      (bytes[19] ?? 0);
+      (((bytes[16] ?? 0) << 24) |
+        ((bytes[17] ?? 0) << 16) |
+        ((bytes[18] ?? 0) << 8) |
+        (bytes[19] ?? 0)) >>>
+      0;
     const height =
-      ((bytes[20] ?? 0) << 24) |
-      ((bytes[21] ?? 0) << 16) |
-      ((bytes[22] ?? 0) << 8) |
-      (bytes[23] ?? 0);
+      (((bytes[20] ?? 0) << 24) |
+        ((bytes[21] ?? 0) << 16) |
+        ((bytes[22] ?? 0) << 8) |
+        (bytes[23] ?? 0)) >>>
+      0;
     return width > 0 && height > 0 ? { width, height } : null;
   }
   if (mime === "image/jpeg") {
     let i = 2;
     while (i + 9 < bytes.length) {
+      // B2 (1.0.62): bytes de relleno FF antes del marcador son
+      // válidos en JPEG; sin saltarlos se perdía el SOF y el
+      // tope de dimensiones no se aplicaba.
+      while (bytes[i] === 0xff && bytes[i + 1] === 0xff) i += 1;
+      if (i + 9 >= bytes.length) return null;
       if (bytes[i] !== 0xff) return null;
       const marker = bytes[i + 1] ?? 0;
       if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
@@ -4166,12 +4191,30 @@ function normalizeProductName(name: string): string {
     .replace(/þ/g, "th")
     .replace(/ł/g, "l")
     .replace(/đ/g, "d");
+  // Alto A1 / decisión 1 (1.0.62): el espacio de miles español
+  // («Leche 1 000», «10 000 ml», «1 000,5») es mil, igual que
+  // «1.000». Antes cada token se canonicalizaba por separado y el
+  // grupo «000» se reducía a «0»: «1 000» contaba como «10» y
+  // podía vincular/descontar otro producto. Se pegan los grupos
+  // de tres dígitos separados por espacio antes de canonicalizar
+  // (también «3 ,5» = «3,5», que contaba como «30,5»). Un grupo
+  // que no es de tres («12 34») no se toca aquí: los espacios se
+  // quitan después como siempre.
+  // El número tiene que ir suelto (no pegado a una letra por
+  // delante): «Leche QA61 .5%» no es «QA61.5%» ni «QA61 000»
+  // se pega a la marca.
+  const joinedThousands = cleaned
+    .replace(
+      /(?<![\p{L}\p{N}.,])([1-9]\d{0,2})((?: \d{3})+)(?!\d)/gu,
+      (_m, head, groups) => head + groups.replace(/ /g, ""),
+    )
+    .replace(/(?<![\p{L}\p{N}.,])(\d+) +([.,]\d)/gu, "$1$2");
   // Decisión 1 (1.0.61): cada número del nombre se canonicaliza
   // antes de quitar la puntuación (ver canonicalNumberToken). El
   // token no puede ir pegado a una letra por delante para el caso
   // «.5» (una abreviatura «gr.5» no es un decimal), pero sí puede
   // llevar la unidad pegada detrás («500g», «3,5%»).
-  const withNumbers = cleaned.replace(
+  const withNumbers = joinedThousands.replace(
     /(?<![\p{L}\p{N}])(?:[.,]\d+|\d+(?:[.,]\d+)*)/gu,
     (token) => canonicalNumberToken(token),
   );
@@ -4232,12 +4275,12 @@ function catalogValues(accountId: number, p: ProductRow) {
     name: p.name,
     brand: p.brand,
     category: p.category,
-    section: p.section,
+    section: safeSection(p.section),
     packageQuantity: p.packageQuantity,
     unit: p.unit,
     packageUnit: p.packageUnit ?? p.unit,
     lowThreshold: p.lowThreshold,
-    lowStockMode: p.lowStockMode ?? "percent",
+    lowStockMode: safeLowStockMode(p.lowStockMode),
     lowStockAmount: p.lowStockAmount,
     ingredients: p.ingredients,
     nutrition: p.nutrition,
@@ -4827,7 +4870,7 @@ async function resolveExpiredProposals(
             and(
               eq(schema.mealPlans.householdId, householdId),
               eq(schema.mealPlans.date, proposal.date),
-              eq(schema.mealPlans.mealSlot, proposal.mealSlot),
+              eq(schema.mealPlans.mealSlot, safeMealSlot(proposal.mealSlot)),
             ),
           );
         const matching = existingPlans.find(
@@ -4865,7 +4908,7 @@ async function resolveExpiredProposals(
             .values({
               householdId,
               date: proposal.date,
-              mealSlot: proposal.mealSlot,
+              mealSlot: safeMealSlot(proposal.mealSlot),
               recipeId: proposal.recipeId,
               dishName: proposal.dishName,
               note: "Propuesta elegida por votación",
@@ -8867,6 +8910,32 @@ export const Actions = {
           await db.transaction(async (tx) => {
             // M3 (1.0.61): acceso y solicitante revalidados dentro.
             await lockHouseholdAndAssert(tx, account, hid, args.requestedBy);
+            // M4 (1.0.62): el producto destino se leyó antes de la
+            // transacción; si entre medias se renombró, cambió de
+            // unidad/envase o se borró, la fila no entra vinculada
+            // a ese id con la unidad vieja ni enseñando el nombre
+            // nuevo en vez del pedido: se reintenta.
+            if (product != null) {
+              const freshRows = await tx
+                .select()
+                .from(schema.products)
+                .where(eq(schema.products.id, product.id))
+                .limit(1);
+              const fresh = freshRows[0];
+              if (
+                !fresh ||
+                fresh.householdId !== hid ||
+                fresh.name !== product.name ||
+                fresh.unit !== product.unit ||
+                fresh.packageQuantity !== product.packageQuantity ||
+                (fresh.packageUnit ?? null) !==
+                  (product.packageUnit ?? null)
+              ) {
+                throw new Error(
+                  "El producto acaba de cambiar. Vuelve a intentarlo.",
+                );
+              }
+            }
             const pending = await tx
               .select()
               .from(schema.shoppingItems)
@@ -10061,12 +10130,19 @@ export const Actions = {
           }
           for (const row of existing) {
             const before = existingByIdForConfirm.get(row.id);
+            // M4 (1.0.62): la foto vieja también compara cantidad
+            // base y unidad (dos ediciones a la vez se pisaban la
+            // cantidad en silencio) y un ingrediente añadido por
+            // la otra edición ya no se borra al guardar la foto
+            // que no lo conocía: se pide reintentar con lo nuevo.
             if (
-              before &&
-              (before.ingredientName !== row.ingredientName ||
-                before.alternatives !== row.alternatives ||
-                before.selectedAlternative !== row.selectedAlternative ||
-                before.productId !== row.productId)
+              !before ||
+              before.ingredientName !== row.ingredientName ||
+              before.alternatives !== row.alternatives ||
+              before.selectedAlternative !== row.selectedAlternative ||
+              before.productId !== row.productId ||
+              before.baseQuantity !== row.baseQuantity ||
+              before.unit !== row.unit
             ) {
               throw new Error(
                 "La receta acaba de cambiar. Vuelve a intentarlo.",
@@ -10122,6 +10198,21 @@ export const Actions = {
               await tx.delete(schema.recipeIngredients).where(eq(schema.recipeIngredients.id, old.id));
             }
           }
+          // M5 (1.0.62): las comidas con alternativa propia se
+          // leen una sola vez para todos los ingredientes (antes
+          // se reescaneaban todas las comidas de la receta por
+          // cada ingrediente editado). Solo las que llevan
+          // override pueden cambiar; el resto no se toca. La
+          // caché se actualiza al reasignar, dentro de la misma
+          // transacción con las comidas bloqueadas.
+          let cachedPlanRows: Array<{
+            id: number;
+            dishName: string;
+            alternativeOverrides: string | null;
+            preparedAt: Date | null;
+            autoDeductedAt: Date | null;
+            notMadeAt: Date | null;
+          }> | null = null;
           for (let ingIndex = 0; ingIndex < ingredients.length; ingIndex++) {
             const ing = ingredients[ingIndex]!;
             const resolved = resolvedByInput![ingIndex]!;
@@ -10323,17 +10414,25 @@ export const Actions = {
                 .where(eq(schema.memberPortions.id, update.id));
             }
             // La alternativa de cada comida sigue a su comida.
-            const planRows = await tx
-              .select({
-                id: schema.mealPlans.id,
-                dishName: schema.mealPlans.dishName,
-                alternativeOverrides: schema.mealPlans.alternativeOverrides,
-                preparedAt: schema.mealPlans.preparedAt,
-                autoDeductedAt: schema.mealPlans.autoDeductedAt,
-                notMadeAt: schema.mealPlans.notMadeAt,
-              })
-              .from(schema.mealPlans)
-              .where(eq(schema.mealPlans.recipeId, id));
+            if (cachedPlanRows == null) {
+              cachedPlanRows = await tx
+                .select({
+                  id: schema.mealPlans.id,
+                  dishName: schema.mealPlans.dishName,
+                  alternativeOverrides: schema.mealPlans.alternativeOverrides,
+                  preparedAt: schema.mealPlans.preparedAt,
+                  autoDeductedAt: schema.mealPlans.autoDeductedAt,
+                  notMadeAt: schema.mealPlans.notMadeAt,
+                })
+                .from(schema.mealPlans)
+                .where(
+                  and(
+                    eq(schema.mealPlans.recipeId, id),
+                    isNotNull(schema.mealPlans.alternativeOverrides),
+                  ),
+                );
+            }
+            const planRows = cachedPlanRows;
             for (const planRow of planRows) {
               const overrides = parseAlternativeOverrides(
                 planRow.alternativeOverrides,
@@ -10357,15 +10456,15 @@ export const Actions = {
               } else {
                 overrides[String(ingredientId)] = target;
               }
+              const nextOverrides =
+                Object.keys(overrides).length > 0
+                  ? JSON.stringify(overrides)
+                  : null;
               await tx
                 .update(schema.mealPlans)
-                .set({
-                  alternativeOverrides:
-                    Object.keys(overrides).length > 0
-                      ? JSON.stringify(overrides)
-                      : null,
-                })
+                .set({ alternativeOverrides: nextOverrides })
                 .where(eq(schema.mealPlans.id, planRow.id));
+              planRow.alternativeOverrides = nextOverrides;
             }
           }
         });
@@ -10524,6 +10623,20 @@ export const Actions = {
             : alternativeIndex !== 0
         ) {
           throw new Error("La alternativa elegida no existe.");
+        }
+        // M4 (1.0.62): si la receta se reordenó entre la lectura
+        // y esta transacción, el índice ya es otra comida (la
+        // cantidad de patata caería en ñoquis): se reintenta con
+        // las opciones nuevas en vez de guardarla en la otra.
+        if (
+          fresh.alternatives !== ing.alternatives ||
+          fresh.selectedAlternative !== ing.selectedAlternative ||
+          fresh.ingredientName !== ing.ingredientName ||
+          fresh.unit !== ing.unit
+        ) {
+          throw new Error(
+            "La receta acaba de cambiar. Vuelve a intentarlo.",
+          );
         }
         if (args.quantity == null) {
         // Vaciar el campo vuelve a la base. También se quita el 0
@@ -11288,18 +11401,11 @@ export const Actions = {
           : undefined;
       let firstId: number | null = null;
       const seriesSkippedDeduction: string[] = [];
-      // B3 (1.0.61): al cambiar la franja de la serie, los días
-      // con estado no se recrean y se quedan en su franja de
-      // siempre; ya no en silencio, se dice qué días son.
-      const keptOldSlotDates = prepared
-        .filter((row) => row.mealSlot !== newSlot)
-        .map((row) => row.date)
-        .sort();
-      if (keptOldSlotDates.length > 0) {
-        seriesSkippedDeduction.push(
-          `Los días ya descontados o marcados «no se hizo» (${keptOldSlotDates.join(", ")}) se quedan en su franja de siempre; el cambio de franja solo vale para los demás días de la serie.`,
-        );
-      }
+      // B3 (1.0.61 + 1.0.62): el aviso de días con estado que se
+      // quedan en su franja se calcula dentro de la transacción,
+      // solo para los días cuya franja nueva está ocupada: si
+      // está libre, el día sí se mueve y avisar de lo contrario
+      // era decir lo opuesto de lo hecho.
       await db.transaction(async (tx) => {
         await lockHouseholdAndAssert(tx, account, hid);
         const locked = await tx.select().from(schema.mealPlans).where(eq(schema.mealPlans.repeatGroupId, plan.repeatGroupId!)).orderBy(schema.mealPlans.id).for("update");
@@ -11454,6 +11560,17 @@ export const Actions = {
           }
         }
         if (prepared.length > 0) {
+          const keptOldSlotDates = prepared
+            .filter(
+              (row) => row.mealSlot !== newSlot && colliding.has(row.date),
+            )
+            .map((row) => row.date)
+            .sort();
+          if (keptOldSlotDates.length > 0) {
+            seriesSkippedDeduction.push(
+              `Los días ya descontados o marcados «no se hizo» (${keptOldSlotDates.join(", ")}) se quedan en su franja de siempre porque la franja nueva ya está ocupada esos días; el cambio de franja solo vale para los demás días de la serie.`,
+            );
+          }
           // Las apariciones con estado conservan su descuento; solo
           // cambian de franja si la nueva está libre ese día.
           for (const row of prepared) {

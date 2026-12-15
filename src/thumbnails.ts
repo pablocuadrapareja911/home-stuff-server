@@ -63,6 +63,7 @@ export async function thumbnailEncoderKind(): Promise<
 }
 
 let encoderMissingLogged = false;
+let lastAttemptsCleanupAt = 0;
 function logEncoderMissingOnce(): void {
   if (encoderMissingLogged) return;
   encoderMissingLogged = true;
@@ -270,12 +271,20 @@ export async function backfillMissingThumbnails(
   limit = 12,
 ): Promise<{ generated: number; pending: number }> {
   if (process.env.THUMBNAIL_BACKFILL === "0") return { generated: 0, pending: 0 };
-  await cleanupStaleThumbnailAttempts(db).catch((err) => {
-    console.error(
-      "[miniaturas] no se pudieron limpiar intentos caducos (sigue):",
-      err instanceof Error ? err.message : err,
-    );
-  });
+  // M6 (1.0.62): la limpieza de intentos escanea la unión de las
+  // 5 tablas de fotos; no hace falta en cada pasada (también
+  // cuando no hay nada que generar). Como mucho una vez al día
+  // por proceso; la tabla solo guarda intentos, nada se pierde
+  // por esperar a la siguiente limpieza.
+  if (Date.now() - lastAttemptsCleanupAt >= 24 * 3600_000) {
+    lastAttemptsCleanupAt = Date.now();
+    await cleanupStaleThumbnailAttempts(db).catch((err) => {
+      console.error(
+        "[miniaturas] no se pudieron limpiar intentos caducos (sigue):",
+        err instanceof Error ? err.message : err,
+      );
+    });
+  }
   if ((await imageEncoderKind()) == null) {
     logEncoderMissingOnce();
     return { generated: 0, pending: 0 };

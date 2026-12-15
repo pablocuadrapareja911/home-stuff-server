@@ -24,9 +24,11 @@ name: Comprobar servidor Home Stuff
 # también corre este chequeo, pero Render podría desplegar antes de
 # que termine. Todo gratis: Actions en repo propio, sin tarjeta.
 #
-# ACTIVACIÓN (decisión 4 de Pablo, 1.0.61; medio 1 del code review
-# 1.0.60: la red existe pero es voluntaria hasta activarla). Al
-# publicar el servidor de la 1.0.61, en este orden exacto:
+# ACTIVACIÓN (decisión 4 de Pablo en la 1.0.61, repetida como
+# decisión 3 en la 1.0.62; quedó sin activar por el código de
+# GitHub caducado: la red existe pero es voluntaria hasta
+# activarla). Al publicar el servidor de la 1.0.62, en este
+# orden exacto:
 #   1. Primer PR del servidor y ver este chequeo (job «check») en
 #      verde ENTERO antes de fusionar: es la primera vez que
 #      `bun install --frozen-lockfile` y `docker build` corren en
@@ -41,13 +43,26 @@ name: Comprobar servidor Home Stuff
 #      y un filtro de rutas que impidiera correr el chequeo tampoco
 #      dejaría fusionar (sin correr no hay verde que exigir).
 #   3. Fusionar, esperar el despliegue de Render y, ANTES de
-#      publicar la app: puerta /health en verde (versión, acciones
-#      y huella codeFingerprint exactas, decisión 6) y ojo al log
-#      de arranque de Render: debe decir «miniaturas de fotos
-#      viejas: generador disponible (Bun.Image)». Si dice «SIN
-#      generador», no publicar la app hasta resolverlo o aceptar
-#      en voz alta que las listas seguirán con la foto grande y
-#      los formatos raros se rechazarán (decisión 5).
+#      publicar la app: puerta /health en verde (versión 1.0.49,
+#      60 acciones y huella codeFingerprint exacta —desde la
+#      1.0.62 incluye Dockerfile y render.yaml, decisión 5—) y
+#      ojo al log de arranque de Render (decisión 4 de la
+#      1.0.62): debe decir «miniaturas de fotos viejas:
+#      generador disponible (Bun.Image)» o «alternativa
+#      gratuita sharp», y /health debe decir imageEncoder
+#      "bun" o "sharp". Si dice «SIN generador» / null, no
+#      publicar la app hasta resolverlo o aceptar en voz alta
+#      que las listas seguirán con la foto grande y los
+#      formatos raros se rechazarán; si no hay generador,
+#      buscar otra forma gratuita también para los formatos
+#      raros (decisión 4).
+#
+# Decisión 5 (1.0.62): este workflow no se puede apagar en
+# silencio. El chequeo de árbol exige disparador pull_request
+# pelado (sin branches/types/paths), ningún if: en jobs ni
+# pasos, el job «check» presente y cada paso como run: real
+# (un «run: echo …» no vale). Cambiar eso a propósito exige
+# cambiar también scripts/check-server-publish.mjs, en voz alta.
 #
 # Piezas de GitHub fijadas por versión exacta (como en la app);
 # Bun por número mayor (decisión 14 de Pablo: no fijar Node/Java/Bun

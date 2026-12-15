@@ -7,7 +7,9 @@
 // del cliente; solo las miniaturas de fotos viejas y la conversión
 // de formatos raros quedan como hasta la 1.0.60, avisando).
 //
-// `sharp` solo se carga si falta Bun.Image: en el despliegue
+// M3 (1.0.62): `sharp` también entra si Bun.Image existe pero
+// falla con una foto o un formato concreto (antes se rechazaba
+// aunque la alternativa ya instalada sí pudiera). En el camino
 // normal no se importa ni se ejecuta su código nativo.
 
 export type ImageMetadata = {
@@ -52,9 +54,17 @@ type SharpFactory = (input: Uint8Array) => {
   jpeg(opts: { quality: number }): { toBuffer(): Promise<Buffer> };
 };
 
-let sharpFactory: SharpFactory | null | undefined;
+let sharpFactory: SharpFactory | null = null;
+let sharpFailedAt = 0;
+const SHARP_RETRY_MS = 5 * 60_000;
 async function loadSharp(): Promise<SharpFactory | null> {
-  if (sharpFactory !== undefined) return sharpFactory;
+  if (sharpFactory) return sharpFactory;
+  // M3 (1.0.62): un fallo de carga no se cachea para siempre
+  // (podía ser transitorio y /health decía null hasta reiniciar):
+  // se reintenta pasados unos minutos.
+  if (sharpFailedAt && Date.now() - sharpFailedAt < SHARP_RETRY_MS) {
+    return null;
+  }
   try {
     const mod = (await import("sharp")) as {
       default?: unknown;
@@ -63,16 +73,52 @@ async function loadSharp(): Promise<SharpFactory | null> {
       typeof mod.default === "function"
         ? (mod.default as SharpFactory)
         : null;
+    if (!sharpFactory) sharpFailedAt = Date.now();
   } catch {
     sharpFactory = null;
+    sharpFailedAt = Date.now();
   }
   return sharpFactory;
 }
 
-/** Qué codificador hay: "bun", "sharp" (alternativa) o null. */
+// PNG 1x1 para la conversión de prueba de imageEncoderKind.
+const PROBE_PNG = new Uint8Array(
+  Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+    "base64",
+  ),
+);
+let probedKind: "bun" | "sharp" | null = null;
+
+/**
+ * Qué codificador hay: "bun", "sharp" (alternativa) o null.
+ * M3 (1.0.62): se comprueba convirtiendo de verdad una foto de
+ * prueba, no solo que Bun.Image exista: /health y el log de
+ * arranque dicen lo que el servidor puede hacer, y si Bun
+ * existe pero falla se anuncia sharp. El éxito se cachea; el
+ * fallo no, para reintentarlo en la siguiente pasada.
+ */
 export async function imageEncoderKind(): Promise<"bun" | "sharp" | null> {
-  if (bunImageClass()) return "bun";
-  return (await loadSharp()) ? "sharp" : null;
+  if (probedKind) return probedKind;
+  const Image = bunImageClass();
+  if (Image) {
+    try {
+      const jpeg = await new Image(PROBE_PNG)
+        .jpeg({ quality: 80 })
+        .bytes();
+      if (jpeg.byteLength > 0) {
+        probedKind = "bun";
+        return probedKind;
+      }
+    } catch {
+      // Existe pero no convierte: manda la alternativa.
+    }
+  }
+  if (await loadSharp()) {
+    probedKind = "sharp";
+    return probedKind;
+  }
+  return null;
 }
 
 /** Metadatos de la foto, o null si no hay codificador o no se lee. */
@@ -83,9 +129,12 @@ export async function imageMetadata(
   if (Image) {
     try {
       const meta = await new Image(bytes).metadata();
-      return { width: meta.width, height: meta.height, format: meta.format };
+      if (meta.width > 0 && meta.height > 0) {
+        return { width: meta.width, height: meta.height, format: meta.format };
+      }
     } catch {
-      return null;
+      // M3 (1.0.62): Bun.Image existe pero no lee esta foto:
+      // se prueba la alternativa antes de rendirse.
     }
   }
   const sharp = await loadSharp();
@@ -123,9 +172,9 @@ export async function convertToJpeg(
               .jpeg({ quality: opts.quality })
               .bytes()
           : await image.jpeg({ quality: opts.quality }).bytes();
-      return jpeg;
+      if (jpeg.byteLength > 0) return jpeg;
     } catch {
-      return null;
+      // M3 (1.0.62): idem metadatos: probar sharp antes de null.
     }
   }
   const sharp = await loadSharp();
