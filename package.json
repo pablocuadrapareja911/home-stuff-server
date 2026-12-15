@@ -6,7 +6,7 @@
     "postgres": "^3.4.5",
     "zod": "^4.4.3"
   },
-  "description": "Servidor independiente de Home Stuff (vía alojada): las acciones del artefacto de Muse más deleteAccount, el chat del grupo y el aviso de mensajes sin leer (61 en total), con Postgres de Supabase, fotos en Supabase Storage y sesiones reales. Desplegado en Render (https://home-stuff-server.onrender.com). Todo gratis: Supabase gratis, Resend gratis, Render gratis (sin tarjeta) para el servidor.",
+  "description": "Servidor independiente de Home Stuff (vía alojada): las acciones del artefacto de Muse más deleteAccount, el chat del grupo y el aviso de mensajes sin leer (60 en total: sin las 2 de IA que no funcionaban, con setMealAlternative), con Postgres de Supabase, fotos en Supabase Storage y sesiones reales. Desplegado en Render (https://home-stuff-server.onrender.com). Todo gratis: Supabase gratis, Resend gratis, Render gratis (sin tarjeta) para el servidor.",
   "devDependencies": {
     "@types/bun": "^1.4.2",
     "typescript": "^5.6.3"
@@ -19,5 +19,5 @@
     "typecheck": "bun x tsc --noEmit"
   },
   "type": "module",
-  "version": "1.0.44"
+  "version": "1.0.45"
 }
