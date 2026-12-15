@@ -8,7 +8,12 @@
 // Receta ÚNICA, la misma que `computeServerFingerprint()` en
 // scripts/check-server-publish.mjs (la suite de la app compara
 // ambas): todo lo que el Dockerfile copia a la imagen
-// (FINGERPRINT_ROOTS), archivo a archivo ordenados por ruta
+// (FINGERPRINT_ROOTS, incluidos Dockerfile y render.yaml desde
+// la 1.0.62, decisión 5: un cambio solo ahí —p. ej. plan de
+// pago en render.yaml— también cambia la huella; por eso el
+// Dockerfile los copia a la imagen, para que la huella de
+// /health en Render sea la misma que la del árbol local),
+// archivo a archivo ordenados por ruta
 // relativa POSIX; por archivo se alimenta ruta + "\n" + bytes
 // exactos + "\n". Si una raíz falta entra un marcador MISSING en
 // vez de explotar: el servidor sigue sirviendo y /health da una
@@ -27,6 +32,8 @@ export const FINGERPRINT_ROOTS = [
   "package.json",
   "bun.lock",
   "tsconfig.json",
+  "Dockerfile",
+  "render.yaml",
 ] as const;
 
 const EXCLUDED_DIRS = new Set(["node_modules", "data", ".git"]);
@@ -34,10 +41,18 @@ const EXCLUDED_FILES = new Set([".env", ".DS_Store"]);
 
 function listFiles(root: string, dir: string, out: string[] = []): string[] {
   for (const name of readdirSync(dir).sort()) {
-    if (EXCLUDED_DIRS.has(name) || EXCLUDED_FILES.has(name)) continue;
     const path = join(dir, name);
+    // B6 (1.0.62): las exclusiones solo valen en la raíz del
+    // árbol (como el .dockerignore): un src/data/ o un
+    // vendor/node_modules/ sí entra en la imagen con COPY y
+    // tiene que entrar en la huella.
+    const rel = relative(root, path);
+    const atRoot = !rel.includes("/") && !rel.includes("\\");
+    if (atRoot && (EXCLUDED_DIRS.has(name) || EXCLUDED_FILES.has(name))) {
+      continue;
+    }
     if (statSync(path).isDirectory()) listFiles(root, path, out);
-    else out.push(relative(root, path));
+    else out.push(rel);
   }
   return out;
 }
