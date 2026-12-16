@@ -122,6 +122,21 @@
 // atómico). Al borrar un miembro se borran sus mensajes y al borrar un
 // grupo, todos sus mensajes (ver deleteMember y deleteHouseholdContents).
 //
+// Servidor 1.0.50 (app 1.0.63, sin migración): caso real de
+// Pablo (2026-12-16): «Pescado blanco (merluza,bacalao,Rosada,
+// rape,tilapia…)» 250 g salía «sin registrar» y no descontaba
+// aunque «Pescado blanco» estaba registrado con 950 g. Regla
+// general: si el nombre antes del paréntesis es un único
+// producto registrado y no hay producto exacto con el nombre
+// completo ni otra variante registrada con esa base (la nota
+// distinguiría), se vincula a ese producto en descuento
+// automático, preparar, compra/«Lo que falta» e importador
+// (crear/editar receta). La comida ya descontada en parte se
+// completa una sola vez al leer el estado, con criterio acotado
+// (ver repairParenSkippedDeductions). Salsa yogur sigue separada
+// del yogur griego light: la base es todo lo de antes del
+// paréntesis, nunca contención. Sin acciones nuevas (60).
+//
 // Servidor 1.0.47 (app 1.0.60, migración 0020): code review de la
 // 1.0.59 y decisiones de Pablo del 2026-12-15 («Sí a todo» a las
 // 14). El decimal y el «%» distinguen producto («Leche 3,5%» no
@@ -876,6 +891,18 @@ function resolveIngredientInput(
     linkConfirmed?: number;
     linkConfirmedProductName?: string | null;
   } | null,
+  // 1.0.63: quien llama comprobó contra los productos del hogar
+  // que el nombre elegido (chosen) o el guardado antes (prev) se
+  // resuelve solo a este producto por la regla del paréntesis
+  // («Pescado blanco (merluza,…)» -> «Pescado blanco» único, sin
+  // producto exacto ni variante que distinga). Sin esa
+  // comprobación, un nombre distinto sigue exigiendo confirmar.
+  autoLink?: {
+    chosen: boolean;
+    prev: boolean;
+    chosenParen?: boolean;
+    prevParen?: boolean;
+  },
 ): {
   productId: number | null;
   name: string;
@@ -1012,6 +1039,7 @@ function resolveIngredientInput(
     const linkBelongsToPrevChosen =
       product?.name != null &&
       (sameNormalizedName(product.name, prev.ingredientName) ||
+        autoLink?.prev === true ||
         previouslyConfirmed ||
         // Vínculo confirmado a propósito con otro nombre para la
         // elegida de antes: también sigue a su opción.
@@ -1035,9 +1063,27 @@ function resolveIngredientInput(
     } else if (
       i.confirmDifferentName === true ||
       previouslyConfirmed ||
-      followedConfirmedLink
+      // Reorden puro: la confirmación sigue a su opción solo si
+      // la había; un auto-vínculo por paréntesis sin confirmar no
+      // se convierte en confirmado por reordenar.
+      (followedConfirmedLink &&
+        !(autoLink?.prevParen === true && prev?.linkConfirmed !== 1)) ||
+      (autoLink?.chosen === true && autoLink.chosenParen !== true)
     ) {
       linkConfirmed = 1;
+    } else if (
+      (autoLink?.chosen === true && autoLink.chosenParen === true) ||
+      // Reorden puro de una opción auto-vinculada por paréntesis:
+      // sigue a su opción, sin confirmar la pareja.
+      (followedConfirmedLink &&
+        autoLink?.prevParen === true &&
+        prev?.linkConfirmed !== 1)
+    ) {
+      // Vinculado solo por la base del paréntesis: queda vinculado
+      // pero SIN confirmar la pareja. Si mañana se registra una
+      // variante con esa base que distingue, dejará de descontar
+      // y avisará en vez de seguir adivinando.
+      linkConfirmed = 0;
     } else if (
       alts.length > 0 &&
       prev != null &&
@@ -2351,6 +2397,94 @@ async function assertLinkedProductsUnchanged(
       );
     }
   }
+}
+
+
+/** 1.0.63: productos del hogar para el auto-vínculo al crear o
+ * editar una receta (también el importador de la dieta, que
+ * manda ingredientes sin productId). */
+async function householdProductsForAutoLink(db: Db, householdId: number) {
+  return db
+    .select()
+    .from(schema.products)
+    .where(eq(schema.products.householdId, householdId))
+    .orderBy(schema.products.id)
+    .limit(1000);
+}
+
+/** Prepara el auto-vínculo de un ingrediente que llega del
+ * cliente: si no trae producto y su nombre elegido se resuelve
+ * solo a un único registrado (exacto o base del paréntesis sin
+ * variante que distinga, «Pescado blanco (merluza,…)» ->
+ * «Pescado blanco»; «ke fi r» -> «kefir»), se vincula a ese
+ * producto. Si la unidad no se puede comparar de ninguna forma
+ * (cucharadas contra ml), no se vincula a ciegas y guardar la
+ * receta sigue funcionando como hasta ahora. Si ya trae
+ * producto, solo se comprueba si ese es el de la resolución
+ * (para no pedir confirmación de un nombre que se vincula solo,
+ * y para que reordenar alternativas siga a su opción). */
+function prepareIngredientAutoLink<
+  T extends {
+    productId?: number | null;
+    name: string;
+    quantity: number;
+    unit: string;
+    alternatives?: RecipeAlternative[];
+    selectedAlternative?: number;
+  },
+>(
+  input: T,
+  products: ProductRow[],
+  prev?: { ingredientName: string; productId: number | null } | null,
+): {
+  input: T;
+  product: ProductRow | null;
+  autoLink: {
+    chosen: boolean;
+    prev: boolean;
+    chosenParen: boolean;
+    prevParen: boolean;
+  };
+} {
+  const alts = input.alternatives ?? [];
+  const chosen =
+    alts.length > 0 ? alts[input.selectedAlternative ?? 0] : undefined;
+  const chosenName = chosen?.name ?? input.name;
+  const chosenUnit = chosen?.unit ?? input.unit;
+  const resolvedChosen = resolveUniqueProductByName(products, chosenName);
+  const resolvedPrev = prev
+    ? resolveUniqueProductByName(products, prev.ingredientName)
+    : null;
+  const autoLink = {
+    chosen: false,
+    prev: false,
+    chosenParen: resolvedChosen?.via === "paren",
+    prevParen: resolvedPrev?.via === "paren",
+  };
+  if (input.productId != null) {
+    autoLink.chosen = resolvedChosen?.product.id === input.productId;
+    autoLink.prev =
+      prev?.productId === input.productId &&
+      resolvedPrev?.product.id === input.productId;
+    return { input, product: null, autoLink };
+  }
+  if (!resolvedChosen) return { input, product: null, autoLink };
+  const product = resolvedChosen.product;
+  const unitCompatible =
+    chosenUnit.trim().toLowerCase() === product.unit.trim().toLowerCase() ||
+    chosenUnit.trim().toLowerCase() === "unidades" ||
+    convertForProduct(1, chosenUnit, product.unit, product) != null ||
+    // Peso contra volumen (AOVE 5 mg contra producto en ml): se
+    // vincula y sale «no se puede comparar», como al guardar a
+    // mano; nunca se interpreta el número en la otra unidad.
+    (unitFamily(chosenUnit) != null && unitFamily(product.unit) != null);
+  if (!unitCompatible) return { input, product: null, autoLink };
+  autoLink.chosen = true;
+  return {
+    input: { ...input, productId: product.id },
+    product,
+    autoLink,
+  };
 }
 
 async function assertProductAccess(
@@ -4243,6 +4377,62 @@ function sameNormalizedName(a: string, b: string): boolean {
   return key.length > 0 && key === normalizeProductName(b);
 }
 
+/** 1.0.63 (caso real de Pablo): nombre antes del paréntesis final
+ * de un ingrediente de la dieta («Pescado blanco (merluza,
+ * bacalao,Rosada,rape,tilapia…)» -> «Pescado blanco»; también
+ * «ke fi r (natural)» -> «ke fi r», que normaliza a «kefir»).
+ * Solo si la nota va al final y trae algo (ejemplos, comas, «…»):
+ * texto tras el paréntesis o nota vacía no es esta forma y no se
+ * adivina. La base es TODO lo de antes del paréntesis: «Salsa
+ * yogur (casera)» tiene base «Salsa yogur», nunca «yogur». */
+function parentheticalBaseName(name: string): string | null {
+  const cleaned = cleanProductName(name);
+  const match = cleaned.match(/^(.+?)\s*[\(\[\{]([\s\S]*)[\)\]\}][\s.:;]*$/);
+  if (!match) return null;
+  const base = match[1]!.trim().replace(/[,;:]+$/, "").trim();
+  const note = match[2]!.trim();
+  if (!base || !note) return null;
+  if (!/[\p{L}\p{N}]/u.test(base)) return null;
+  if (!/[\p{L}\p{N}…]/u.test(note)) return null;
+  const baseKey = normalizeProductName(base);
+  if (!baseKey || baseKey === normalizeProductName(cleaned)) return null;
+  return base;
+}
+
+/** 1.0.63: producto registrado al que se vincula solo un nombre.
+ * - Nombre exacto único: ese (como siempre, «ke fi r» = «kefir»).
+ * - Sin exacto y con nota entre paréntesis: el único producto
+ *   con el nombre de antes del paréntesis, SOLO si ningún otro
+ *   producto registrado comparte esa base con otra nota
+ *   («Yogur» + «Yogur (natural)» registrados: «Yogur (griego)»
+ *   no se adivina, la nota distingue entre registrados).
+ * - Varios exactos o varios con la base: null, no se adivina.
+ * Espejo obligatorio del cliente. */
+function resolveUniqueProductByName<T extends { name: string }>(
+  products: T[],
+  name: string,
+): { product: T; via: "exact" | "paren" } | null {
+  const key = normalizeProductName(name);
+  if (!key) return null;
+  const exact = products.filter(
+    (prod) => normalizeProductName(prod.name) === key,
+  );
+  if (exact.length === 1) return { product: exact[0]!, via: "exact" };
+  if (exact.length > 1) return null;
+  const base = parentheticalBaseName(name);
+  if (!base) return null;
+  const baseKey = normalizeProductName(base);
+  const pool = products.filter((prod) => {
+    if (normalizeProductName(prod.name) === baseKey) return true;
+    const prodBase = parentheticalBaseName(prod.name);
+    return prodBase != null && normalizeProductName(prodBase) === baseKey;
+  });
+  if (pool.length !== 1) return null;
+  const product = pool[0]!;
+  if (normalizeProductName(product.name) !== baseKey) return null;
+  return { product, via: "paren" };
+}
+
 /** Marca igual: clave no vacía coincidente, o las dos sin marca.
  * Una marca de pura puntuación no es «sin marca». */
 function sameNormalizedBrand(
@@ -5347,13 +5537,25 @@ async function computeMealDeductions(
           .limit(1000)
       : [];
   if (plan.householdId != null && householdProducts.length > 0) {
+    const effectiveNames = ingredients.map((ing) => {
+      const alts = parseAlternatives(ing.alternatives);
+      const effAlt =
+        alts.length > 0 ? alts[effectiveAltIndex(ing)] : undefined;
+      return effAlt?.name ?? ing.ingredientName;
+    });
     const effectiveKeys = new Set(
-      ingredients.map((ing) => {
-        const alts = parseAlternatives(ing.alternatives);
-        const effAlt =
-          alts.length > 0 ? alts[effectiveAltIndex(ing)] : undefined;
-        return normalizeProductName(effAlt?.name ?? ing.ingredientName);
-      }),
+      effectiveNames.map((name) => normalizeProductName(name)),
+    );
+    // 1.0.63: también son candidatos el producto de antes del
+    // paréntesis («Pescado blanco») y cualquier variante
+    // registrada con esa base («Pescado blanco (merluza)»): la
+    // resolución del paréntesis los necesita bloqueados/releídos
+    // para no adivinar si la nota distingue entre registrados.
+    const effectiveBaseKeys = new Set(
+      effectiveNames
+        .map((name) => parentheticalBaseName(name))
+        .filter((base): base is string => base != null)
+        .map((base) => normalizeProductName(base)),
     );
     const linkedIds = new Set(
       ingredients
@@ -5361,11 +5563,17 @@ async function computeMealDeductions(
         .filter((v): v is number => v != null),
     );
     const candidateIds = householdProducts
-      .filter(
-        (prod) =>
-          linkedIds.has(prod.id) ||
-          effectiveKeys.has(normalizeProductName(prod.name)),
-      )
+      .filter((prod) => {
+        if (linkedIds.has(prod.id)) return true;
+        const prodKey = normalizeProductName(prod.name);
+        if (effectiveKeys.has(prodKey) || effectiveBaseKeys.has(prodKey))
+          return true;
+        const prodBase = parentheticalBaseName(prod.name);
+        return (
+          prodBase != null &&
+          effectiveBaseKeys.has(normalizeProductName(prodBase))
+        );
+      })
       .map((prod) => prod.id)
       .sort((a, b) => a - b);
     if (candidateIds.length > 0) {
@@ -5405,14 +5613,13 @@ async function computeMealDeductions(
   const ingProductById = new Map(
     [...householdProducts, ...extraLinked].map((p) => [p.id, p]),
   );
-  const uniqueByName = (name: string) => {
-    const key = normalizeProductName(name);
-    if (!key) return null;
-    const matches = householdProducts.filter(
-      (p) => normalizeProductName(p.name) === key,
-    );
-    return matches.length === 1 ? matches[0]! : null;
-  };
+  // 1.0.63: exacto único o, sin exacto, único de antes del
+  // paréntesis sin variante que distinga (ver
+  // resolveUniqueProductByName). «Ke fi r» ya era exacto a
+  // «kefir» por normalización; «ke fi r (natural)» entra por la
+  // base.
+  const resolvedByName = (name: string) =>
+    resolveUniqueProductByName(householdProducts, name);
   for (const ing of ingredients) {
     // Decisión 5: la alternativa de ESTA comida manda sobre la de
     // la receta (nombre, cantidad y unidad de esa opción).
@@ -5439,8 +5646,17 @@ async function computeMealDeductions(
     // renombrar. Por contención nunca.
     const linkedRaw =
       ing.productId != null ? ingProductById.get(ing.productId) : undefined;
+    const resolved = resolvedByName(effName);
     const linkedNameOk = (() => {
       if (!linkedRaw) return false;
+      // 1.0.63: vinculado al producto al que el nombre se resuelve
+      // solo (exacto o base del paréntesis única sin variante que
+      // distinga) vale sin confirmación expresa. Si luego se
+      // registra una variante que distingue, la resolución deja
+      // de dar ese producto y el vínculo guardado solo sigue si
+      // la pareja se confirmó expresamente (abajo): el
+      // auto-vínculo por paréntesis no confirma la pareja.
+      if (resolved && resolved.product.id === linkedRaw.id) return true;
       const effKey = normalizeProductName(effName);
       const prodKey = normalizeProductName(linkedRaw.name);
       // Nombre de pura puntuación: solo el idéntico es «el mismo
@@ -5466,8 +5682,7 @@ async function computeMealDeductions(
       linkedRaw && linkedRaw.householdId === plan.householdId && linkedNameOk
         ? linkedRaw
         : undefined;
-    const exactProduct = linked ?? uniqueByName(effName);
-    const product = exactProduct;
+    const product = linked ?? resolved?.product ?? null;
     if (!product) {
       if (
         linkedRaw &&
@@ -5507,8 +5722,12 @@ async function computeMealDeductions(
           .update(schema.recipeIngredients)
           .set({
             productId: product.id,
-            linkConfirmed: 1,
-            linkConfirmedProductName: product.name,
+            // Por paréntesis no se confirma la pareja (ver
+            // resolveIngredientInput): si aparece una variante
+            // que distingue, avisará en vez de adivinar.
+            linkConfirmed: resolved?.via === "paren" ? 0 : 1,
+            linkConfirmedProductName:
+              resolved?.via === "paren" ? null : product.name,
           })
           .where(eq(schema.recipeIngredients.id, ing.id))
           .returning({ id: schema.recipeIngredients.id });
@@ -5524,20 +5743,48 @@ async function computeMealDeductions(
             : `${cleanProductName(effName)}: estaba vinculado a «${wrongName}», que es otro producto; se ha vinculado solo a «${product.name}», pero esta vez no se ha descontado nada. No se ha tocado «${wrongName}»`
           : `${cleanProductName(effName)}: estaba vinculado a «${wrongName}», que es otro producto; no se ha podido re-vincular solo a «${product.name}» y se reintentará. No se ha tocado «${wrongName}»`;
     } else if (
-      linked &&
-      ing.linkConfirmed !== 1 &&
-      sameNormalizedName(effName, linked.name)
+      effIdx === ing.selectedAlternative &&
+      resolved &&
+      product.id === resolved.product.id
     ) {
-      // Nombre exacto con la bandera vieja sin confirmar (p. ej.
-      // acentos o puntuación que la migración no vio): se cura la
-      // bandera para que deje de parecer un vínculo dudoso.
-      try {
-        await db
-          .update(schema.recipeIngredients)
-          .set({ linkConfirmed: 1, linkConfirmedProductName: linked.name })
-          .where(eq(schema.recipeIngredients.id, ing.id));
-      } catch (err) {
-        console.error("No se pudo curar la bandera de vínculo", err);
+      // 1.0.63: el ingrediente ya registrado se vincula solo y
+      // queda guardado (exacto único o base del paréntesis única
+      // sin variante que distinga), para que deje de salir «sin
+      // registrar» también en el detalle. Solo la opción elegida
+      // en la receta: el override de una comida no reescribe la
+      // receta. Por paréntesis la pareja no se confirma (si
+      // aparece una variante que distingue, avisará); una
+      // confirmación expresa ya guardada para esta pareja no se
+      // degrada. Nombre exacto con la bandera vieja sin confirmar
+      // se cura como hasta ahora.
+      const keepConfirmed =
+        ing.linkConfirmed === 1 &&
+        linkedRaw?.id === product.id &&
+        ing.linkConfirmedProductName != null &&
+        sameNormalizedName(ing.linkConfirmedProductName, product.name);
+      const nextConfirmed = keepConfirmed
+        ? 1
+        : resolved.via === "paren"
+          ? 0
+          : 1;
+      const nextConfirmedName = nextConfirmed === 1 ? product.name : null;
+      if (
+        ing.productId !== product.id ||
+        ing.linkConfirmed !== nextConfirmed ||
+        (ing.linkConfirmedProductName ?? null) !== nextConfirmedName
+      ) {
+        try {
+          await db
+            .update(schema.recipeIngredients)
+            .set({
+              productId: product.id,
+              linkConfirmed: nextConfirmed,
+              linkConfirmedProductName: nextConfirmedName,
+            })
+            .where(eq(schema.recipeIngredients.id, ing.id));
+        } catch (err) {
+          console.error("No se pudo vincular solo el ingrediente", err);
+        }
       }
     }
     const portionOf = (memberId: number) =>
@@ -5862,6 +6109,250 @@ async function normalizeEntries(
   });
 }
 
+
+// ---------- Reparación 1.0.63: descuento ya hecho en parte ----------
+// Caso de Pablo: la cena de ayer se descontó sola en parte
+// (ensalada y patata sí; «Pescado blanco (merluza,…)» quedó en
+// skipped por el nombre con ejemplos). Al actualizar el servidor
+// y leer el estado, esa comida queda bien sin acción manual: se
+// completa SOLO lo que faltó por ese nombre, una sola vez.
+//
+// Criterio acotado (documentado para Pablo):
+// - Solo comidas ya descontadas (automáticamente al pasar el día
+//   o preparadas a mano), no marcadas «no se hizo», y cuyo
+//   descuento fue en los últimos 30 días. No se toca histórico
+//   viejo: solo se completa un descuento que ya se hizo hace
+//   poco (el automático ya pasó el corte autoDeductSince en su
+//   día; en el manual, ese ingrediente quedó saltado por el
+//   nombre y no hubo corrección suya que respetar).
+// - Solo entradas de skipped cuyo nombre lleva la nota entre
+//   paréntesis y hoy se resuelve solo a un único producto por la
+//   base, sin exacto ni variante que distinga.
+// - El producto ya existía cuando se descontó la comida
+//   (createdAt <= momento del descuento): un producto registrado mucho
+//   después no descuenta comidas de antes en silencio; su stock
+//   puede ser compra nueva.
+// - La cantidad se recalcula de la receta y los comensales de
+//   ahora (el registro viejo no guardaba la cantidad de lo
+//   saltado) y se resta lo que ya constaba en wanted para ese
+//   producto: ensalada/patata no se re-descuentan y reabrir la
+//   app no descuenta dos veces (la entrada de skipped se quita y
+//   wanted pasa a incluir el pescado).
+// - Queso feta sin producto y AOVE en unidad no comparable no
+//   entran: quedan con su aviso claro en skipped.
+const PAREN_REPAIR_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+
+function skippedParenCandidateNames(entry: string): string[] {
+  const names = [entry];
+  let idx = entry.indexOf(": ");
+  while (idx >= 0) {
+    names.push(entry.slice(0, idx));
+    idx = entry.indexOf(": ", idx + 2);
+  }
+  return names.filter((name) => parentheticalBaseName(name) != null);
+}
+
+async function parenRepairCandidates(
+  tx: Tx,
+  plan: typeof schema.mealPlans.$inferSelect,
+  record: AutoDeduction,
+  opts?: { allowFuture?: boolean },
+): Promise<
+  Array<{ product: ProductRow; skippedEntries: string[] }>
+> {
+  const deductedAt = plan.preparedAt ?? plan.autoDeductedAt;
+  if (plan.householdId == null || deductedAt == null) {
+    return [];
+  }
+  if (!opts?.allowFuture && plan.preparedAt == null && plan.date > madridToday()) return [];
+  if (deductedAt.getTime() < Date.now() - PAREN_REPAIR_WINDOW_MS) {
+    return [];
+  }
+  const entries = record.skipped.filter(
+    (entry) => skippedParenCandidateNames(entry).length > 0,
+  );
+  if (entries.length === 0) return [];
+  const productRows = await tx
+    .select()
+    .from(schema.products)
+    .where(eq(schema.products.householdId, plan.householdId))
+    .orderBy(schema.products.id)
+    .limit(1000);
+  const byProduct = new Map<
+    number,
+    { product: ProductRow; skippedEntries: string[] }
+  >();
+  for (const entry of entries) {
+    for (const name of skippedParenCandidateNames(entry)) {
+      const resolved = resolveUniqueProductByName(productRows, name);
+      if (!resolved || resolved.via !== "paren") continue;
+      // Registrado después del descuento: no se completa en
+      // silencio (ver criterio arriba).
+      if (resolved.product.createdAt > deductedAt) continue;
+      const prev = byProduct.get(resolved.product.id);
+      if (prev) prev.skippedEntries.push(entry);
+      else
+        byProduct.set(resolved.product.id, {
+          product: resolved.product,
+          skippedEntries: [entry],
+        });
+      break;
+    }
+  }
+  return [...byProduct.values()];
+}
+
+/** Lo que falta por descontar de los candidatos de arriba para
+ * los comensales actuales de la comida, y qué entradas de
+ * skipped quedan reparadas (también si ya constaba todo en
+ * wanted y solo el aviso estaba viejo). */
+async function parenRepairAdditions(
+  tx: Tx,
+  plan: typeof schema.mealPlans.$inferSelect,
+  record: AutoDeduction,
+  opts?: { allowFuture?: boolean },
+): Promise<{
+  additions: Map<number, DeductionEntry>;
+  byMemberAdditions: Map<number, DeductionEntry[]>;
+  removedByMemberAdditions: Map<number, DeductionEntry[]>;
+  repairedSkipped: string[];
+}> {
+  const additions = new Map<number, DeductionEntry>();
+  const byMemberAdditions = new Map<number, DeductionEntry[]>();
+  const removedByMemberAdditions = new Map<number, DeductionEntry[]>();
+  const repairedSkipped: string[] = [];
+  const candidates = await parenRepairCandidates(tx, plan, record, opts);
+  if (candidates.length === 0) {
+    return {
+      additions,
+      byMemberAdditions,
+      removedByMemberAdditions,
+      repairedSkipped,
+    };
+  }
+  const calc = await computeMealDeductions(tx, plan);
+  const wanted = recordWanted(record);
+  for (const { product, skippedEntries } of candidates) {
+    const total = calc.totals.get(product.id);
+    if (!total) continue;
+    let wantedQty = 0;
+    let convertible = true;
+    for (const entry of wanted.filter((e) => e.productId === product.id)) {
+      const converted = convertForProduct(
+        entry.quantity,
+        entry.unit,
+        total.unit,
+        product,
+      );
+      if (converted == null) {
+        convertible = false;
+        break;
+      }
+      wantedQty += converted;
+    }
+    if (!convertible) continue;
+    const additionQty = total.quantity - wantedQty;
+    repairedSkipped.push(...skippedEntries);
+    if (additionQty <= 1e-9) continue;
+    additions.set(product.id, {
+      productId: product.id,
+      name: product.name,
+      quantity: additionQty,
+      unit: total.unit,
+    });
+    if (record.byMember) {
+      for (const [memberId, shares] of calc.byMember) {
+        const share = shares.find((e) => e.productId === product.id);
+        if (!share) continue;
+        let recordedQty = 0;
+        for (const entry of (record.byMember[String(memberId)] ?? []).filter(
+          (e) => e.productId === product.id,
+        )) {
+          recordedQty +=
+            convertForProduct(entry.quantity, entry.unit, total.unit, product) ??
+            0;
+        }
+        const memberAddition = share.quantity - recordedQty;
+        if (memberAddition > 1e-9) {
+          const list = byMemberAdditions.get(memberId) ?? [];
+          list.push({
+            productId: product.id,
+            name: product.name,
+            quantity: memberAddition,
+            unit: total.unit,
+          });
+          byMemberAdditions.set(memberId, list);
+        }
+      }
+    }
+  }
+  // Quien se desapuntó antes de completar el descuento tiene su
+  // parte guardada sin este ingrediente: se completa también esa
+  // parte guardada (sin descontarla ahora), para que al volver a
+  // apuntarse descuente lo suyo una vez y no se pierda.
+  if (record.removedByMember) {
+    for (const [memberIdText, removedShares] of Object.entries(
+      record.removedByMember,
+    )) {
+      const memberId = Number(memberIdText);
+      if (!Number.isInteger(memberId) || memberId <= 0) continue;
+      const memberCalc = await computeMealDeductions(tx, plan, [memberId]);
+      for (const { product } of candidates) {
+        const total = memberCalc.totals.get(product.id);
+        if (!total) continue;
+        let removedQty = 0;
+        for (const entry of removedShares.filter(
+          (e) => e.productId === product.id,
+        )) {
+          removedQty +=
+            convertForProduct(
+              entry.quantity,
+              entry.unit,
+              total.unit,
+              product,
+            ) ?? 0;
+        }
+        const additionQty = total.quantity - removedQty;
+        if (additionQty > 1e-9) {
+          const list = removedByMemberAdditions.get(memberId) ?? [];
+          list.push({
+            productId: product.id,
+            name: product.name,
+            quantity: additionQty,
+            unit: total.unit,
+          });
+          removedByMemberAdditions.set(memberId, list);
+        }
+      }
+    }
+  }
+  return {
+    additions,
+    byMemberAdditions,
+    removedByMemberAdditions,
+    repairedSkipped,
+  };
+}
+
+function mergeByMemberAdditions(
+  byMember: Record<string, DeductionEntry[]> | undefined,
+  additions: Map<number, DeductionEntry[]>,
+): Record<string, DeductionEntry[]> | undefined {
+  if (!byMember) return undefined;
+  const out: Record<string, DeductionEntry[]> = {};
+  for (const [memberId, entries] of Object.entries(byMember)) {
+    out[memberId] = entries.map((e) => ({ ...e }));
+  }
+  for (const [memberId, entries] of additions) {
+    out[String(memberId)] = mergeEntries(
+      out[String(memberId)] ?? [],
+      entries,
+      1,
+    );
+  }
+  return out;
+}
+
 /** Ajuste de inventario al cambiar comensales de una comida ya
  * descontada o «no se hizo» (N-A3/N-A4, decisiones 9 y 12).
  * - Quien sale devuelve su parte SEGÚN EL REGISTRO guardado
@@ -5980,6 +6471,41 @@ async function adjustDeductionForParticipantChange(
     const restored = removedByMember.get(memberId);
     if (restored && restored.length > 0) {
       for (const e of restored) addDelta(e, 1);
+      // 1.0.63: si se desapuntó antes de completar el descuento
+      // del nombre con paréntesis, su parte guardada no trae ese
+      // ingrediente; al volver se añade solo esa parte (la de los
+      // demás la completa la reparación al leer el estado).
+      const candidates = await parenRepairCandidates(tx, current, record);
+      if (candidates.length > 0) {
+        const calc = await computeMealDeductions(tx, current, [memberId]);
+        for (const { product } of candidates) {
+          const total = calc.totals.get(product.id);
+          if (!total) continue;
+          let restoredQty = 0;
+          for (const entry of restored.filter(
+            (e) => e.productId === product.id,
+          )) {
+            restoredQty +=
+              convertForProduct(
+                entry.quantity,
+                entry.unit,
+                total.unit,
+                product,
+              ) ?? 0;
+          }
+          const additionQty = total.quantity - restoredQty;
+          if (additionQty > 1e-9) {
+            const addition = {
+              productId: product.id,
+              name: product.name,
+              quantity: additionQty,
+              unit: total.unit,
+            };
+            addDelta(addition, 1);
+            restored.push(addition);
+          }
+        }
+      }
       byMember.set(memberId, restored);
       removedByMember.delete(memberId);
       continue;
@@ -6256,6 +6782,145 @@ async function autoDeductPastMeals(
   }
 }
 
+
+/** 1.0.63: completa una sola vez el descuento automático ya
+ * hecho en parte por el nombre con ejemplos entre paréntesis
+ * (criterio acotado en parenRepairCandidates). Idempotente:
+ * reabrir la app no re-descuenta lo ya completado ni lo que ya
+ * constaba (ensalada/patata del caso de Pablo). */
+async function repairParenSkippedDeductions(
+  db: Db,
+  householdId: number,
+): Promise<void> {
+  const today = madridToday();
+  const windowStart = new Date(Date.now() - PAREN_REPAIR_WINDOW_MS);
+  const plans = await db
+    .select()
+    .from(schema.mealPlans)
+    .where(
+      and(
+        eq(schema.mealPlans.householdId, householdId),
+        or(
+          gte(schema.mealPlans.autoDeductedAt, windowStart),
+          gte(schema.mealPlans.preparedAt, windowStart),
+        ),
+        isNull(schema.mealPlans.notMadeAt),
+        or(
+          lte(schema.mealPlans.date, today),
+          isNotNull(schema.mealPlans.preparedAt),
+        ),
+        // Solo registros que pueden traer la nota entre
+        // paréntesis en skipped: el tope no se llena de comidas
+        // recientes sin nada que reparar.
+        sql`(${schema.mealPlans.deduction} LIKE '%(%' OR ${schema.mealPlans.autoDeduction} LIKE '%(%')`,
+      ),
+    )
+    .orderBy(schema.mealPlans.date)
+    .limit(500);
+  for (const plan of plans) {
+    const record0 = planDeductionRecord(plan);
+    if (
+      !record0.skipped.some(
+        (entry) => skippedParenCandidateNames(entry).length > 0,
+      )
+    ) {
+      continue;
+    }
+    try {
+      await db.transaction(async (tx) => {
+        const lockedRows = await tx
+          .select()
+          .from(schema.mealPlans)
+          .where(eq(schema.mealPlans.id, plan.id))
+          .for("update")
+          .limit(1);
+        const locked = lockedRows[0];
+        const lockedDeductedAt = locked?.preparedAt ?? locked?.autoDeductedAt;
+        if (
+          !locked ||
+          locked.householdId !== householdId ||
+          lockedDeductedAt == null ||
+          locked.notMadeAt != null ||
+          (locked.preparedAt == null && locked.date > madridToday()) ||
+          lockedDeductedAt.getTime() <
+            Date.now() - PAREN_REPAIR_WINDOW_MS
+        ) {
+          return;
+        }
+        const record = planDeductionRecord(locked);
+        const {
+          additions,
+          byMemberAdditions,
+          removedByMemberAdditions,
+          repairedSkipped,
+        } = await parenRepairAdditions(tx, locked, record);
+        if (additions.size === 0 && repairedSkipped.length === 0) return;
+        const applied = await applyDeduction(tx, additions, {
+          householdId,
+          memberId: locked.createdBy,
+          note: `Descuento completado de «${locked.dishName}» (nombre con ejemplos entre paréntesis)`,
+        });
+        const nextRecord: AutoDeduction = {
+          deducted: mergeEntries(record.deducted, applied.deducted, 1),
+          skipped: [
+            ...new Set([
+              ...record.skipped.filter(
+                (entry) => !repairedSkipped.includes(entry),
+              ),
+              ...applied.shortfall.map(shortfallText),
+            ]),
+          ],
+          shortfall: mergeEntries(record.shortfall, applied.shortfall, 1),
+          wanted: mergeEntries(
+            recordWanted(record),
+            [...additions.values()],
+            1,
+          ),
+          ...(record.byMember
+            ? {
+                byMember: mergeByMemberAdditions(
+                  record.byMember,
+                  byMemberAdditions,
+                ),
+              }
+            : {}),
+          ...(record.removedByMember
+            ? {
+                removedByMember: mergeByMemberAdditions(
+                  record.removedByMember,
+                  removedByMemberAdditions,
+                ),
+              }
+            : {}),
+          ...(record.legacy ? { legacy: true } : {}),
+        };
+        await tx
+          .update(schema.mealPlans)
+          .set({
+            deduction: JSON.stringify(nextRecord),
+            ...(locked.autoDeductedAt != null
+              ? { autoDeduction: JSON.stringify(nextRecord) }
+              : {}),
+          })
+          .where(eq(schema.mealPlans.id, locked.id));
+        if (applied.deducted.length > 0 || applied.shortfall.length > 0) {
+          await tx.insert(schema.activityLog).values({
+            householdId,
+            memberId: locked.createdBy,
+            type: "meal",
+            description: `Se ha completado el descuento de «${locked.dishName}»${applied.deducted.length ? ` (${applied.deducted.map((d) => `${d.name} −${d.quantity} ${d.unit}`).join(", ")})` : ""}: estaba sin descontar por el nombre con ejemplos entre paréntesis${applied.shortfall.length ? `; faltó por descontar: ${applied.shortfall.map((d) => `${d.name} ${d.quantity} ${d.unit}`).join(", ")} (no había bastante)` : ""}`,
+          });
+        }
+      });
+    } catch (err) {
+      console.error(
+        `[reparación-paréntesis] no se pudo completar la comida ${plan.id}:`,
+        err instanceof Error ? err.message : err,
+      );
+    }
+  }
+}
+
 // Campos de producto reutilizados al crear (también desde la compra).
 const productFields = {
   name: nameField,
@@ -6349,20 +7014,39 @@ async function sameNameProductWarning(
     (r) => r.id !== excludeId && normalizeProductName(r.name) === key,
   );
   const other = others[0];
-  if (!other) return null;
+  if (!other) {
+    // 1.0.63: registrar una variante con la misma base
+    // («Pescado blanco (merluza)» habiendo «Pescado blanco», o al
+    // revés) hace que la nota entre paréntesis distinga: un
+    // ingrediente «Pescado blanco (merluza,…)» ya no se vinculará
+    // solo y habrá que elegir. Se avisa, no se impide.
+    const base = parentheticalBaseName(name);
+    const baseKey = normalizeProductName(base ?? name);
+    if (!baseKey) return null;
+    const variant = rows.find((r) => {
+      if (r.id === excludeId) return false;
+      if (normalizeProductName(r.name) === baseKey) return true;
+      const rowBase = parentheticalBaseName(r.name);
+      return rowBase != null && normalizeProductName(rowBase) === baseKey;
+    });
+    if (!variant) return null;
+    return `Ya había un producto «${variant.name}» en este hogar. Ahora la nota entre paréntesis distinguirá entre «${variant.name}» y «${name}»: un ingrediente con ejemplos entre paréntesis ya no se vinculará solo y habrá que elegir cuál en la compra y en las recetas.`;
+  }
   // B2 (1.0.60): si ya había más de uno, se dice cuántos habrá
   // de verdad, no «ahora habrá dos» cuando ya los había.
   const total = others.length + 1;
   return `Ya había un producto «${other.name}»${other.brand ? ` (${other.brand})` : ""} en este hogar. Ahora habrá ${total} «${name}» y habrá que elegir cuál en la compra y en las recetas.`;
 }
 
-async function uniqueProductByName(
+/** 1.0.63: producto al que un nombre se vincula solo en este
+ * hogar (exacto único o base del paréntesis única sin variante
+ * que distinga), o null si no hay o sería adivinar. */
+async function resolvedProductByName(
   exec: DbLike,
   householdId: number,
   name: string,
 ) {
-  const key = normalizeProductName(name);
-  if (!key) return null;
+  if (!normalizeProductName(name)) return null;
   // B2 (1.0.61): orden por id; con el tope, el aviso nombra
   // siempre el mismo producto y el duplicado exacto no depende
   // del orden que devuelva la base.
@@ -6372,10 +7056,16 @@ async function uniqueProductByName(
     .where(eq(schema.products.householdId, householdId))
     .orderBy(schema.products.id)
     .limit(1000);
-  const matches = rows.filter(
-    (p) => normalizeProductName(p.name) === key,
-  );
-  return matches.length === 1 ? matches[0]! : null;
+  return resolveUniqueProductByName(rows, name);
+}
+
+async function uniqueProductByName(
+  exec: DbLike,
+  householdId: number,
+  name: string,
+) {
+  const resolved = await resolvedProductByName(exec, householdId, name);
+  return resolved?.product ?? null;
 }
 
 // v1.0.54 (petición de Pablo): origen de una fila de la compra
@@ -6446,19 +7136,15 @@ async function linkPendingShoppingItems(
     .where(eq(schema.products.householdId, householdId))
     .orderBy(schema.products.id)
     .limit(1000);
-  const byName = new Map<string, typeof productRows>();
-  for (const prod of productRows) {
-    const key = normalizeProductName(prod.name);
-    if (!key) continue;
-    const list = byName.get(key);
-    if (list) list.push(prod);
-    else byName.set(key, [prod]);
-  }
   for (const row of freeRows) {
     if (!row.freeName) continue;
-    const matches = byName.get(normalizeProductName(row.freeName));
-    if (!matches || matches.length !== 1) continue;
-    const prod = matches[0]!;
+    // 1.0.63: también la fila con la lista de ejemplos entre
+    // paréntesis («Pescado blanco (merluza,…)») se vincula sola
+    // al único «Pescado blanco» si no hay exacto ni variante que
+    // distinga; «ke fi r» ya entraba por exacto normalizado.
+    const resolved = resolveUniqueProductByName(productRows, row.freeName);
+    if (!resolved) continue;
+    const prod = resolved.product;
     // S-H1: solo se vincula si la unidad de la fila convierte a la
     // del producto (con puente de envase). «1 unidades» de AOVE
     // contra un producto en ml se queda libre con su unidad: la
@@ -6691,6 +7377,10 @@ export const Actions = {
       await resolveExpiredProposals(db, hid);
       // Descuento automático de comidas pasadas (v1.0.52).
       await autoDeductPastMeals(db, hid);
+      // 1.0.63: completar el descuento ya hecho en parte por el
+      // nombre con ejemplos entre paréntesis (pescado de Pablo),
+      // una sola vez y con criterio acotado.
+      await repairParenSkippedDeductions(db, hid);
       // v1.0.54: vincular filas pendientes cuyo nombre coincide
       // con un único producto registrado (arregla el estado ya
       // guardado de Pablo al actualizar, sin tocar cantidades).
@@ -8967,15 +9657,21 @@ export const Actions = {
             // ninguna marca al añadir: solo se fusiona con la fila
             // ya vinculada a este producto.
             let ambiguousFreeName = false;
+            let householdProductNames: Array<{ id: number; name: string }> =
+              [];
             if (product != null) {
-              const sameName = await tx
-                .select({ name: schema.products.name })
+              householdProductNames = await tx
+                .select({
+                  id: schema.products.id,
+                  name: schema.products.name,
+                })
                 .from(schema.products)
                 .where(eq(schema.products.householdId, hid))
+                .orderBy(schema.products.id)
                 .limit(1000);
               ambiguousFreeName =
                 targetKey.length > 0 &&
-                sameName.filter(
+                householdProductNames.filter(
                   (row) => normalizeProductName(row.name) === targetKey,
                 ).length > 1;
             }
@@ -8983,10 +9679,21 @@ export const Actions = {
               if (product != null && s.productId === product.id) return true;
               if (s.productId != null) return false;
               if (ambiguousFreeName) return false;
+              if (s.freeName == null || targetKey.length === 0) return false;
+              if (normalizeProductName(s.freeName) === targetKey)
+                return true;
+              // 1.0.63: una fila libre vieja con la lista de
+              // ejemplos («Pescado blanco (merluza,…)») es la
+              // misma entrada que el producto «Pescado blanco» al
+              // que se resuelve sola: se suma a esa fila en vez de
+              // duplicar la entrada. Si la resolución es ambigua
+              // o hay variante que distingue, no se la queda nadie.
               return (
-                s.freeName != null &&
-                targetKey.length > 0 &&
-                normalizeProductName(s.freeName) === targetKey
+                product != null &&
+                resolveUniqueProductByName(
+                  householdProductNames,
+                  s.freeName,
+                )?.product.id === product.id
               );
             });
             // Fila a la que sumar: primero la vinculada al producto,
@@ -9285,14 +9992,36 @@ export const Actions = {
         : [];
       const linkedNameById = new Map(linkedProductRows.map((row) => [row.id, row.name]));
       const rowLabels = rows.map((row) => row.productId != null ? linkedNameById.get(row.productId) : row.freeName);
+      // 1.0.63: productos del hogar para resolver nombres con la
+      // lista de ejemplos entre paréntesis al agrupar filas y al
+      // comprobar que el producto es el de la fila.
+      const householdProductRows = rows.some((row) => row.freeName)
+        ? await db
+            .select()
+            .from(schema.products)
+            .where(eq(schema.products.householdId, purchaseHouseholdId))
+            .orderBy(schema.products.id)
+            .limit(1000)
+        : [];
       if (
         rowLabels.some((label) => !label) ||
         new Set(
-          rowLabels.map((label) => {
-            const key = normalizeProductName(label ?? "");
+          rows.map((row, i) => {
+            if (row.productId != null) return `id:${row.productId}`;
+            const label = rowLabels[i] ?? "";
+            // Una fila libre «Pescado blanco (merluza,…)» y otra
+            // ya vinculada a «Pescado blanco» son la misma
+            // entrada si el nombre se resuelve solo a ese
+            // producto; si no, manda el nombre normalizado.
+            const resolved = resolveUniqueProductByName(
+              householdProductRows,
+              label,
+            );
+            if (resolved) return `id:${resolved.product.id}`;
+            const key = normalizeProductName(label);
             return key.length > 0
-              ? key
-              : `raw:${(label ?? "").trim().toLowerCase()}`;
+              ? `name:${key}`
+              : `raw:${label.trim().toLowerCase()}`;
           }),
         ).size > 1
       ) {
@@ -9332,11 +10061,31 @@ export const Actions = {
       // expresa (antes la leche sumaba al AOVE en silencio).
       const targetName = product?.name ?? args.createProduct?.name ?? null;
       const rowName = rowLabels[0] ?? null;
+      // 1.0.63: comprar la fila «Pescado blanco (merluza,…)»
+      // sumando al único «Pescado blanco» (o registrándolo con
+      // ese nombre si aún no hay producto exacto) no es un nombre
+      // distinto que haya que confirmar; con variante que
+      // distingue o varios candidatos sí se sigue preguntando.
+      const parenTargetOk = (() => {
+        if (!targetName || !rowName) return false;
+        if (product) {
+          return (
+            resolveUniqueProductByName(householdProductRows, rowName)
+              ?.product.id === product.id
+          );
+        }
+        const base = parentheticalBaseName(rowName);
+        if (!base || !sameNormalizedName(base, targetName)) return false;
+        return !householdProductRows.some((row) =>
+          sameNormalizedName(row.name, rowName),
+        );
+      })();
       if (
         targetName &&
         rowName &&
         !sameNormalizedName(targetName, rowName) &&
         targetName.trim().toLowerCase() !== rowName.trim().toLowerCase() &&
+        !parenTargetOk &&
         args.confirmDifferentName !== true
       ) {
         throw new Error(
@@ -9828,7 +10577,36 @@ export const Actions = {
             args.ingredients.map((i) => i.productId),
           );
           const recipeHouseholdId = args.householdId;
-          const resolvedIngredients = args.ingredients.map((i) => resolveIngredientInput(i, i.productId != null ? productUnits.get(i.productId) : null));
+          // 1.0.63: auto-vínculo al crear/importar (nombre exacto
+          // único o base del paréntesis única sin variante que
+          // distinga). El producto auto-vinculado entra en
+          // productUnits para revalidarlo dentro de la
+          // transacción como los vinculados a mano.
+          const autoLinkProducts =
+            args.ingredients.length > 0
+              ? await householdProductsForAutoLink(db, recipeHouseholdId)
+              : [];
+          const resolvedIngredients = args.ingredients.map((i) => {
+            const prep = prepareIngredientAutoLink(i, autoLinkProducts);
+            if (prep.product && !productUnits.has(prep.product.id)) {
+              productUnits.set(prep.product.id, {
+                name: prep.product.name,
+                unit: prep.product.unit,
+                packageQuantity: prep.product.packageQuantity,
+                packageUnit: prep.product.packageUnit,
+              });
+            }
+            return resolveIngredientInput(
+              prep.input,
+              prep.product ??
+                (i.productId != null
+                  ? productUnits.get(i.productId)
+                  : null),
+              false,
+              null,
+              prep.autoLink,
+            );
+          });
           const storedPhoto = args.photo
             ? await storePhotoWithThumbnail(ctx, db, account.id, args.photo, "recipes")
             : null;
@@ -10005,6 +10783,13 @@ export const Actions = {
         (args.ingredients ? await db.select().from(schema.recipeIngredients).where(eq(schema.recipeIngredients.recipeId, args.id)) : [])
           .map((r) => [r.id, r]),
       );
+      const autoLinkProducts =
+        ingredients && ingredients.length > 0
+          ? await householdProductsForAutoLink(
+              db,
+              recipe.householdId as number,
+            )
+          : [];
       const resolvedByInput = ingredients?.map((ing) => {
         const prev = ing.id != null ? existingByIdForConfirm.get(ing.id) : undefined;
         // Alto A1 (1.0.59): la confirmación guardada solo se hereda
@@ -10034,11 +10819,28 @@ export const Actions = {
                 prev.linkConfirmedProductName,
                 productNameNow,
               )));
-        return resolveIngredientInput(
+        const prep = prepareIngredientAutoLink(
           ing,
-          ing.productId != null ? productUnits.get(ing.productId) : null,
+          autoLinkProducts,
+          prev ?? null,
+        );
+        if (prep.product && !productUnits.has(prep.product.id)) {
+          productUnits.set(prep.product.id, {
+            name: prep.product.name,
+            unit: prep.product.unit,
+            packageQuantity: prep.product.packageQuantity,
+            packageUnit: prep.product.packageUnit,
+          });
+        }
+        return resolveIngredientInput(
+          prep.input,
+          prep.product ??
+            (ing.productId != null
+              ? productUnits.get(ing.productId)
+              : null),
           previouslyConfirmed,
           prev ?? null,
+          prep.autoLink,
         );
       });
       let newPhotoKey: string | null = null;
@@ -10753,7 +11555,10 @@ export const Actions = {
       // descontaba nada aunque el producto estuviera en casa.
       // Auto-vínculo: si hay un producto del mismo grupo con el mismo
       // nombre normalizado, se vincula; si no existe, queda null.
-      const matchedProduct = await uniqueProductByName(db, recipe.householdId as number, chosen.name);
+      // 1.0.63: también por la base del paréntesis («Pescado
+      // blanco (merluza,…)» -> «Pescado blanco» único).
+      const matchedResolved = await resolvedProductByName(db, recipe.householdId as number, chosen.name);
+      const matchedProduct = matchedResolved?.product ?? null;
       // C-A2 (v1.0.44 fase 2, M1): la unidad guardada es siempre la
       // del producto re-vinculado. Si la alternativa viene en otra
       // unidad convertible, la cantidad se convierte; si no se puede
@@ -10850,10 +11655,17 @@ export const Actions = {
               // vincula el de la opción elegida, si existe en el
               // grupo; si no, queda sin registrar.
               productId: altProductId,
-              // El auto-vínculo es por nombre exacto: confirmado.
-              linkConfirmed: altProductId != null ? 1 : 0,
+              // El auto-vínculo exacto se confirma; el de la base
+              // del paréntesis no confirma la pareja (si aparece
+              // una variante que distingue, avisará).
+              linkConfirmed:
+                altProductId != null && matchedResolved?.via !== "paren"
+                  ? 1
+                  : 0,
               linkConfirmedProductName:
-                altProductId != null ? (matchedProduct?.name ?? null) : null,
+                altProductId != null && matchedResolved?.via !== "paren"
+                  ? (matchedProduct?.name ?? null)
+                  : null,
             })
             .where(eq(schema.recipeIngredients.id, ing.id));
         // Las porciones son de cada alternativa (M-04): no se
@@ -12066,14 +12878,57 @@ export const Actions = {
           // se avisa de que es una reconstrucción.
           let wantedEntries = recordWanted(record);
           let byMember = record.byMember;
+          let removedByMember = record.removedByMember;
           const legacyWarning = legacyRecordWarning(current, record);
           const calcSkipped: string[] = [];
+          let legacyRecomputed = false;
           if (record.legacy && current.recipeId != null) {
             const calc = await computeMealDeductions(tx, current);
             calcSkipped.push(...calc.skipped);
             if (calc.totals.size > 0) {
               wantedEntries = [...calc.totals.values()];
               byMember = byMemberRecord(calc.byMember);
+              legacyRecomputed = true;
+            }
+          }
+          // 1.0.63: «no se hizo» antes de completar el descuento
+          // del nombre con paréntesis y luego «sí se hizo» también
+          // descuenta ese ingrediente una sola vez (con el mismo
+          // criterio acotado), sin re-descontar lo demás dos
+          // veces: wanted ya trae ensalada/patata y aquí solo se
+          // suma lo que faltaba. Si el registro heredado se
+          // recalculó entero, ya va incluido y solo se quita el
+          // aviso viejo.
+          let repairedSkipped: string[] = [];
+          if (legacyRecomputed) {
+            const candidates = await parenRepairCandidates(
+              tx,
+              current,
+              record,
+              { allowFuture: true },
+            );
+            repairedSkipped = candidates.flatMap((c) => c.skippedEntries);
+          } else {
+            const repair = await parenRepairAdditions(tx, current, record, {
+              allowFuture: true,
+            });
+            repairedSkipped = repair.repairedSkipped;
+            if (repair.additions.size > 0) {
+              wantedEntries = mergeEntries(
+                wantedEntries,
+                [...repair.additions.values()],
+                1,
+              );
+              byMember = mergeByMemberAdditions(
+                byMember,
+                repair.byMemberAdditions,
+              );
+            }
+            if (repair.removedByMemberAdditions.size > 0) {
+              removedByMember = mergeByMemberAdditions(
+                removedByMember,
+                repair.removedByMemberAdditions,
+              );
             }
           }
           // M2: fusionar entradas del mismo producto (puede haber
@@ -12098,8 +12953,8 @@ export const Actions = {
           const applied = await applyDeduction(tx, wanted, { householdId: current.householdId, memberId: args.memberId ?? null, note: `Sí se hizo «${current.dishName}»: descuento automático` });
           result.deducted = applied.deducted;
           result.shortfall = applied.shortfall;
-          result.skipped = [...new Set([...result.skipped, ...calcSkipped, ...record.skipped.filter((s) => !s.includes("faltaron")), ...(legacyWarning ? [legacyWarning] : []), ...applied.shortfall.map(shortfallText)])];
-          const nextRecord: AutoDeduction = { deducted: applied.deducted, skipped: result.skipped, shortfall: applied.shortfall, wanted: wantedEntries, ...(byMember ? { byMember } : {}), ...(record.removedByMember ? { removedByMember: record.removedByMember } : {}), ...(record.legacy ? { legacy: true } : {}) };
+          result.skipped = [...new Set([...result.skipped, ...calcSkipped, ...record.skipped.filter((s) => !s.includes("faltaron") && !repairedSkipped.includes(s)), ...(legacyWarning ? [legacyWarning] : []), ...applied.shortfall.map(shortfallText)])];
+          const nextRecord: AutoDeduction = { deducted: applied.deducted, skipped: result.skipped, shortfall: applied.shortfall, wanted: wantedEntries, ...(byMember ? { byMember } : {}), ...(removedByMember ? { removedByMember } : {}), ...(record.legacy ? { legacy: true } : {}) };
           await tx.update(schema.mealPlans).set({ notMadeAt: null, autoDeduction: JSON.stringify(nextRecord), deduction: JSON.stringify(nextRecord) }).where(eq(schema.mealPlans.id, current.id));
           await tx.insert(schema.activityLog).values({ householdId: current.householdId, memberId: args.memberId ?? null, type: "meal", description: `«${current.dishName}» sí se hizo: se ha vuelto a descontar del inventario${applied.deducted.length ? ` (${applied.deducted.map((d) => `${d.name} −${d.quantity} ${d.unit}`).join(", ")})` : ""}${applied.shortfall.length ? `; faltó por descontar: ${applied.shortfall.map((d) => `${d.name} ${d.quantity} ${d.unit}`).join(", ")}` : ""}` });
         }
