@@ -108,7 +108,7 @@ eq(health.ok, true, "health.ok");
 eq(health.db, "postgres", "health.db = postgres");
 eq(health.storage, "disk", "health.storage = disk (sin credenciales Supabase)");
 eq(health.actions, 60, "health.actions = 60 (1.0.58: fuera IA, entra setMealAlternative)");
-eq(health.version, "1.0.49", "health.version = 1.0.49 (desde package.json)");
+eq(health.version, "1.0.50", "health.version = 1.0.50 (desde package.json)");
 check("health.codeFingerprint: 12 hex", /^[0-9a-f]{12}$/.test(health.codeFingerprint ?? ""), `(obtenido ${health.codeFingerprint})`);
 check("health.imageEncoder conocido", ["bun", "sharp"].includes(health.imageEncoder), `(obtenido ${health.imageEncoder})`);
 const healthRes = await fetch(`${BASE}/health`);
@@ -2086,7 +2086,7 @@ eq(await stock56(aove56.id), 500, "S-H1: comprar 1 unidades no suma 1 ml");
 const yogur56 = await mkProduct56("Yogur QA56", 4, "unidades");
 await call("addShoppingItem", { freeName: "Yogur QA56 (griego, light)", quantity: 1, unit: "unidades", requestedBy: lucia56Member.id }, luciaToken);
 state56 = await call("getState", { householdId: luciaSeedId }, luciaToken);
-check("decisión 8: la nota entre paréntesis distingue el producto", state56.shoppingItems.some((i) => i.freeName === "Yogur QA56 (griego, light)" && i.productId == null));
+check("1.0.63: sin exacto ni variante, la fila con nota se vincula al único de la base", state56.shoppingItems.some((i) => i.productId === yogur56.id && i.freeName == null));
 // Catálogo: editar producto ajeno no lo copia.
 const ajeno56 = await call("createProduct", { name: "Secreto QA56", category: "Despensa", section: "food", packageQuantity: 100, currentQuantity: 100, unit: "g", householdId: suegraId, memberId: pabloSuegraMember.id }, pabloToken);
 await call("updateProduct", { id: ajeno56.id, notes: "editado por Lucía" }, luciaToken);
@@ -2570,7 +2570,7 @@ st58 = await estado59();
 eq(st58.shoppingItems.find((i) => i.id === fila59.id).productId, yogur59.id, "D3: «Yogur QA59.» se vincula a «Yogur QA59»");
 const filaNota59 = await call("addShoppingItem", { freeName: "Yogur QA59 (griego, light)", quantity: 100, unit: "ml", requestedBy: me58, householdId: hid58 }, tok58);
 st58 = await estado59();
-eq(st58.shoppingItems.find((i) => i.id === filaNota59.id).productId, null, "D3: la nota entre paréntesis sigue separando");
+eq(st58.shoppingItems.find((i) => i.id === filaNota59.id).productId, yogur59.id, "1.0.63: sin exacto ni variante, la nota vincula al único de la base (antes separaba)");
 // Decisión 8: aviso segundo producto mismo nombre
 await mk59("Leche D8 QA59", 1000, "ml", { brand: "Marca A" });
 const segunda59 = await mk59("Leche D8 QA59", 1000, "ml", { brand: "Marca B" });
@@ -2819,6 +2819,242 @@ const pngBit62 = Buffer.from(PNG_1X1, "base64");
 pngBit62.writeUInt32BE(2147483649, 16); pngBit62.writeUInt32BE(10, 20);
 await expectError("B2: PNG con ancho enorme (bit alto) se rechaza por dimensiones", () =>
   mk59("Foto bit QA62", 1, "unidades", { photo: { dataBase64: pngBit62.toString("base64"), mimeType: "image/png" } }));
+
+
+// ---------- 1.0.63: nombre con ejemplos entre paréntesis + kefir ----------
+// Caso real de Pablo: «Pescado blanco (merluza,bacalao,Rosada,rape,
+// tilapia…)» 250 g salía «sin registrar» y no descontaba aunque
+// «Pescado blanco» estaba registrado con 950 g; la cena ya
+// descontada en parte (ensalada/patata sí) se completa al
+// actualizar (probado con base de la versión anterior; aquí quedan
+// los caminos futuros para que no vuelva en ningún ingrediente).
+console.log("== 1.0.63 servidor (paréntesis y kefir) ==");
+const mk63 = mk59;
+const plan63 = (recipeId, dishName, date, mealSlot, participantIds = [me58], extra = {}) =>
+  call("planMeal", { date, mealSlot, recipeId, dishName, participantIds, createdBy: me58, householdId: hid58, ...extra }, tok58);
+// Caso exacto (con sufijo QA63): importar sin productId vincula solo.
+const pescado63 = await call("createProduct", { name: "Pescado blanco QA63", brand: "Consum", category: "Nevera", section: "food", packageQuantity: 475, currentQuantity: 950, unit: "g", householdId: hid58, memberId: me58 }, tok58);
+const ensalada63 = await mk63("Ensalada QA63", 2, "ración");
+const patata63 = await mk63("Patata QA63", 1000, "g");
+const aove63 = await mk63("AOVE QA63", 500, "ml");
+const recetaPescado63 = await call("createRecipe", { name: "Cena pescado QA63", householdId: hid58, createdBy: me58, ingredients: [
+  { name: "Pescado blanco QA63 (merluza,bacalao,Rosada,rape,tilapia…)", quantity: 250, unit: "g" },
+  { name: "Ensalada QA63", quantity: 0.5, unit: "ración" },
+  { name: "Patata QA63", quantity: 210, unit: "g" },
+  { name: "Queso feta QA63", quantity: 15, unit: "g" },
+  { name: "AOVE QA63", quantity: 5, unit: "mg" },
+] }, tok58);
+st58 = await estado59();
+const ingsPescado63 = st58.recipes.find((r) => r.id === recetaPescado63.id).ingredients;
+eq(ingsPescado63[0].productId, pescado63.id, "1.0.63 importador: el pescado con ejemplos se vincula solo a «Pescado blanco»");
+eq(ingsPescado63[3].productId, null, "1.0.63: queso feta sin producto sigue sin registrar (aviso, no silencio)");
+eq(ingsPescado63[4].productId, aove63.id, "1.0.63: AOVE exacto se vincula aunque la unidad no compare");
+const planPescado63 = await plan63(recetaPescado63.id, "Cena pescado QA63", madridDay(-1), "cena");
+st58 = await estado59();
+eq(st58.products.find((p) => p.id === pescado63.id).currentQuantity, 700, "1.0.63 automático: pescado 950 − 250 = 700");
+eq(st58.products.find((p) => p.id === ensalada63.id).currentQuantity, 1.5, "1.0.63 automático: ensalada −0,5");
+eq(st58.products.find((p) => p.id === patata63.id).currentQuantity, 790, "1.0.63 automático: patata −210");
+eq(st58.products.find((p) => p.id === aove63.id).currentQuantity, 500, "1.0.63: AOVE 5 mg contra ml no descuenta a ciegas");
+const planRow63 = st58.mealPlans.find((m) => m.id === planPescado63.id);
+check("1.0.63: el detalle ya no dice sin descontar el pescado", !planRow63.deductionSkipped.some((x) => x.includes("Pescado blanco QA63")), JSON.stringify(planRow63.deductionSkipped));
+check("1.0.63: queso feta y AOVE quedan con aviso claro", planRow63.deductionSkipped.some((x) => x.includes("Queso feta QA63")) && planRow63.deductionSkipped.some((x) => x.includes("AOVE QA63")), JSON.stringify(planRow63.deductionSkipped));
+check("1.0.63: deducted trae Pescado blanco −250", planRow63.deducted.some((d) => d.productId === pescado63.id && d.quantity === 250));
+await estado59(); await estado59();
+eq(await stock58(pescado63.id), 700, "1.0.63: reabrir no descuenta dos veces");
+await expectError("1.0.63: preparar una ya descontada se rechaza", () =>
+  call("markMealPrepared", { mealPlanId: planPescado63.id, memberId: me58, deductions: [] }, tok58), "ya se descontó");
+eq(await stock58(pescado63.id), 700, "1.0.63: preparar rechazado no toca el pescado");
+// «No se hizo» devuelve todo y «sí se hizo» lo vuelve a descontar una vez.
+await call("setMealNotMade", { mealPlanId: planPescado63.id, notMade: true, memberId: me58 }, tok58);
+eq(await stock58(pescado63.id), 950, "1.0.63 no se hizo: pescado vuelve a 950");
+eq(await stock58(ensalada63.id), 2, "1.0.63 no se hizo: ensalada vuelve");
+await call("setMealNotMade", { mealPlanId: planPescado63.id, notMade: false, memberId: me58 }, tok58);
+eq(await stock58(pescado63.id), 700, "1.0.63 sí se hizo: pescado 700 otra vez, una sola vez");
+eq(await stock58(patata63.id), 790, "1.0.63 sí se hizo: patata no se descuenta dos veces");
+// Comensales: añadir descuenta su parte de pescado; quitar la devuelve.
+const inv63 = await call("createMember", { name: "Invitado QA63", householdId: hid58 }, tok58);
+await call("setMealParticipant", { mealPlanId: planPescado63.id, memberId: inv63.id, joined: true }, tok58);
+eq(await stock58(pescado63.id), 450, "1.0.63 comensal nuevo: pescado −250 más");
+await call("setMealParticipant", { mealPlanId: planPescado63.id, memberId: inv63.id, joined: false }, tok58);
+eq(await stock58(pescado63.id), 700, "1.0.63 comensal fuera: su pescado vuelve");
+await call("setMealParticipant", { mealPlanId: planPescado63.id, memberId: inv63.id, joined: true }, tok58);
+eq(await stock58(pescado63.id), 450, "1.0.63 comensal re-apuntado: descuenta lo mismo, no doble");
+await call("setMealParticipant", { mealPlanId: planPescado63.id, memberId: inv63.id, joined: false }, tok58);
+eq(await stock58(pescado63.id), 700, "1.0.63 comensal fuera otra vez: 700");
+// Mover a futuro devuelve; mover de vuelta a ayer descuenta una vez.
+await call("updateMealPlan", { mealPlanId: planPescado63.id, date: madridDay(3) }, tok58);
+eq(await stock58(pescado63.id), 950, "1.0.63 mover a futuro devuelve el pescado");
+await call("updateMealPlan", { mealPlanId: planPescado63.id, date: madridDay(-1) }, tok58);
+eq(await stock58(pescado63.id), 700, "1.0.63 mover de vuelta a ayer descuenta una vez");
+// Preparar a mano otra comida de la misma receta.
+const planPrep63 = await plan63(recetaPescado63.id, "Cena pescado QA63", madridDay(0), "almuerzo");
+const prep63 = await call("markMealPrepared", { mealPlanId: planPrep63.id, memberId: me58, deductions: [] }, tok58);
+check("1.0.63 preparar: descuenta pescado 250", prep63.deducted.some((d) => d.productId === pescado63.id && d.quantity === 250), JSON.stringify(prep63));
+check("1.0.63 preparar: queso/AOVE avisan, no desaparecen", prep63.skipped.some((x) => x.includes("Queso feta QA63")) && prep63.skipped.some((x) => x.includes("AOVE QA63")), JSON.stringify(prep63.skipped));
+eq(await stock58(pescado63.id), 450, "1.0.63 preparar: pescado 700 − 250 = 450");
+// Compra / «Lo que falta» servidor: fila con ejemplos vinculada y sin duplicar.
+const filaPescado63 = await call("addShoppingItem", { freeName: "Pescado blanco QA63 (merluza,bacalao,Rosada,rape,tilapia…)", quantity: 250, unit: "g", requestedBy: me58, householdId: hid58 }, tok58);
+st58 = await estado59();
+eq(st58.shoppingItems.find((i) => i.id === filaPescado63.id).productId, pescado63.id, "1.0.63 compra: la fila con ejemplos no es «pendiente de registrar»");
+const filaPescado63b = await call("addShoppingItem", { freeName: "Pescado blanco QA63 (merluza, bacalao…)", quantity: 250, unit: "g", requestedBy: me58, householdId: hid58 }, tok58);
+eq(filaPescado63b.id, filaPescado63.id, "1.0.63 compra: otra fila con ejemplos se suma a la misma, sin duplicar");
+st58 = await estado59();
+eq(st58.shoppingItems.find((i) => i.id === filaPescado63.id).quantity, 500, "1.0.63 compra: 250 + 250 = 500 en una fila");
+await call("markPurchased", { shoppingItemId: filaPescado63.id, quantity: 500, quantityUnit: "g", boughtBy: me58 }, tok58);
+eq(await stock58(pescado63.id), 950, "1.0.63 comprar suma al pescado registrado (450 + 500)");
+// Fila vieja libre que se vincula al registrar el producto de la base.
+const filaMerluza63 = await call("addShoppingItem", { freeName: "Merluza QA63 (fresca, congelada…)", quantity: 300, unit: "g", requestedBy: me58, householdId: hid58 }, tok58);
+const merluza63 = await mk63("Merluza QA63", 1000, "g");
+st58 = await estado59();
+eq(st58.shoppingItems.find((i) => i.id === filaMerluza63.id).productId, merluza63.id, "1.0.63: fila vieja con ejemplos se vincula al registrar la base");
+await call("markPurchased", { shoppingItemId: filaMerluza63.id, quantity: 300, quantityUnit: "g", boughtBy: me58 }, tok58);
+eq(await stock58(merluza63.id), 1300, "1.0.63: comprar la fila con ejemplos suma sin pedir confirmar otro nombre");
+// Registrar la base comprando la fila con ejemplos.
+const filaBacalao63 = await call("addShoppingItem", { freeName: "Bacalao QA63 (fresco, salado…)", quantity: 300, unit: "g", requestedBy: me58, householdId: hid58 }, tok58);
+await call("markPurchased", { shoppingItemId: filaBacalao63.id, quantity: 300, quantityUnit: "g", boughtBy: me58, createProduct: { name: "Bacalao QA63", category: "Nevera", section: "food", packageQuantity: 300, currentQuantity: 0, unit: "g", lowThreshold: 20 } }, tok58);
+st58 = await estado59();
+eq(st58.products.find((p) => p.name === "Bacalao QA63")?.currentQuantity, 300, "1.0.63: registrar «Bacalao» comprando su fila con ejemplos suma 300");
+// Kefir: «ke fi r» exacto por normalización y con nota por la base.
+const kefir63 = await mk63("Kefir QA63", 1000, "ml");
+const recetaKefir63 = await call("createRecipe", { name: "Kefir QA63 receta", householdId: hid58, createdBy: me58, ingredients: [{ name: "ke fi r QA63", quantity: 200, unit: "ml" }] }, tok58);
+st58 = await estado59();
+eq(st58.recipes.find((r) => r.id === recetaKefir63.id).ingredients[0].productId, kefir63.id, "kefir: «ke fi r» se vincula solo a «kefir» al importar");
+await plan63(recetaKefir63.id, "Kefir QA63 receta", madridDay(-1), "desayuno");
+eq(await stock58(kefir63.id), 800, "kefir automático: 1000 − 200 = 800");
+const recetaKefirNota63 = await call("createRecipe", { name: "Kefir nota QA63", householdId: hid58, createdBy: me58, ingredients: [{ name: "Ke fi r QA63 (natural, de cabra…)", quantity: 100, unit: "ml" }] }, tok58);
+st58 = await estado59();
+eq(st58.recipes.find((r) => r.id === recetaKefirNota63.id).ingredients[0].productId, kefir63.id, "kefir: «ke fi r (natural,…)» se vincula por la base");
+const planKefir63 = await plan63(recetaKefirNota63.id, "Kefir nota QA63", madridDay(0), "desayuno");
+await call("markMealPrepared", { mealPlanId: planKefir63.id, memberId: me58, deductions: [] }, tok58);
+eq(await stock58(kefir63.id), 700, "kefir preparar: 800 − 100 = 700");
+const filaKefir63 = await call("addShoppingItem", { freeName: "ke fi r qa63", quantity: 200, unit: "ml", requestedBy: me58, householdId: hid58 }, tok58);
+st58 = await estado59();
+eq(st58.shoppingItems.find((i) => i.id === filaKefir63.id).productId, kefir63.id, "kefir compra: «ke fi r» no es pendiente de registrar");
+// Salsa yogur separada también con paréntesis.
+const yogurGriego63 = await mk63("Yogur griego light QA63", 500, "g");
+const salsaYogur63 = await mk63("Salsa yogur QA63", 300, "g");
+const recetaSalsa63 = await call("createRecipe", { name: "Salsa QA63", householdId: hid58, createdBy: me58, ingredients: [
+  { name: "Salsa yogur QA63 (casera)", quantity: 50, unit: "g" },
+  { name: "Yogur griego light QA63", quantity: 100, unit: "g" },
+] }, tok58);
+st58 = await estado59();
+const ingsSalsa63 = st58.recipes.find((r) => r.id === recetaSalsa63.id).ingredients;
+eq(ingsSalsa63[0].productId, salsaYogur63.id, "salsa yogur (casera) se vincula a salsa yogur, no al yogur griego light");
+await plan63(recetaSalsa63.id, "Salsa QA63", madridDay(-1), "merienda");
+eq(await stock58(salsaYogur63.id), 250, "salsa yogur descuenta de salsa yogur");
+eq(await stock58(yogurGriego63.id), 400, "yogur griego light descuenta lo suyo");
+await expectError("salsa yogur vinculada al yogur griego sin confirmar se rechaza", () =>
+  call("createRecipe", { name: "Salsa mala QA63", householdId: hid58, createdBy: me58, ingredients: [{ productId: yogurGriego63.id, name: "Salsa yogur QA63", quantity: 50, unit: "g" }] }, tok58), "otro producto");
+// Nota que distingue entre registrados: no adivinar.
+const yogurBase63 = await mk63("Yogur QA63B", 500, "ml");
+const yogurNatural63 = await mk63("Yogur QA63B (natural)", 500, "ml");
+check("1.0.63: registrar la variante avisa de que la nota distinguirá", typeof yogurNatural63.duplicateNameWarning === "string" && yogurNatural63.duplicateNameWarning.includes("distinguirá"), yogurNatural63.duplicateNameWarning);
+const recetaYogurGriego63 = await call("createRecipe", { name: "Yogur griego QA63B", householdId: hid58, createdBy: me58, ingredients: [{ name: "Yogur QA63B (griego, light)", quantity: 100, unit: "ml" }] }, tok58);
+st58 = await estado59();
+eq(st58.recipes.find((r) => r.id === recetaYogurGriego63.id).ingredients[0].productId, null, "1.0.63: con variante registrada la nota distingue y no se adivina");
+const planYogur63 = await plan63(recetaYogurGriego63.id, "Yogur griego QA63B", madridDay(-1), "media_mañana");
+st58 = await estado59();
+eq(st58.products.find((p) => p.id === yogurBase63.id).currentQuantity, 500, "1.0.63: no descuenta del yogur base a ciegas");
+eq(st58.products.find((p) => p.id === yogurNatural63.id).currentQuantity, 500, "1.0.63: ni de la variante a ciegas");
+check("1.0.63: queda aviso claro de lo no descontado", st58.mealPlans.find((m) => m.id === planYogur63.id).deductionSkipped.some((x) => x.includes("Yogur QA63B (griego")));
+const filaYogur63 = await call("addShoppingItem", { freeName: "Yogur QA63B (griego, light)", quantity: 100, unit: "ml", requestedBy: me58, householdId: hid58 }, tok58);
+st58 = await estado59();
+eq(st58.shoppingItems.find((i) => i.id === filaYogur63.id).productId, null, "1.0.63 compra: con variante que distingue la fila queda libre con aviso");
+// Exacto completo gana a la base aunque haya variante.
+const recetaYogurNatural63 = await call("createRecipe", { name: "Yogur natural QA63B", householdId: hid58, createdBy: me58, ingredients: [{ name: "Yogur QA63B (natural)", quantity: 100, unit: "ml" }] }, tok58);
+st58 = await estado59();
+eq(st58.recipes.find((r) => r.id === recetaYogurNatural63.id).ingredients[0].productId, yogurNatural63.id, "1.0.63: el exacto completo gana a la base");
+await plan63(recetaYogurNatural63.id, "Yogur natural QA63B", madridDay(-1), "comida_extra");
+eq(await stock58(yogurNatural63.id), 400, "1.0.63: descuenta de la variante exacta");
+eq(await stock58(yogurBase63.id), 500, "1.0.63: la base no se toca");
+// Varios con la base (dos marcas): no adivinar.
+await mk63("Leche QA63", 1000, "ml", { brand: "Marca A QA63" });
+await mk63("Leche QA63", 1000, "ml", { brand: "Marca B QA63" });
+const recetaLeche63 = await call("createRecipe", { name: "Leche QA63 receta", householdId: hid58, createdBy: me58, ingredients: [{ name: "Leche QA63 (entera, semi…)", quantity: 200, unit: "ml" }] }, tok58);
+st58 = await estado59();
+eq(st58.recipes.find((r) => r.id === recetaLeche63.id).ingredients[0].productId, null, "1.0.63: dos marcas de la base, no se adivina cuál");
+// Alternativas: elegir la opción con ejemplos y override de una comida.
+const pollo63 = await mk63("Pollo QA63", 2000, "g");
+const recetaAlt63 = await call("createRecipe", { name: "Pollo o pescado QA63", householdId: hid58, createdBy: me58, ingredients: [{ name: "Pollo QA63", quantity: 200, unit: "g", alternatives: [
+  { name: "Pollo QA63", quantity: 200, unit: "g" },
+  { name: "Pescado blanco QA63 (merluza, bacalao…)", quantity: 250, unit: "g" },
+], selectedAlternative: 0 }] }, tok58);
+st58 = await estado59();
+const ingAlt63 = st58.recipes.find((r) => r.id === recetaAlt63.id).ingredients[0];
+await call("selectIngredientAlternative", { recipeId: recetaAlt63.id, recipeIngredientId: ingAlt63.id, alternativeIndex: 1 }, tok58);
+st58 = await estado59();
+const ingAlt63b = st58.recipes.find((r) => r.id === recetaAlt63.id).ingredients[0];
+eq(ingAlt63b.productId, pescado63.id, "1.0.63 alternativas: elegir la opción con ejemplos vincula al pescado");
+eq(ingAlt63b.linkConfirmed, false, "1.0.63 alternativas: por paréntesis no se confirma la pareja");
+// Reordenar alternativas con el índice viejo sigue a su opción sin preguntar.
+await call("updateRecipe", { id: recetaAlt63.id, ingredients: [{ id: ingAlt63.id, productId: pescado63.id, name: "Pescado blanco QA63 (merluza, bacalao…)", quantity: 250, unit: "g", alternatives: [
+  { name: "Pescado blanco QA63 (merluza, bacalao…)", quantity: 250, unit: "g" },
+  { name: "Pollo QA63", quantity: 200, unit: "g" },
+], selectedAlternative: 1 }] }, tok58);
+st58 = await estado59();
+const ingAlt63c = st58.recipes.find((r) => r.id === recetaAlt63.id).ingredients[0];
+eq(ingAlt63c.selectedAlternative, 0, "1.0.63 reorden: la elegida sigue a su opción (pescado)");
+eq(ingAlt63c.productId, pescado63.id, "1.0.63 reorden: el vínculo sigue a su opción");
+// Producto registrado DESPUÉS del descuento: no se completa en silencio.
+const recetaTrucha63 = await call("createRecipe", { name: "Trucha QA63 receta", householdId: hid58, createdBy: me58, ingredients: [{ name: "Trucha QA63 (arcoíris, común…)", quantity: 200, unit: "g" }] }, tok58);
+const planTrucha63 = await plan63(recetaTrucha63.id, "Trucha QA63 receta", madridDay(-1), "almuerzo");
+st58 = await estado59();
+check("1.0.63: trucha sin producto avisa en skipped", st58.mealPlans.find((m) => m.id === planTrucha63.id).deductionSkipped.some((x) => x.includes("Trucha QA63")));
+const trucha63 = await mk63("Trucha QA63", 1000, "g");
+eq(await stock58(trucha63.id), 1000, "1.0.63: registrar después no descuenta la comida de antes en silencio");
+st58 = await estado59();
+check("1.0.63: el aviso de la trucha sigue visible", st58.mealPlans.find((m) => m.id === planTrucha63.id).deductionSkipped.some((x) => x.includes("Trucha QA63")));
+// Sin bastante stock: descuenta lo que hay y avisa lo que faltó.
+const lubina63 = await mk63("Lubina QA63", 100, "g");
+const recetaLubina63 = await call("createRecipe", { name: "Lubina QA63 receta", householdId: hid58, createdBy: me58, ingredients: [{ name: "Lubina QA63 (salvaje, de piscifactoría…)", quantity: 250, unit: "g" }] }, tok58);
+const planLubina63 = await plan63(recetaLubina63.id, "Lubina QA63 receta", madridDay(-1), "cena");
+st58 = await estado59();
+eq(st58.products.find((p) => p.id === lubina63.id).currentQuantity, 0, "1.0.63 sin bastante: descuenta los 100 que hay");
+check("1.0.63 sin bastante: faltaron 150 con aviso", st58.mealPlans.find((m) => m.id === planLubina63.id).deductionShortfall.some((d) => d.productId === lubina63.id && d.quantity === 150));
+
+
+// Borrar una comida ya descontada devuelve también el pescado.
+const recetaMerluza63 = await call("createRecipe", { name: "Merluza QA63 receta", householdId: hid58, createdBy: me58, ingredients: [{ name: "Merluza QA63 (fresca, congelada…)", quantity: 300, unit: "g" }] }, tok58);
+const planMerluza63 = await plan63(recetaMerluza63.id, "Merluza QA63 receta", madridDay(-1), "almuerzo");
+eq(await stock58(merluza63.id), 1000, "1.0.63 borrar: antes 1300 − 300 = 1000");
+await call("deleteMealPlan", { id: planMerluza63.id }, tok58);
+eq(await stock58(merluza63.id), 1300, "1.0.63 borrar: devuelve los 300, sin doble descuento");
+// Override de una comida a la otra alternativa no toca el pescado.
+st58 = await estado59();
+const ingAlt63d = st58.recipes.find((r) => r.id === recetaAlt63.id).ingredients[0];
+const pescadoAntes63 = st58.products.find((p) => p.id === pescado63.id).currentQuantity;
+const polloAntes63 = st58.products.find((p) => p.id === pollo63.id).currentQuantity;
+await plan63(recetaAlt63.id, "Pollo o pescado QA63", madridDay(-1), "comida_extra", [me58], { alternativeOverrides: { [ingAlt63d.id]: 1 } });
+eq(await stock58(pollo63.id), polloAntes63 - 200, "1.0.63 override: esa comida descuenta pollo");
+eq(await stock58(pescado63.id), pescadoAntes63, "1.0.63 override: el pescado no se toca");
+// Vincular a mano el producto de la base sin confirmar ya no se rechaza.
+const recetaManual63 = await call("createRecipe", { name: "Manual QA63", householdId: hid58, createdBy: me58, ingredients: [{ productId: pescado63.id, name: "Pescado blanco QA63 (merluza, bacalao…)", quantity: 250, unit: "g" }] }, tok58);
+st58 = await estado59();
+eq(st58.recipes.find((r) => r.id === recetaManual63.id).ingredients[0].productId, pescado63.id, "1.0.63: vincular a mano la base no pide confirmar otro nombre");
+const ingManual63 = st58.recipes.find((r) => r.id === recetaManual63.id).ingredients[0];
+await expectError("1.0.63: renombrar ese ingrediente a salsa yogur sin confirmar se rechaza", () =>
+  call("updateRecipe", { id: recetaManual63.id, ingredients: [{ id: ingManual63.id, productId: pescado63.id, name: "Salsa yogur QA63", quantity: 250, unit: "g" }] }, tok58), "otro producto");
+// Importar con alternativas y la elegida con ejemplos vincula solo.
+const recetaAltImport63 = await call("createRecipe", { name: "Alt import QA63", householdId: hid58, createdBy: me58, ingredients: [{ name: "Pescado blanco QA63 (merluza, bacalao…)", quantity: 250, unit: "g", alternatives: [
+  { name: "Pollo QA63", quantity: 200, unit: "g" },
+  { name: "Pescado blanco QA63 (merluza, bacalao…)", quantity: 250, unit: "g" },
+], selectedAlternative: 1 }] }, tok58);
+st58 = await estado59();
+eq(st58.recipes.find((r) => r.id === recetaAltImport63.id).ingredients[0].productId, pescado63.id, "1.0.63 importador con alternativas: la elegida con ejemplos vincula solo");
+// Compra agrupada: dos filas viejas (con ejemplos y base) del mismo producto.
+const filaRape63a = await call("addShoppingItem", { freeName: "Rape QA63 (fresco, congelado…)", quantity: 200, unit: "g", requestedBy: me58, householdId: hid58 }, tok58);
+const filaRape63b = await call("addShoppingItem", { freeName: "Rape QA63", quantity: 100, unit: "g", requestedBy: me58, householdId: hid58 }, tok58);
+const rape63 = await mk63("Rape QA63", 1000, "g");
+st58 = await estado59();
+check("1.0.63 compra agrupada: ambas filas quedan vinculadas al rape", [filaRape63a.id, filaRape63b.id].every((id) => st58.shoppingItems.find((i) => i.id === id)?.productId === rape63.id));
+await call("markPurchased", { shoppingItemId: filaRape63a.id, quantity: 200, quantityUnit: "g", boughtBy: me58, alsoItems: [{ shoppingItemId: filaRape63b.id, quantity: 100, quantityUnit: "g" }] }, tok58);
+eq(await stock58(rape63.id), 1300, "1.0.63 compra agrupada: 1000 + 200 + 100 = 1300");
+// Fila con ejemplos en unidad no comparable queda libre con su unidad.
+const filaAove63 = await call("addShoppingItem", { freeName: "AOVE QA63 (suave, intenso…)", quantity: 1, unit: "unidades", requestedBy: me58, householdId: hid58 }, tok58);
+st58 = await estado59();
+const filaAoveRow63 = st58.shoppingItems.find((i) => i.id === filaAove63.id);
+check("1.0.63 compra: 1 unidades de AOVE con nota no suma 1 ml en silencio", filaAoveRow63.productId == null && filaAoveRow63.unit === "unidades");
+
 
 console.log(`\nResultado: ${passed} OK, ${failed} fallos`);
 process.exit(failed ? 1 : 0);
