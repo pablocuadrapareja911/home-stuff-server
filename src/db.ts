@@ -37,8 +37,20 @@ export function databaseUrl(): string {
 export function createAppDb() {
   const client = postgres(databaseUrl(), {
     prepare: false,
-    max: 5,
-    idle_timeout: 20,
+    // [PERF] max 5 -> 10: getState lanza lotes de 10 y 6 consultas
+    // en paralelo; con 5 iban en 2-3 oleadas pagando latencia
+    // Render->Supabase por oleada. La conexión va al pooler en modo
+    // transacción (prepare:false), que multiplexa sobre pocas
+    // conexiones reales a Postgres: 10 conexiones cliente es
+    // modesto para Supavisor. Verificar el límite del plan antes
+    // de publicar si se escala a varias instancias.
+    max: 10,
+    // [PERF] idle_timeout 20 -> 300 s: a los 20 s sin uso se
+    // cerraban las conexiones y la siguiente petición pagaba
+    // reconexión TLS+auth al pooler (el keepalive de Render no
+    // calienta la BD). 300 s cubre el uso a ráfagas de la app sin
+    // retener conexiones indefinidamente.
+    idle_timeout: 300,
     connect_timeout: 10,
   });
   const db = drizzle(client, { schema });

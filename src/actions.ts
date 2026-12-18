@@ -7173,6 +7173,83 @@ async function linkPendingShoppingItems(
   }
 }
 
+/**
+ * [PERF] ¿Puede haber trabajo para las 4 pasadas de mantenimiento
+ * que getState ejecuta antes de leer (propuestas vencidas,
+ * descuento automático, reparación paréntesis, vincular compra)?
+ *
+ * Equivalencia: cada condición es el mismo predicado de selección
+ * de su función (o un superconjunto: la reparación además filtra
+ * en JS y el vínculo además exige nombre/unidad convertibles, así
+ * que aquí puede dar «sí» de más, nunca de menos):
+ * - propuestas: resolvedAt nulo y (límite vencido o sin límite y
+ *   fecha anterior a hoy), como el SELECT de resolveExpiredProposals;
+ * - descuento: hogar sin autoDeductSince (la función lo escribe
+ *   aunque no haya comidas: es trabajo) o comida pasada sin
+ *   preparar/descontar/no-hecha desde el corte, como su SELECT;
+ * - reparación: el mismo WHERE de repairParenSkippedDeductions;
+ * - compra: fila libre sin producto, como el SELECT de
+ *   linkPendingShoppingItems (si no hay, retorna sin tocar nada).
+ * Si da «sí» se ejecutan las 4 funciones originales en el mismo
+ * orden (sus interacciones quedan intactas: una propuesta ganadora
+ * puede crear la comida que el descuento resta en esta lectura).
+ * Si da «no», ninguna de las 4 escribiría nada. Sin fila de hogar
+ * también da «sí» (comportamiento original intacto).
+ * Matiz de concurrencia: trabajo creado por otra petición justo
+ * después de esta consulta se recoge en la siguiente lectura, igual
+ * que hoy se recoge en la siguiente si se crea justo después del
+ * SELECT de su función; las pasadas son idempotentes.
+ */
+async function householdMaintenanceMayHaveWork(
+  db: Db,
+  householdId: number,
+): Promise<boolean> {
+  const now = new Date();
+  const today = madridToday();
+  const windowStart = new Date(now.getTime() - PAREN_REPAIR_WINDOW_MS);
+  const rows = await db
+    .select({
+      work: sql<boolean>`(
+        ${schema.households.autoDeductSince} IS NULL
+        OR EXISTS (
+          SELECT 1 FROM meal_proposals p
+          WHERE p.household_id = ${householdId}
+            AND p.resolved_at IS NULL
+            AND (p.vote_deadline <= ${now}
+              OR (p.vote_deadline IS NULL AND p.date < ${today}))
+        )
+        OR EXISTS (
+          SELECT 1 FROM meal_plans mp
+          WHERE mp.household_id = ${householdId}
+            AND mp.date >= ${schema.households.autoDeductSince}
+            AND mp.date < ${today}
+            AND mp.prepared_at IS NULL
+            AND mp.auto_deducted_at IS NULL
+            AND mp.not_made_at IS NULL
+        )
+        OR EXISTS (
+          SELECT 1 FROM meal_plans mp
+          WHERE mp.household_id = ${householdId}
+            AND (mp.auto_deducted_at >= ${windowStart}
+              OR mp.prepared_at >= ${windowStart})
+            AND mp.not_made_at IS NULL
+            AND (mp.date <= ${today} OR mp.prepared_at IS NOT NULL)
+            AND (mp.deduction LIKE '%(%' OR mp.auto_deduction LIKE '%(%')
+        )
+        OR EXISTS (
+          SELECT 1 FROM shopping_items s
+          WHERE s.household_id = ${householdId}
+            AND s.product_id IS NULL
+        )
+      )`,
+    })
+    .from(schema.households)
+    .where(eq(schema.households.id, householdId))
+    .limit(1);
+  if (rows.length === 0) return true;
+  return rows[0]!.work === true;
+}
+
 export const Actions = {
   // ---------- Estado completo ----------
   getState: defineAction({
@@ -7374,17 +7451,24 @@ export const Actions = {
       // ganadoras se ponen en el planificador (idempotente, ver
       // resolveExpiredProposals). Así esta misma lectura ya enseña
       // la comida puesta y el resultado.
-      await resolveExpiredProposals(db, hid);
-      // Descuento automático de comidas pasadas (v1.0.52).
-      await autoDeductPastMeals(db, hid);
-      // 1.0.63: completar el descuento ya hecho en parte por el
-      // nombre con ejemplos entre paréntesis (pescado de Pablo),
-      // una sola vez y con criterio acotado.
-      await repairParenSkippedDeductions(db, hid);
-      // v1.0.54: vincular filas pendientes cuyo nombre coincide
-      // con un único producto registrado (arregla el estado ya
-      // guardado de Pablo al actualizar, sin tocar cantidades).
-      await linkPendingShoppingItems(db, hid);
+      // [PERF] En régimen permanente (nada que reparar) las 4
+      // pasadas costaban ~6 consultas en 4 rondas secuenciales.
+      // Una sola consulta de existencia decide; si puede haber
+      // trabajo se ejecutan las 4 originales en el mismo orden
+      // (ver householdMaintenanceMayHaveWork para la equivalencia).
+      if (await householdMaintenanceMayHaveWork(db, hid)) {
+        await resolveExpiredProposals(db, hid);
+        // Descuento automático de comidas pasadas (v1.0.52).
+        await autoDeductPastMeals(db, hid);
+        // 1.0.63: completar el descuento ya hecho en parte por el
+        // nombre con ejemplos entre paréntesis (pescado de Pablo),
+        // una sola vez y con criterio acotado.
+        await repairParenSkippedDeductions(db, hid);
+        // v1.0.54: vincular filas pendientes cuyo nombre coincide
+        // con un único producto registrado (arregla el estado ya
+        // guardado de Pablo al actualizar, sin tocar cantidades).
+        await linkPendingShoppingItems(db, hid);
+      }
       // A-A4: antes, `mealPlans` y `proposals` se truncaban a los 200
       // más ANTIGUOS (`ORDER BY date ASC LIMIT 200`): con más de 200
       // comidas planificadas, los planes futuros se volvían invisibles
@@ -7607,6 +7691,14 @@ export const Actions = {
         else ingredientsByRecipe.set(i.recipeId, [i]);
       }
       const ingredientById = new Map(ingredientRows.map((i) => [i.id, i]));
+      // [PERF] parseAlternatives hace JSON.parse + zod por
+      // alternativa: se parsea una vez por ingrediente y se
+      // reutiliza en recetas y en cada cantidad personal (antes:
+      // 2 veces por ingrediente + 1 por porción). Solo lectura.
+      const alternativesByIngredientId = new Map(
+        ingredientRows.map((i) => [i.id, parseAlternatives(i.alternatives)]),
+      );
+      const productById = new Map(productRows.map((row) => [row.id, row]));
       const participantsByPlan = new Map<number, number[]>();
       for (const x of participantRows) {
         const list = participantsByPlan.get(x.mealPlanId);
@@ -7703,20 +7795,23 @@ export const Actions = {
           thumbnailUrl: await blobUrl(ctx, r.thumbnailBlobKey),
           createdBy: r.createdBy,
           ingredients: (ingredientsByRecipe.get(r.id) ?? [])
-            .map((i) => ({
-              id: i.id,
-              productId: i.productId,
-              name: i.ingredientName,
-              baseQuantity: i.baseQuantity,
-              unit: i.unit,
-              alternatives: parseAlternatives(i.alternatives),
-              selectedAlternative: (() => {
-                const alts = parseAlternatives(i.alternatives);
-                const sel = i.selectedAlternative ?? 0;
-                return alts.length === 0 ? 0 : Math.min(Math.max(sel, 0), alts.length - 1);
-              })(),
-              linkConfirmed: i.linkConfirmed === 1,
-            })),
+            .map((i) => {
+              const alts = alternativesByIngredientId.get(i.id) ?? [];
+              const sel = i.selectedAlternative ?? 0;
+              return {
+                id: i.id,
+                productId: i.productId,
+                name: i.ingredientName,
+                baseQuantity: i.baseQuantity,
+                unit: i.unit,
+                alternatives: alts,
+                selectedAlternative:
+                  alts.length === 0
+                    ? 0
+                    : Math.min(Math.max(sel, 0), alts.length - 1),
+                linkConfirmed: i.linkConfirmed === 1,
+              };
+            }),
         })),
       );
 
@@ -7803,7 +7898,7 @@ export const Actions = {
             // la unidad guardada; si no convierte, sale tal cual
             // con su unidad para que se vea y se pueda corregir.
             const ing = ingredientById.get(p.recipeIngredientId);
-            const alts = ing ? parseAlternatives(ing.alternatives) : [];
+            const alts = ing ? (alternativesByIngredientId.get(ing.id) ?? []) : [];
             const altUnit = alts[p.alternativeIndex]?.unit ?? ing?.unit;
             const storedUnit = p.unit ?? altUnit ?? null;
             // B6 (1.0.61): con puente de envase también al salir
@@ -7814,7 +7909,7 @@ export const Actions = {
               ing?.productId != null &&
               (alts.length === 0 ||
                 p.alternativeIndex === ing.selectedAlternative)
-                ? productRows.find((row) => row.id === ing.productId)
+                ? productById.get(ing.productId)
                 : undefined;
             const converted =
               storedUnit && altUnit
@@ -7842,6 +7937,7 @@ export const Actions = {
           planRows.map(async (p) => {
             const auto = parseAutoDeduction(p.autoDeduction);
             const current = planDeductionRecord(p);
+            const legacyWarning = legacyRecordWarning(p, current);
             const active = p.notMadeAt == null && (p.preparedAt != null || p.autoDeductedAt != null);
             return {
               id: p.id,
@@ -7863,9 +7959,7 @@ export const Actions = {
               deducted: active ? current.deducted : [],
               deductionSkipped: [
                 ...current.skipped,
-                ...(legacyRecordWarning(p, current)
-                  ? [legacyRecordWarning(p, current)!]
-                  : []),
+                ...(legacyWarning ? [legacyWarning] : []),
               ],
               deductionShortfall: active ? current.shortfall : [],
               notMadeAt: p.notMadeAt ? p.notMadeAt.toISOString() : null,
@@ -7880,7 +7974,8 @@ export const Actions = {
         proposals: proposalRows.map((p) => {
           const deadline = proposalDeadline(p);
           // Decisión 10: los votos de quien ya salió no cuentan.
-          const activeIds = new Set(activeMemberRows.map((m) => m.id));
+          // [PERF] memberIdSet ya es ese mismo conjunto, creado una vez.
+          const activeIds = memberIdSet;
           const yesIds = [...(votersByProposal.get(p.id) ?? [])].filter((id) => activeIds.has(id));
           const noIds = (noVotersByProposal.get(p.id) ?? []).filter((id) => activeIds.has(id));
           // Quien propone cuenta como sí salvo voto no expreso,
