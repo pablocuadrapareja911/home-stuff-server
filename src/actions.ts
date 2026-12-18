@@ -714,22 +714,33 @@ function parseAiAnalysis(raw: string | null) {
   const r = aiAnalysisSchema.safeParse(parsed);
   return r.success ? r.data : null;
 }
+// [PERF] parseAlternatives es pura (mismo JSON -> misma lista) y se
+// llamaba por ingrediente, por porción y por comida: caché acotada
+// por texto guardado. Se devuelven copias para que ningún llamador
+// pueda mutar la entrada cacheada.
+const alternativesCache = new Map<string, RecipeAlternative[]>();
 function parseAlternatives(raw: string | null): RecipeAlternative[] {
+  if (raw == null) return [];
+  const cached = alternativesCache.get(raw);
+  if (cached) return cached.map((a) => ({ ...a }));
   const parsed = parseJson<unknown>(raw);
-  if (!Array.isArray(parsed)) return [];
   const out: RecipeAlternative[] = [];
-  for (const v of parsed) {
-    const r = recipeAlternativeSchema.safeParse(v);
-    // N-B1: una alternativa vieja que ya no valida conserva su sitio
-    // con un marcador visible; descartarla desplazaba los índices y
-    // la elegida pasaba a ser otra en silencio.
-    out.push(
-      r.success
-        ? r.data
-        : { name: "(opción antigua no válida)", quantity: 1, unit: "unidades" },
-    );
+  if (Array.isArray(parsed)) {
+    for (const v of parsed) {
+      const r = recipeAlternativeSchema.safeParse(v);
+      // N-B1: una alternativa vieja que ya no valida conserva su sitio
+      // con un marcador visible; descartarla desplazaba los índices y
+      // la elegida pasaba a ser otra en silencio.
+      out.push(
+        r.success
+          ? r.data
+          : { name: "(opción antigua no válida)", quantity: 1, unit: "unidades" },
+      );
+    }
   }
-  return out;
+  if (alternativesCache.size >= 5000) alternativesCache.clear();
+  alternativesCache.set(raw, out);
+  return out.map((a) => ({ ...a }));
 }
 
 /**
@@ -4309,7 +4320,20 @@ function canonicalNumberToken(token: string): string {
   return protect(token.replace(/,/g, "."));
 }
 
+// [PERF] Normalizar es puro y era el coste JS dominante del
+// descuento (600 productos x ingrediente x comida): caché acotada
+// por nombre exacto. La regla de matching no cambia ni una coma.
+const normalizeCache = new Map<string, string>();
 function normalizeProductName(name: string): string {
+  const cached = normalizeCache.get(name);
+  if (cached !== undefined) return cached;
+  const key = normalizeProductNameUncached(name);
+  if (normalizeCache.size >= 10000) normalizeCache.clear();
+  normalizeCache.set(name, key);
+  return key;
+}
+
+function normalizeProductNameUncached(name: string): string {
   const cleaned = cleanProductName(name)
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
@@ -4385,7 +4409,17 @@ function sameNormalizedName(a: string, b: string): boolean {
  * texto tras el paréntesis o nota vacía no es esta forma y no se
  * adivina. La base es TODO lo de antes del paréntesis: «Salsa
  * yogur (casera)» tiene base «Salsa yogur», nunca «yogur». */
+const parentheticalBaseCache = new Map<string, string | null>();
 function parentheticalBaseName(name: string): string | null {
+  const cached = parentheticalBaseCache.get(name);
+  if (cached !== undefined) return cached;
+  const base = parentheticalBaseNameUncached(name);
+  if (parentheticalBaseCache.size >= 10000) parentheticalBaseCache.clear();
+  parentheticalBaseCache.set(name, base);
+  return base;
+}
+
+function parentheticalBaseNameUncached(name: string): string | null {
   const cleaned = cleanProductName(name);
   const match = cleaned.match(/^(.+?)\s*[\(\[\{]([\s\S]*)[\)\]\}][\s.:;]*$/);
   if (!match) return null;
@@ -4408,29 +4442,75 @@ function parentheticalBaseName(name: string): string | null {
  *   no se adivina, la nota distingue entre registrados).
  * - Varios exactos o varios con la base: null, no se adivina.
  * Espejo obligatorio del cliente. */
-function resolveUniqueProductByName<T extends { name: string }>(
+// [PERF] Índice de nombres normalizados construido una vez por
+// lista de productos y compartido entre ingredientes y comidas de
+// una misma pasada. byKey: clave exacta -> productos (orden de la
+// lista). byBaseKey: clave base -> productos que el filtro de
+// siempre metía en el pool de esa base (nombre exacto de la base
+// o variante con esa base entre paréntesis), en el mismo orden.
+type ProductNameIndex<T extends { name: string }> = {
+  byKey: Map<string, T[]>;
+  byBaseKey: Map<string, T[]>;
+  keyOf: Map<T, string>;
+  baseKeyOf: Map<T, string | null>;
+};
+
+function buildProductNameIndex<T extends { name: string }>(
   products: T[],
+): ProductNameIndex<T> {
+  const index: ProductNameIndex<T> = {
+    byKey: new Map(),
+    byBaseKey: new Map(),
+    keyOf: new Map(),
+    baseKeyOf: new Map(),
+  };
+  const push = (map: Map<string, T[]>, key: string, prod: T) => {
+    const list = map.get(key);
+    if (list) list.push(prod);
+    else map.set(key, [prod]);
+  };
+  for (const prod of products) {
+    const key = normalizeProductName(prod.name);
+    const prodBase = parentheticalBaseName(prod.name);
+    const baseKey = prodBase != null ? normalizeProductName(prodBase) : null;
+    index.keyOf.set(prod, key);
+    index.baseKeyOf.set(prod, baseKey);
+    push(index.byKey, key, prod);
+    push(index.byBaseKey, key, prod);
+    if (baseKey != null && baseKey !== key) {
+      push(index.byBaseKey, baseKey, prod);
+    }
+  }
+  return index;
+}
+
+function resolveUniqueProductByNameIndexed<T extends { name: string }>(
+  index: ProductNameIndex<T>,
   name: string,
 ): { product: T; via: "exact" | "paren" } | null {
   const key = normalizeProductName(name);
   if (!key) return null;
-  const exact = products.filter(
-    (prod) => normalizeProductName(prod.name) === key,
-  );
+  const exact = index.byKey.get(key) ?? [];
   if (exact.length === 1) return { product: exact[0]!, via: "exact" };
   if (exact.length > 1) return null;
   const base = parentheticalBaseName(name);
   if (!base) return null;
   const baseKey = normalizeProductName(base);
-  const pool = products.filter((prod) => {
-    if (normalizeProductName(prod.name) === baseKey) return true;
-    const prodBase = parentheticalBaseName(prod.name);
-    return prodBase != null && normalizeProductName(prodBase) === baseKey;
-  });
+  const pool = index.byBaseKey.get(baseKey) ?? [];
   if (pool.length !== 1) return null;
   const product = pool[0]!;
-  if (normalizeProductName(product.name) !== baseKey) return null;
+  if (index.keyOf.get(product) !== baseKey) return null;
   return { product, via: "paren" };
+}
+
+function resolveUniqueProductByName<T extends { name: string }>(
+  products: T[],
+  name: string,
+): { product: T; via: "exact" | "paren" } | null {
+  return resolveUniqueProductByNameIndexed(
+    buildProductNameIndex(products),
+    name,
+  );
 }
 
 /** Marca igual: clave no vacía coincidente, o las dos sin marca.
@@ -5398,6 +5478,41 @@ function shortfallText(e: DeductionEntry): string {
   return `${e.name}: faltaron ${qty} ${e.unit} por descontar (no había bastante en casa)`;
 }
 
+// [PERF] Contexto compartido por una pasada de descuento
+// (autoDeductPastMeals + repairParenSkippedDeductions dentro de un
+// getState, o una sola comida): los productos del hogar y su
+// índice de nombres se cargan una vez y se reutilizan entre
+// comidas, en vez de recargar hasta 1.000 filas y renormalizar
+// todos los nombres por comida. La foto solo se usa para elegir
+// candidatos y resolver nombres: los candidatos se siguen
+// bloqueando y releyendo por id dentro de la transacción de cada
+// comida (mismo orden hogar -> comida -> receta -> productos), y
+// si la fila bloqueada difiere de la foto en lo que afecta al
+// cálculo (nombre, hogar, unidad, envase), la foto y el índice se
+// actualizan con la fila bloqueada antes de resolver. Un producto
+// creado o renombrado por otro miembro en mitad de la pasada
+// puede no entrar hasta la siguiente lectura: queda en skipped,
+// dirección segura, igual que ya pasaba entre la foto y el
+// bloqueo dentro de una comida (M1). Las cantidades actuales
+// nunca salen de la foto: applyDeduction bloquea y relee.
+type DeductionBatchContext = {
+  householdId: number;
+  products: ProductRow[] | null;
+  index: ProductNameIndex<ProductRow> | null;
+  extraLinkedById: Map<number, ProductRow>;
+};
+
+function newDeductionBatchContext(
+  householdId: number,
+): DeductionBatchContext {
+  return {
+    householdId,
+    products: null,
+    index: null,
+    extraLinkedById: new Map(),
+  };
+}
+
 /** Cantidades a descontar de una comida: suma de cantidades
  * personales de los comensales por ingrediente vinculado (o con
  * único producto registrado de ese nombre) y comparable (con puente
@@ -5408,6 +5523,7 @@ async function computeMealDeductions(
   db: Db | Tx,
   plan: typeof schema.mealPlans.$inferSelect,
   participantOverride?: number[],
+  batch?: DeductionBatchContext,
 ): Promise<{
   totals: Map<number, DeductionEntry>;
   skipped: string[];
@@ -5428,25 +5544,70 @@ async function computeMealDeductions(
   // descuenta, para no mezclar ingredientes viejos con porciones
   // nuevas si alguien edita la receta justo en ese momento. Todos
   // los caminos que calculan van dentro de una transacción.
-  await db
-    .select({ id: schema.recipes.id })
+  // [PERF] Bloqueo de la receta e ingredientes en una sola
+  // consulta (LEFT JOIN bloqueando solo la fila de la receta, en
+  // el mismo punto del orden de bloqueos que antes).
+  const ingredientJoinRows = await db
+    .select({
+      recipeId: schema.recipes.id,
+      ingredient: schema.recipeIngredients,
+    })
     .from(schema.recipes)
+    .leftJoin(
+      schema.recipeIngredients,
+      eq(schema.recipeIngredients.recipeId, schema.recipes.id),
+    )
     .where(eq(schema.recipes.id, plan.recipeId))
-    .for("update")
-    .limit(1);
-  const ingredients = await db
-    .select()
-    .from(schema.recipeIngredients)
-    .where(eq(schema.recipeIngredients.recipeId, plan.recipeId));
+    .for("update", { of: schema.recipes });
+  const ingredients = ingredientJoinRows
+    .map((row) => row.ingredient)
+    .filter((ing): ing is NonNullable<typeof ing> => ing != null);
   let participantIds: number[];
+  let portionRows: Array<typeof schema.memberPortions.$inferSelect>;
   if (participantOverride) {
     participantIds = [...new Set(participantOverride)];
+    portionRows =
+      ingredients.length > 0 && participantIds.length > 0
+        ? await db
+            .select()
+            .from(schema.memberPortions)
+            .where(
+              and(
+                eq(schema.memberPortions.recipeId, plan.recipeId),
+                inArray(schema.memberPortions.memberId, participantIds),
+              ),
+            )
+        : [];
   } else {
-    const participantRows = await db
-      .select()
+    // [PERF] Comensales y sus porciones en una sola consulta.
+    const participantJoinRows = await db
+      .select({
+        memberId: schema.mealParticipants.memberId,
+        portion: schema.memberPortions,
+      })
       .from(schema.mealParticipants)
+      .leftJoin(
+        schema.memberPortions,
+        and(
+          eq(schema.memberPortions.recipeId, plan.recipeId),
+          eq(
+            schema.memberPortions.memberId,
+            schema.mealParticipants.memberId,
+          ),
+        ),
+      )
       .where(eq(schema.mealParticipants.mealPlanId, plan.id));
-    participantIds = participantRows.map((p) => p.memberId);
+    participantIds = [
+      ...new Set(participantJoinRows.map((p) => p.memberId)),
+    ];
+    portionRows =
+      ingredients.length > 0
+        ? participantJoinRows
+            .map((row) => row.portion)
+            .filter(
+              (p): p is NonNullable<typeof p> => p != null,
+            )
+        : [];
   }
   // Decisión 3 (1.0.58): sin comensales apuntados no cuenta nadie
   // automáticamente (antes contaba quien planificó). La comida sale
@@ -5457,18 +5618,6 @@ async function computeMealDeductions(
     );
     return { totals, skipped, byMember, effectiveParticipantIds: [] };
   }
-  const portionRows =
-    ingredients.length > 0
-      ? await db
-          .select()
-          .from(schema.memberPortions)
-          .where(
-            and(
-              eq(schema.memberPortions.recipeId, plan.recipeId),
-              inArray(schema.memberPortions.memberId, participantIds),
-            ),
-          )
-      : [];
   const overrides = parseAlternativeOverrides(plan.alternativeOverrides);
   const effectiveAltIndex = (ing: (typeof ingredients)[number]): number => {
     const alts = parseAlternatives(ing.alternatives);
@@ -5527,15 +5676,33 @@ async function computeMealDeductions(
   // Orden de bloqueos único en todo el servidor: hogar -> comida
   // -> receta -> productos por id (editar la receta bloquea las
   // comidas antes que la receta; ver updateRecipe).
-  let householdProducts =
-    plan.householdId != null
-      ? await db
-          .select()
-          .from(schema.products)
-          .where(eq(schema.products.householdId, plan.householdId))
-          .orderBy(schema.products.id)
-          .limit(1000)
-      : [];
+  // [PERF] Foto de productos compartida por la pasada (ver
+  // DeductionBatchContext): se carga en la primera comida que la
+  // necesita, dentro de su transacción y tras bloquear la receta,
+  // como antes; las demás reutilizan foto e índice.
+  const sharedBatch =
+    batch && plan.householdId != null && batch.householdId === plan.householdId
+      ? batch
+      : undefined;
+  let householdProducts: ProductRow[];
+  if (plan.householdId == null) {
+    householdProducts = [];
+  } else if (sharedBatch?.products) {
+    householdProducts = sharedBatch.products;
+  } else {
+    householdProducts = await db
+      .select()
+      .from(schema.products)
+      .where(eq(schema.products.householdId, plan.householdId))
+      .orderBy(schema.products.id)
+      .limit(1000);
+    if (sharedBatch) {
+      sharedBatch.products = householdProducts;
+      sharedBatch.index = buildProductNameIndex(householdProducts);
+    }
+  }
+  let productIndex =
+    sharedBatch?.index ?? buildProductNameIndex(householdProducts);
   if (plan.householdId != null && householdProducts.length > 0) {
     const effectiveNames = ingredients.map((ing) => {
       const alts = parseAlternatives(ing.alternatives);
@@ -5562,20 +5729,23 @@ async function computeMealDeductions(
         .map((i) => i.productId)
         .filter((v): v is number => v != null),
     );
-    const candidateIds = householdProducts
-      .filter((prod) => {
-        if (linkedIds.has(prod.id)) return true;
-        const prodKey = normalizeProductName(prod.name);
-        if (effectiveKeys.has(prodKey) || effectiveBaseKeys.has(prodKey))
-          return true;
-        const prodBase = parentheticalBaseName(prod.name);
-        return (
-          prodBase != null &&
-          effectiveBaseKeys.has(normalizeProductName(prodBase))
-        );
-      })
-      .map((prod) => prod.id)
-      .sort((a, b) => a - b);
+    const candidateIdSet = new Set<number>();
+    for (const prod of householdProducts) {
+      if (linkedIds.has(prod.id)) {
+        candidateIdSet.add(prod.id);
+        continue;
+      }
+      const prodKey = productIndex.keyOf.get(prod) ?? "";
+      if (effectiveKeys.has(prodKey) || effectiveBaseKeys.has(prodKey)) {
+        candidateIdSet.add(prod.id);
+        continue;
+      }
+      const prodBaseKey = productIndex.baseKeyOf.get(prod);
+      if (prodBaseKey != null && effectiveBaseKeys.has(prodBaseKey)) {
+        candidateIdSet.add(prod.id);
+      }
+    }
+    const candidateIds = [...candidateIdSet].sort((a, b) => a - b);
     if (candidateIds.length > 0) {
       const lockedRows = await db
         .select()
@@ -5584,13 +5754,40 @@ async function computeMealDeductions(
         .orderBy(schema.products.id)
         .for("update");
       const lockedById = new Map(lockedRows.map((row) => [row.id, row]));
-      householdProducts = householdProducts
-        .filter(
-          (prod) =>
-            !candidateIds.includes(prod.id) || lockedById.has(prod.id),
-        )
-        .map((prod) => lockedById.get(prod.id) ?? prod)
-        .filter((prod) => prod.householdId === plan.householdId);
+      // [PERF] Solo si la fila bloqueada difiere de la foto en lo
+      // que afecta al cálculo se reconstruye la lista y el índice
+      // (y se actualiza la foto compartida para las siguientes
+      // comidas); si no, se resuelve con la foto y su índice.
+      const snapshotById = new Map(
+        householdProducts.map((prod) => [prod.id, prod]),
+      );
+      const relevantChange =
+        lockedRows.length !== candidateIds.length ||
+        lockedRows.some((row) => {
+          const snap = snapshotById.get(row.id);
+          return (
+            !snap ||
+            snap.name !== row.name ||
+            snap.householdId !== row.householdId ||
+            snap.unit !== row.unit ||
+            snap.packageQuantity !== row.packageQuantity ||
+            (snap.packageUnit ?? null) !== (row.packageUnit ?? null)
+          );
+        });
+      if (relevantChange) {
+        householdProducts = householdProducts
+          .filter(
+            (prod) =>
+              !candidateIdSet.has(prod.id) || lockedById.has(prod.id),
+          )
+          .map((prod) => lockedById.get(prod.id) ?? prod)
+          .filter((prod) => prod.householdId === plan.householdId);
+        productIndex = buildProductNameIndex(householdProducts);
+        if (sharedBatch) {
+          sharedBatch.products = householdProducts;
+          sharedBatch.index = productIndex;
+        }
+      }
     }
   }
   const ingProductIds = [
@@ -5600,16 +5797,27 @@ async function computeMealDeductions(
         .filter((v): v is number => v != null),
     ),
   ];
+  const householdProductIds = new Set(householdProducts.map((p) => p.id));
   const extraLinkedIds = ingProductIds.filter(
-    (id) => !householdProducts.some((p) => p.id === id),
+    (id) => !householdProductIds.has(id),
   );
-  const extraLinked =
-    extraLinkedIds.length > 0
-      ? await db
-          .select()
-          .from(schema.products)
-          .where(inArray(schema.products.id, extraLinkedIds))
-      : [];
+  const extraLinked: ProductRow[] = [];
+  const extraToLoad: number[] = [];
+  for (const id of extraLinkedIds) {
+    const cached = sharedBatch?.extraLinkedById.get(id);
+    if (cached) extraLinked.push(cached);
+    else extraToLoad.push(id);
+  }
+  if (extraToLoad.length > 0) {
+    const loaded = await db
+      .select()
+      .from(schema.products)
+      .where(inArray(schema.products.id, extraToLoad));
+    for (const row of loaded) {
+      extraLinked.push(row);
+      sharedBatch?.extraLinkedById.set(row.id, row);
+    }
+  }
   const ingProductById = new Map(
     [...householdProducts, ...extraLinked].map((p) => [p.id, p]),
   );
@@ -5619,7 +5827,30 @@ async function computeMealDeductions(
   // «kefir» por normalización; «ke fi r (natural)» entra por la
   // base.
   const resolvedByName = (name: string) =>
-    resolveUniqueProductByName(householdProducts, name);
+    resolveUniqueProductByNameIndexed(productIndex, name);
+  // [PERF] Dos fases: primero se resuelve cada ingrediente y se
+  // recogen los re-vínculos/auto-vínculos pendientes; se ejecutan
+  // en UN solo UPDATE por lotes; después se calculan cantidades y
+  // avisos en el mismo orden de ingredientes que antes (el orden
+  // de `skipped` no cambia: los avisos sin producto se emiten en
+  // la segunda fase, en su sitio).
+  type PreparedIngredient = {
+    ing: (typeof ingredients)[number];
+    effName: string;
+    baseQuantity: number;
+    baseUnit: string;
+    product: ProductRow | null;
+    skipText: string | null;
+    relinkState: { done: boolean } | null;
+    wrongName: string | null;
+  };
+  const prepared: PreparedIngredient[] = [];
+  const pendingLinkUpdates: Array<{
+    ingredientId: number;
+    productId: number;
+    linkConfirmed: number;
+    linkConfirmedProductName: string | null;
+  }> = [];
   for (const ing of ingredients) {
     // Decisión 5: la alternativa de ESTA comida manda sobre la de
     // la receta (nombre, cantidad y unidad de esa opción).
@@ -5684,17 +5915,21 @@ async function computeMealDeductions(
         : undefined;
     const product = linked ?? resolved?.product ?? null;
     if (!product) {
-      if (
-        linkedRaw &&
-        linkedRaw.householdId === plan.householdId &&
-        !linkedNameOk
-      ) {
-        addSkip(
-          `${cleanProductName(effName)}: está vinculado a «${linkedRaw.name}», que es otro producto; no se descontó nada de «${linkedRaw.name}». Confirma el vínculo en la receta o vincula el producto correcto`,
-        );
-      } else {
-        addSkip(cleanProductName(effName));
-      }
+      prepared.push({
+        ing,
+        effName,
+        baseQuantity,
+        baseUnit,
+        product: null,
+        skipText:
+          linkedRaw &&
+          linkedRaw.householdId === plan.householdId &&
+          !linkedNameOk
+            ? `${cleanProductName(effName)}: está vinculado a «${linkedRaw.name}», que es otro producto; no se descontó nada de «${linkedRaw.name}». Confirma el vínculo en la receta o vincula el producto correcto`
+            : cleanProductName(effName),
+        relinkState: null,
+        wrongName: null,
+      });
       continue;
     }
     // Decisión 7 (1.0.59): vínculo viejo mal puesto pero hay
@@ -5707,7 +5942,8 @@ async function computeMealDeductions(
     // de calcular si esta vez se descuenta algo; antes afirmaba
     // «se descuenta de ese» aunque la cantidad fuera 0 o la
     // unidad no convirtiera, y tragaba el error de actualizar.
-    let relinkNotice: ((deducted: boolean) => string) | null = null;
+    let relinkState: { done: boolean } | null = null;
+    let wrongName: string | null = null;
     if (
       !linked &&
       linkedRaw &&
@@ -5716,32 +5952,18 @@ async function computeMealDeductions(
       effIdx === ing.selectedAlternative &&
       product.id !== linkedRaw.id
     ) {
-      let relinked = false;
-      try {
-        const updated = await db
-          .update(schema.recipeIngredients)
-          .set({
-            productId: product.id,
-            // Por paréntesis no se confirma la pareja (ver
-            // resolveIngredientInput): si aparece una variante
-            // que distingue, avisará en vez de adivinar.
-            linkConfirmed: resolved?.via === "paren" ? 0 : 1,
-            linkConfirmedProductName:
-              resolved?.via === "paren" ? null : product.name,
-          })
-          .where(eq(schema.recipeIngredients.id, ing.id))
-          .returning({ id: schema.recipeIngredients.id });
-        relinked = updated.length > 0;
-      } catch (err) {
-        console.error("No se pudo re-vincular el ingrediente", err);
-      }
-      const wrongName = linkedRaw.name;
-      relinkNotice = (deducted: boolean) =>
-        relinked
-          ? deducted
-            ? `${cleanProductName(effName)}: estaba vinculado a «${wrongName}», que es otro producto; se ha vinculado solo a «${product.name}» y el descuento va contra ese. No se ha tocado «${wrongName}»`
-            : `${cleanProductName(effName)}: estaba vinculado a «${wrongName}», que es otro producto; se ha vinculado solo a «${product.name}», pero esta vez no se ha descontado nada. No se ha tocado «${wrongName}»`
-          : `${cleanProductName(effName)}: estaba vinculado a «${wrongName}», que es otro producto; no se ha podido re-vincular solo a «${product.name}» y se reintentará. No se ha tocado «${wrongName}»`;
+      relinkState = { done: false };
+      wrongName = linkedRaw.name;
+      pendingLinkUpdates.push({
+        ingredientId: ing.id,
+        productId: product.id,
+        // Por paréntesis no se confirma la pareja (ver
+        // resolveIngredientInput): si aparece una variante
+        // que distingue, avisará en vez de adivinar.
+        linkConfirmed: resolved?.via === "paren" ? 0 : 1,
+        linkConfirmedProductName:
+          resolved?.via === "paren" ? null : product.name,
+      });
     } else if (
       effIdx === ing.selectedAlternative &&
       resolved &&
@@ -5773,20 +5995,88 @@ async function computeMealDeductions(
         ing.linkConfirmed !== nextConfirmed ||
         (ing.linkConfirmedProductName ?? null) !== nextConfirmedName
       ) {
-        try {
-          await db
-            .update(schema.recipeIngredients)
-            .set({
-              productId: product.id,
-              linkConfirmed: nextConfirmed,
-              linkConfirmedProductName: nextConfirmedName,
-            })
-            .where(eq(schema.recipeIngredients.id, ing.id));
-        } catch (err) {
-          console.error("No se pudo vincular solo el ingrediente", err);
-        }
+        pendingLinkUpdates.push({
+          ingredientId: ing.id,
+          productId: product.id,
+          linkConfirmed: nextConfirmed,
+          linkConfirmedProductName: nextConfirmedName,
+        });
       }
     }
+    prepared.push({
+      ing,
+      effName,
+      baseQuantity,
+      baseUnit,
+      product,
+      skipText: null,
+      relinkState,
+      wrongName,
+    });
+  }
+  // [PERF] Un solo UPDATE para todos los vínculos pendientes de
+  // esta comida (antes: una consulta por ingrediente). Si falla,
+  // ningún re-vínculo consta como hecho y el aviso dice que se
+  // reintentará, como antes; en Postgres un error además aborta
+  // la transacción, igual que con los UPDATE sueltos.
+  if (pendingLinkUpdates.length > 0) {
+    try {
+      const updated = await db
+        .update(schema.recipeIngredients)
+        .set({
+          productId: sql`CASE ${schema.recipeIngredients.id} ${sql.join(
+            pendingLinkUpdates.map(
+              (u) => sql`WHEN ${u.ingredientId} THEN ${u.productId}::int`,
+            ),
+            sql` `,
+          )} END`,
+          linkConfirmed: sql`CASE ${schema.recipeIngredients.id} ${sql.join(
+            pendingLinkUpdates.map(
+              (u) => sql`WHEN ${u.ingredientId} THEN ${u.linkConfirmed}::int`,
+            ),
+            sql` `,
+          )} END`,
+          linkConfirmedProductName: sql`CASE ${schema.recipeIngredients.id} ${sql.join(
+            pendingLinkUpdates.map(
+              (u) =>
+                sql`WHEN ${u.ingredientId} THEN ${u.linkConfirmedProductName}::text`,
+            ),
+            sql` `,
+          )} END`,
+        })
+        .where(
+          inArray(
+            schema.recipeIngredients.id,
+            pendingLinkUpdates.map((u) => u.ingredientId),
+          ),
+        )
+        .returning({ id: schema.recipeIngredients.id });
+      const updatedIds = new Set(updated.map((row) => row.id));
+      for (const entry of prepared) {
+        if (entry.relinkState) {
+          entry.relinkState.done = updatedIds.has(entry.ing.id);
+        }
+      }
+    } catch (err) {
+      console.error("No se pudo vincular solo el ingrediente", err);
+    }
+  }
+  for (const entry of prepared) {
+    const { ing, effName, baseQuantity, baseUnit } = entry;
+    if (!entry.product) {
+      if (entry.skipText) addSkip(entry.skipText);
+      continue;
+    }
+    const product = entry.product;
+    const relinkNotice: ((deducted: boolean) => string) | null =
+      entry.relinkState && entry.wrongName
+        ? (deducted: boolean) =>
+            entry.relinkState!.done
+              ? deducted
+                ? `${cleanProductName(effName)}: estaba vinculado a «${entry.wrongName}», que es otro producto; se ha vinculado solo a «${product.name}» y el descuento va contra ese. No se ha tocado «${entry.wrongName}»`
+                : `${cleanProductName(effName)}: estaba vinculado a «${entry.wrongName}», que es otro producto; se ha vinculado solo a «${product.name}», pero esta vez no se ha descontado nada. No se ha tocado «${entry.wrongName}»`
+              : `${cleanProductName(effName)}: estaba vinculado a «${entry.wrongName}», que es otro producto; no se ha podido re-vincular solo a «${product.name}» y se reintentará. No se ha tocado «${entry.wrongName}»`
+        : null;
     const portionOf = (memberId: number) =>
       portionByKey.get(`${ing.id}:${memberId}`);
     if (
@@ -5882,7 +6172,12 @@ function byMemberRecord(
 
 /** Aplica un descuento dentro de una transacción: bloquea cada
  * producto (FOR UPDATE, en orden de id), descuenta lo que haya y
- * registra lo que faltó por descontar. Nada desaparece en silencio. */
+ * registra lo que faltó por descontar. Nada desaparece en silencio.
+ * [PERF] Los bloqueos van en una sola consulta ordenada por id
+ * (mismo orden de bloqueo que antes, producto a producto), el
+ * descuento en un solo UPDATE y los movimientos en un solo
+ * INSERT; cantidades, orden de deducted/shortfall y registros
+ * resultantes son los mismos. */
 async function applyDeduction(
   tx: Tx,
   wanted: Map<number, DeductionEntry>,
@@ -5894,16 +6189,26 @@ async function applyDeduction(
 ): Promise<{ deducted: DeductionEntry[]; shortfall: DeductionEntry[] }> {
   const deducted: DeductionEntry[] = [];
   const shortfall: DeductionEntry[] = [];
-  const entries = [...wanted.values()].sort((a, b) => a.productId - b.productId);
+  const entries = [...wanted.values()]
+    .filter((want) => want.quantity > 0)
+    .sort((a, b) => a.productId - b.productId);
+  if (entries.length === 0) return { deducted, shortfall };
+  const lockedRows = await tx
+    .select()
+    .from(schema.products)
+    .where(
+      inArray(
+        schema.products.id,
+        entries.map((e) => e.productId),
+      ),
+    )
+    .orderBy(schema.products.id)
+    .for("update");
+  const lockedById = new Map(lockedRows.map((row) => [row.id, row]));
+  const updates: Array<{ id: number; quantity: number }> = [];
+  const movements: Array<typeof schema.stockMovements.$inferInsert> = [];
   for (const want of entries) {
-    if (want.quantity <= 0) continue;
-    const rows = await tx
-      .select()
-      .from(schema.products)
-      .where(eq(schema.products.id, want.productId))
-      .for("update")
-      .limit(1);
-    const product = rows[0];
+    const product = lockedById.get(want.productId);
     if (!product) {
       shortfall.push({ ...want });
       continue;
@@ -5930,14 +6235,8 @@ async function applyDeduction(
       Math.max(0, product.currentQuantity),
     );
     if (quantity > 0) {
-      await tx
-        .update(schema.products)
-        .set({
-          currentQuantity: sql`GREATEST(0, ${schema.products.currentQuantity} - ${quantity})`,
-          updatedAt: new Date(),
-        })
-        .where(eq(schema.products.id, product.id));
-      await tx.insert(schema.stockMovements).values({
+      updates.push({ id: product.id, quantity });
+      movements.push({
         productId: product.id,
         delta: -quantity,
         reason: "consumption",
@@ -5962,13 +6261,33 @@ async function applyDeduction(
       });
     }
   }
+  if (updates.length > 0) {
+    await tx
+      .update(schema.products)
+      .set({
+        currentQuantity: sql`GREATEST(0, ${schema.products.currentQuantity} - CASE ${schema.products.id} ${sql.join(
+          updates.map((u) => sql`WHEN ${u.id} THEN ${u.quantity}::double precision`),
+          sql` `,
+        )} END)`,
+        updatedAt: new Date(),
+      })
+      .where(
+        inArray(
+          schema.products.id,
+          updates.map((u) => u.id),
+        ),
+      );
+    await tx.insert(schema.stockMovements).values(movements);
+  }
   return { deducted, shortfall };
 }
 
 /** Devuelve cantidades al inventario dentro de una transacción,
  * convirtiendo desde la unidad guardada a la actual del producto.
  * Lo que no se puede devolver (producto borrado o unidad ya no
- * comparable) queda anotado en `skipped` con nombre y cantidad. */
+ * comparable) queda anotado en `skipped` con nombre y cantidad.
+ * [PERF] Mismo lote que applyDeduction: un bloqueo ordenado por
+ * id, un UPDATE y un INSERT de movimientos. */
 async function returnDeduction(
   tx: Tx,
   entries: DeductionEntry[],
@@ -5980,16 +6299,26 @@ async function returnDeduction(
 ): Promise<{ returned: DeductionEntry[]; skipped: string[] }> {
   const returned: DeductionEntry[] = [];
   const skipped: string[] = [];
-  const sorted = [...entries].sort((a, b) => a.productId - b.productId);
+  const sorted = [...entries]
+    .filter((entry) => entry.quantity > 0)
+    .sort((a, b) => a.productId - b.productId);
+  if (sorted.length === 0) return { returned, skipped };
+  const lockedRows = await tx
+    .select()
+    .from(schema.products)
+    .where(
+      inArray(
+        schema.products.id,
+        [...new Set(sorted.map((e) => e.productId))],
+      ),
+    )
+    .orderBy(schema.products.id)
+    .for("update");
+  const lockedById = new Map(lockedRows.map((row) => [row.id, row]));
+  const updateById = new Map<number, number>();
+  const movements: Array<typeof schema.stockMovements.$inferInsert> = [];
   for (const entry of sorted) {
-    if (entry.quantity <= 0) continue;
-    const rows = await tx
-      .select()
-      .from(schema.products)
-      .where(eq(schema.products.id, entry.productId))
-      .for("update")
-      .limit(1);
-    const product = rows[0];
+    const product = lockedById.get(entry.productId);
     if (!product) {
       skipped.push(
         `${entry.name}: no se pudieron devolver ${entry.quantity} ${entry.unit} porque el producto ya no está en el inventario`,
@@ -6019,14 +6348,11 @@ async function returnDeduction(
       );
       continue;
     }
-    await tx
-      .update(schema.products)
-      .set({
-        currentQuantity: sql`${schema.products.currentQuantity} + ${converted}`,
-        updatedAt: new Date(),
-      })
-      .where(eq(schema.products.id, product.id));
-    await tx.insert(schema.stockMovements).values({
+    updateById.set(
+      product.id,
+      (updateById.get(product.id) ?? 0) + converted,
+    );
+    movements.push({
       productId: product.id,
       delta: converted,
       reason: "manual",
@@ -6040,6 +6366,28 @@ async function returnDeduction(
       quantity: converted,
       unit: product.unit,
     });
+  }
+  if (updateById.size > 0) {
+    const updates = [...updateById.entries()].map(([id, quantity]) => ({
+      id,
+      quantity,
+    }));
+    await tx
+      .update(schema.products)
+      .set({
+        currentQuantity: sql`${schema.products.currentQuantity} + CASE ${schema.products.id} ${sql.join(
+          updates.map((u) => sql`WHEN ${u.id} THEN ${u.quantity}::double precision`),
+          sql` `,
+        )} END`,
+        updatedAt: new Date(),
+      })
+      .where(
+        inArray(
+          schema.products.id,
+          updates.map((u) => u.id),
+        ),
+      );
+    await tx.insert(schema.stockMovements).values(movements);
   }
   return { returned, skipped };
 }
@@ -6156,7 +6504,7 @@ async function parenRepairCandidates(
   tx: Tx,
   plan: typeof schema.mealPlans.$inferSelect,
   record: AutoDeduction,
-  opts?: { allowFuture?: boolean },
+  opts?: { allowFuture?: boolean; batch?: DeductionBatchContext },
 ): Promise<
   Array<{ product: ProductRow; skippedEntries: string[] }>
 > {
@@ -6172,19 +6520,35 @@ async function parenRepairCandidates(
     (entry) => skippedParenCandidateNames(entry).length > 0,
   );
   if (entries.length === 0) return [];
-  const productRows = await tx
-    .select()
-    .from(schema.products)
-    .where(eq(schema.products.householdId, plan.householdId))
-    .orderBy(schema.products.id)
-    .limit(1000);
+  // [PERF] Foto e índice compartidos por la pasada si los hay.
+  const sharedBatch =
+    opts?.batch && opts.batch.householdId === plan.householdId
+      ? opts.batch
+      : undefined;
+  let productRows: ProductRow[];
+  if (sharedBatch?.products) {
+    productRows = sharedBatch.products;
+  } else {
+    productRows = await tx
+      .select()
+      .from(schema.products)
+      .where(eq(schema.products.householdId, plan.householdId))
+      .orderBy(schema.products.id)
+      .limit(1000);
+    if (sharedBatch) {
+      sharedBatch.products = productRows;
+      sharedBatch.index = buildProductNameIndex(productRows);
+    }
+  }
+  const productIndex =
+    sharedBatch?.index ?? buildProductNameIndex(productRows);
   const byProduct = new Map<
     number,
     { product: ProductRow; skippedEntries: string[] }
   >();
   for (const entry of entries) {
     for (const name of skippedParenCandidateNames(entry)) {
-      const resolved = resolveUniqueProductByName(productRows, name);
+      const resolved = resolveUniqueProductByNameIndexed(productIndex, name);
       if (!resolved || resolved.via !== "paren") continue;
       // Registrado después del descuento: no se completa en
       // silencio (ver criterio arriba).
@@ -6210,7 +6574,7 @@ async function parenRepairAdditions(
   tx: Tx,
   plan: typeof schema.mealPlans.$inferSelect,
   record: AutoDeduction,
-  opts?: { allowFuture?: boolean },
+  opts?: { allowFuture?: boolean; batch?: DeductionBatchContext },
 ): Promise<{
   additions: Map<number, DeductionEntry>;
   byMemberAdditions: Map<number, DeductionEntry[]>;
@@ -6230,7 +6594,7 @@ async function parenRepairAdditions(
       repairedSkipped,
     };
   }
-  const calc = await computeMealDeductions(tx, plan);
+  const calc = await computeMealDeductions(tx, plan, undefined, opts?.batch);
   const wanted = recordWanted(record);
   for (const { product, skippedEntries } of candidates) {
     const total = calc.totals.get(product.id);
@@ -6296,7 +6660,7 @@ async function parenRepairAdditions(
     )) {
       const memberId = Number(memberIdText);
       if (!Number.isInteger(memberId) || memberId <= 0) continue;
-      const memberCalc = await computeMealDeductions(tx, plan, [memberId]);
+      const memberCalc = await computeMealDeductions(tx, plan, [memberId], opts?.batch);
       for (const { product } of candidates) {
         const total = memberCalc.totals.get(product.id);
         if (!total) continue;
@@ -6634,6 +6998,7 @@ function recordWanted(record: AutoDeduction): DeductionEntry[] {
 async function autoDeductPastMeals(
   db: Db,
   householdId: number,
+  batch: DeductionBatchContext = newDeductionBatchContext(householdId),
 ): Promise<void> {
   const today = madridToday();
   const householdRows = await db
@@ -6686,13 +7051,22 @@ async function autoDeductPastMeals(
         // N-M1: reclamar primero (bloqueo de la comida) y calcular
         // dentro, para que comensales/receta sean los de ese momento
         // y no los de antes de una edición simultánea.
+        // [PERF] Bloqueo de la comida y corte del hogar en una
+        // sola consulta (bloqueando solo la fila de la comida).
         const lockedRows = await tx
-          .select()
+          .select({
+            plan: schema.mealPlans,
+            autoDeductSince: schema.households.autoDeductSince,
+          })
           .from(schema.mealPlans)
+          .leftJoin(
+            schema.households,
+            eq(schema.households.id, householdId),
+          )
           .where(eq(schema.mealPlans.id, plan.id))
-          .for("update")
+          .for("update", { of: schema.mealPlans })
           .limit(1);
-        const locked = lockedRows[0];
+        const locked = lockedRows[0]?.plan;
         if (
           !locked ||
           locked.preparedAt != null ||
@@ -6704,12 +7078,7 @@ async function autoDeductPastMeals(
         // Alto 3 (1.0.58): la lista se leyó antes de bloquear; si
         // entre medias la comida se movió a mañana (o a antes del
         // corte, o de grupo), ya no toca descontarla hoy.
-        const houseRows = await tx
-          .select({ autoDeductSince: schema.households.autoDeductSince })
-          .from(schema.households)
-          .where(eq(schema.households.id, householdId))
-          .limit(1);
-        const sinceNow = houseRows[0]?.autoDeductSince ?? since;
+        const sinceNow = lockedRows[0]?.autoDeductSince ?? since;
         if (
           locked.householdId !== householdId ||
           locked.date < sinceNow ||
@@ -6720,20 +7089,15 @@ async function autoDeductPastMeals(
         const { totals, skipped, byMember } = await computeMealDeductions(
           tx,
           locked,
+          undefined,
+          batch,
         );
-        const claimed = await tx
-          .update(schema.mealPlans)
-          .set({ autoDeductedAt: new Date() })
-          .where(
-            and(
-              eq(schema.mealPlans.id, plan.id),
-              isNull(schema.mealPlans.preparedAt),
-              isNull(schema.mealPlans.autoDeductedAt),
-              isNull(schema.mealPlans.notMadeAt),
-            ),
-          )
-          .returning({ id: schema.mealPlans.id });
-        if (claimed.length === 0) return;
+        // [PERF] Sin UPDATE de reclamo suelto: la fila de la
+        // comida está bloqueada FOR UPDATE y ya se comprobó
+        // dentro de esta transacción que no estaba descontada;
+        // autoDeductedAt se escribe en el UPDATE final del
+        // registro, en la misma transacción (si algo falla, todo
+        // se revierte y la comida sigue sin descontar).
         const { deducted, shortfall } = await applyDeduction(tx, totals, {
           householdId,
           memberId: locked.createdBy,
@@ -6750,6 +7114,7 @@ async function autoDeductPastMeals(
         await tx
           .update(schema.mealPlans)
           .set({
+            autoDeductedAt: new Date(),
             autoDeduction: JSON.stringify(record),
             deduction: JSON.stringify(record),
           })
@@ -6791,6 +7156,7 @@ async function autoDeductPastMeals(
 async function repairParenSkippedDeductions(
   db: Db,
   householdId: number,
+  batch: DeductionBatchContext = newDeductionBatchContext(householdId),
 ): Promise<void> {
   const today = madridToday();
   const windowStart = new Date(Date.now() - PAREN_REPAIR_WINDOW_MS);
@@ -6853,7 +7219,7 @@ async function repairParenSkippedDeductions(
           byMemberAdditions,
           removedByMemberAdditions,
           repairedSkipped,
-        } = await parenRepairAdditions(tx, locked, record);
+        } = await parenRepairAdditions(tx, locked, record, { batch });
         if (additions.size === 0 && repairedSkipped.length === 0) return;
         const applied = await applyDeduction(tx, additions, {
           householdId,
@@ -7376,11 +7742,14 @@ export const Actions = {
       // la comida puesta y el resultado.
       await resolveExpiredProposals(db, hid);
       // Descuento automático de comidas pasadas (v1.0.52).
-      await autoDeductPastMeals(db, hid);
+      // [PERF] Una sola foto de productos + índice para el
+      // descuento y la reparación de esta lectura.
+      const deductionBatch = newDeductionBatchContext(hid);
+      await autoDeductPastMeals(db, hid, deductionBatch);
       // 1.0.63: completar el descuento ya hecho en parte por el
       // nombre con ejemplos entre paréntesis (pescado de Pablo),
       // una sola vez y con criterio acotado.
-      await repairParenSkippedDeductions(db, hid);
+      await repairParenSkippedDeductions(db, hid, deductionBatch);
       // v1.0.54: vincular filas pendientes cuyo nombre coincide
       // con un único producto registrado (arregla el estado ya
       // guardado de Pablo al actualizar, sin tocar cantidades).
