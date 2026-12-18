@@ -102,11 +102,33 @@ jobs:
       - name: Árbol completo (imports, journal, Dockerfile)
         run: bun scripts/check-server-publish.mjs
 
+      # [PERF] Cachés de descargas y del typecheck incremental. No
+      # apagan ni condicionan ningún paso: install sigue siendo
+      # --frozen-lockfile y tsc sigue chequeando todo lo cambiado
+      # (el tsbuildinfo guarda hashes y tsc los valida; un caché
+      # viejo no salta archivos modificados). Van DESPUÉS del chequeo
+      # de árbol para que los archivos restaurados no entren en él.
+      - name: Cache descargas de bun
+        uses: actions/cache@v4.3.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-
+
+      - name: Cache typecheck incremental
+        uses: actions/cache@v4.3.0
+        with:
+          path: .tsbuildinfo-check
+          key: tsc-${{ runner.os }}-${{ hashFiles('bun.lock', 'tsconfig.json') }}-${{ hashFiles('src/**/*.ts') }}
+          restore-keys: |
+            tsc-${{ runner.os }}-${{ hashFiles('bun.lock', 'tsconfig.json') }}-
+
       - name: Instalar dependencias (lockfile exacto)
         run: bun install --frozen-lockfile
 
       - name: Typecheck
-        run: bun x tsc --noEmit
+        run: bun x tsc --noEmit --incremental --tsBuildInfoFile .tsbuildinfo-check
 
       - name: Compilar el servidor (resuelve todos los imports)
         run: bun build src/server.ts --target=bun --outdir=/tmp/home-stuff-server-build
