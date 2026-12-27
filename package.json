@@ -19,7 +19,7 @@
     "typecheck": "bun x tsc --noEmit"
   },
   "type": "module",
-  "version": "1.0.50",
+  "version": "1.0.51",
   "optionalDependencies": {
     "sharp": "0.35.6"
   }

@@ -122,6 +122,17 @@
 // atómico). Al borrar un miembro se borran sus mensajes y al borrar un
 // grupo, todos sus mensajes (ver deleteMember y deleteHouseholdContents).
 //
+// Servidor 1.0.51 (app 1.0.65, sin migración): petición de Pablo
+// (2026-12-27) «que puedas poner el mismo dia que no se hizo x
+// comida». setMealNotMade ya no exige descuento automático previo:
+// marcar «no se hizo» hoy (o una futura) solo pone la marca y el
+// automático la respeta al pasar el día; si ya se descontó (a mano
+// al preparar o automático) devuelve lo descontado, y «sí se hizo»
+// vuelve al estado normal (descuenta al pasar el día si nunca se
+// descontó, o al instante si estaba preparada/descontada). La marca
+// sigue a la comida al moverla y manda sobre la propuesta ganadora,
+// como hasta ahora. Sin acciones nuevas (60).
+//
 // Servidor 1.0.50 (app 1.0.63, sin migración): caso real de
 // Pablo (2026-12-16): «Pescado blanco (merluza,bacalao,Rosada,
 // rape,tilapia…)» 250 g salía «sin registrar» y no descontaba
@@ -12830,7 +12841,7 @@ export const Actions = {
 
   setMealNotMade: defineAction({
     description:
-      "Marca una comida pasada descontada automáticamente como «no se hizo» (devuelve cantidades) o «sí se hizo» (vuelve a descontar lo que tocaba, incluido lo que antes faltó).",
+      "Marca una comida como «no se hizo» también el mismo día: si aún no se descontó, solo queda la marca y no se descuenta al pasar el día; si ya se descontó (preparada a mano o automáticamente) devuelve las cantidades. «Sí se hizo» deshace la marca: si nunca se descontó vuelve a contar para el descuento al pasar el día, y si estaba preparada o descontada vuelve a descontar al instante lo que tocaba, incluido lo que antes faltó. Nunca suma ni descuenta dos veces.",
     request: z.object({
       mealPlanId: z.number().int().positive(),
       notMade: z.boolean(),
@@ -12852,11 +12863,29 @@ export const Actions = {
         await lockHouseholdAndAssert(tx, account, plan.householdId as number, args.memberId);
         const current = await lockMealPlan(tx, args.mealPlanId);
         if (current.householdId !== plan.householdId) throw new Error("La comida cambió de grupo. Vuelve a intentarlo.");
-        if (current.preparedAt != null) throw new Error("Esta comida ya se preparó a mano y su consumo ya se descontó.");
-        if (current.autoDeductedAt == null) throw new Error("Esta comida no se descontó automáticamente, así que no hay nada que devolver.");
+        // 1.0.65 (Pablo, 2026-12-27): «no se hizo» también el mismo
+        // día. Tres estados, sin sumar ni descontar dos veces:
+        //  - aún sin descontar (hoy, futura o anterior al corte):
+        //    solo se pone/quita la marca; el automático ya excluye
+        //    las marcadas, así que al pasar el día no descuenta, y
+        //    al deshacer vuelve a contar (descuenta al pasar el
+        //    día, o al leer el estado si ya pasó y no es anterior
+        //    al corte de arranque).
+        //  - ya descontada (preparada a mano o automática): marcar
+        //    devuelve lo descontado y deshacer re-descuenta al
+        //    instante lo que tocaba (wanted guardado).
+        // preparedAt/autoDeductedAt se conservan con la marca: es
+        // lo que distingue «estaba preparada» al deshacer, y
+        // mealIsDeducted ya tiene en cuenta notMadeAt en todas
+        // partes (borrar, mover, comensales, propuesta, serie).
         const record = planDeductionRecord(current);
         if (args.notMade) {
           if (current.notMadeAt != null) return;
+          if (!mealIsDeducted(current)) {
+            await tx.update(schema.mealPlans).set({ notMadeAt: new Date() }).where(eq(schema.mealPlans.id, current.id));
+            await tx.insert(schema.activityLog).values({ householdId: current.householdId, memberId: args.memberId ?? null, type: "meal", description: `«${current.dishName}» no se hizo: no se descontará del inventario` });
+            return;
+          }
           const back = await returnDeduction(tx, record.deducted, { householdId: current.householdId, memberId: args.memberId ?? null, note: `No se hizo «${current.dishName}»: devuelto al inventario` });
           result.returned = back.returned;
           result.skipped = [...back.skipped];
@@ -12868,11 +12897,26 @@ export const Actions = {
             ...record,
             skipped: [...new Set([...record.skipped, ...result.skipped])],
           };
-          await tx.update(schema.mealPlans).set({ deduction: JSON.stringify(nextRecord), autoDeduction: JSON.stringify(nextRecord) }).where(eq(schema.mealPlans.id, current.id));
+          // 1.0.65: si solo estaba preparada a mano no se finge un
+          // descuento automático escribiendo autoDeduction.
+          await tx.update(schema.mealPlans).set({ deduction: JSON.stringify(nextRecord), ...(current.autoDeductedAt != null ? { autoDeduction: JSON.stringify(nextRecord) } : {}) }).where(eq(schema.mealPlans.id, current.id));
           await tx.update(schema.mealPlans).set({ notMadeAt: new Date() }).where(eq(schema.mealPlans.id, current.id));
           await tx.insert(schema.activityLog).values({ householdId: current.householdId, memberId: args.memberId ?? null, type: "meal", description: `«${current.dishName}» no se hizo${back.returned.length ? `: ha vuelto al inventario ${back.returned.map((d) => `${d.name} ${d.quantity} ${d.unit}`).join(", ")}` : ""}${back.skipped.length ? `; no se pudo devolver: ${back.skipped.join("; ")}` : ""}` });
         } else {
           if (current.notMadeAt == null) return;
+          if (current.preparedAt == null && current.autoDeductedAt == null) {
+            // 1.0.65: nunca se descontó (marcada hoy/futura o
+            // anterior al corte). Deshacer solo quita la marca:
+            // descuenta el automático al pasar el día (o al leer
+            // el estado si el día ya pasó y no es anterior al
+            // corte, que sigue intacto). Se limpia el registro
+            // que pudiera dejar un cambio de comensales con la
+            // marca puesta: el automático calcula de los
+            // comensales de ese momento, una sola vez.
+            await tx.update(schema.mealPlans).set({ notMadeAt: null, deduction: null, autoDeduction: null }).where(eq(schema.mealPlans.id, current.id));
+            await tx.insert(schema.activityLog).values({ householdId: current.householdId, memberId: args.memberId ?? null, type: "meal", description: `«${current.dishName}» sí se hizo: vuelve a contar y se descontará del inventario al pasar el día` });
+            return;
+          }
           // N-M2: registro heredado sin wanted: se recalcula desde
           // la receta para no re-descontar solo lo que constaba, y
           // se avisa de que es una reconstrucción.
@@ -12882,7 +12926,15 @@ export const Actions = {
           const legacyWarning = legacyRecordWarning(current, record);
           const calcSkipped: string[] = [];
           let legacyRecomputed = false;
-          if (record.legacy && current.recipeId != null) {
+          // 1.0.65: preparada antigua sin ningún registro guardado
+          // (deduction y autoDeduction nulos): al deshacer se
+          // reconstruye desde la receta como en el heredado, en
+          // vez de re-descontar cero en silencio. Si el registro
+          // existe aunque wanted sea cero (sin ingredientes
+          // vinculados), no se recalcula: ya constaba.
+          const sinRegistro =
+            current.deduction == null && current.autoDeduction == null;
+          if ((record.legacy || sinRegistro) && current.recipeId != null) {
             const calc = await computeMealDeductions(tx, current);
             calcSkipped.push(...calc.skipped);
             if (calc.totals.size > 0) {
@@ -12955,7 +13007,7 @@ export const Actions = {
           result.shortfall = applied.shortfall;
           result.skipped = [...new Set([...result.skipped, ...calcSkipped, ...record.skipped.filter((s) => !s.includes("faltaron") && !repairedSkipped.includes(s)), ...(legacyWarning ? [legacyWarning] : []), ...applied.shortfall.map(shortfallText)])];
           const nextRecord: AutoDeduction = { deducted: applied.deducted, skipped: result.skipped, shortfall: applied.shortfall, wanted: wantedEntries, ...(byMember ? { byMember } : {}), ...(removedByMember ? { removedByMember } : {}), ...(record.legacy ? { legacy: true } : {}) };
-          await tx.update(schema.mealPlans).set({ notMadeAt: null, autoDeduction: JSON.stringify(nextRecord), deduction: JSON.stringify(nextRecord) }).where(eq(schema.mealPlans.id, current.id));
+          await tx.update(schema.mealPlans).set({ notMadeAt: null, deduction: JSON.stringify(nextRecord), ...(current.autoDeductedAt != null ? { autoDeduction: JSON.stringify(nextRecord) } : {}) }).where(eq(schema.mealPlans.id, current.id));
           await tx.insert(schema.activityLog).values({ householdId: current.householdId, memberId: args.memberId ?? null, type: "meal", description: `«${current.dishName}» sí se hizo: se ha vuelto a descontar del inventario${applied.deducted.length ? ` (${applied.deducted.map((d) => `${d.name} −${d.quantity} ${d.unit}`).join(", ")})` : ""}${applied.shortfall.length ? `; faltó por descontar: ${applied.shortfall.map((d) => `${d.name} ${d.quantity} ${d.unit}`).join(", ")}` : ""}` });
         }
       });
