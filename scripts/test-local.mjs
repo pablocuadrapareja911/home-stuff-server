@@ -108,7 +108,7 @@ eq(health.ok, true, "health.ok");
 eq(health.db, "postgres", "health.db = postgres");
 eq(health.storage, "disk", "health.storage = disk (sin credenciales Supabase)");
 eq(health.actions, 60, "health.actions = 60 (1.0.58: fuera IA, entra setMealAlternative)");
-eq(health.version, "1.0.50", "health.version = 1.0.50 (desde package.json)");
+eq(health.version, "1.0.51", "health.version = 1.0.51 (desde package.json)");
 check("health.codeFingerprint: 12 hex", /^[0-9a-f]{12}$/.test(health.codeFingerprint ?? ""), `(obtenido ${health.codeFingerprint})`);
 check("health.imageEncoder conocido", ["bun", "sharp"].includes(health.imageEncoder), `(obtenido ${health.imageEncoder})`);
 const healthRes = await fetch(`${BASE}/health`);
@@ -1070,9 +1070,11 @@ await expectError(
 );
 
 console.log("== Comentarios en las propuestas (v1.0.34) ==");
+// Fecha relativa (1.0.65): la fija 2026-12-20 caducó y proposeMeal
+// rechaza fechas pasadas; mañana siempre vale.
 const prop = await call(
   "proposeMeal",
-  { date: "2026-12-20", mealSlot: "almuerzo", dishName: "Tortilla", proposedBy: pabloSuegraMember.id },
+  { date: new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Madrid", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(Date.now() + 86400000)), mealSlot: "almuerzo", dishName: "Tortilla", proposedBy: pabloSuegraMember.id },
   pabloToken,
 );
 await call(
@@ -2118,7 +2120,9 @@ eq(await stock56(arroz56.id), 1200, "no se hizo suma de vuelta");
 const preparado56 = await call("markMealPrepared", { mealPlanId: planArroz56.id, memberId: lucia56Member.id, deductions: [{ productId: arroz56.id, quantity: 500, unit: "g" }] }, luciaToken);
 eq(preparado56.deducted[0]?.quantity, 500, "preparar tras no-se-hizo descuenta una vez");
 eq(await stock56(arroz56.id), 700, "preparar descuenta 500 g");
-await expectError("S-H3: sí-se-hizo tras preparar no re-descuenta", () => call("setMealNotMade", { mealPlanId: planArroz56.id, notMade: false, memberId: lucia56Member.id }, luciaToken), "preparó a mano");
+// 1.0.65: «sí se hizo» sin marca puesta es idempotente (no error):
+// lo que importa es que no re-descuenta.
+await call("setMealNotMade", { mealPlanId: planArroz56.id, notMade: false, memberId: lucia56Member.id }, luciaToken);
 eq(await stock56(arroz56.id), 700, "S-H3: sin doble descuento");
 // Comensales, mover y borrar devuelven/ajustan.
 const pasta56 = await mkProduct56("Pasta QA56", 1000, "g");
@@ -3055,6 +3059,34 @@ st58 = await estado59();
 const filaAoveRow63 = st58.shoppingItems.find((i) => i.id === filaAove63.id);
 check("1.0.63 compra: 1 unidades de AOVE con nota no suma 1 ml en silencio", filaAoveRow63.productId == null && filaAoveRow63.unit === "unidades");
 
+
+// ---------- 1.0.65: «no se hizo» el mismo día ----------
+console.log("== 1.0.65 servidor: no se hizo hoy ==");
+const arroz65 = await mk63("Arroz QA65", 1000, "g");
+const receta65 = await call("createRecipe", { name: "Arroz QA65 receta", householdId: hid58, createdBy: me58, ingredients: [{ productId: arroz65.id, name: "Arroz QA65", quantity: 200, unit: "g" }] }, tok58);
+// Caso exacto: hoy marcada, pasa el día (se mueve a ayer), no baja.
+const plan65a = await plan63(receta65.id, "Arroz QA65 receta", madridDay(0), "cena");
+await call("setMealNotMade", { mealPlanId: plan65a.id, notMade: true, memberId: me58 }, tok58);
+eq(await stock58(arroz65.id), 1000, "1.0.65: marcar hoy no toca el inventario (1000)");
+await call("updateMealPlan", { mealPlanId: plan65a.id, scope: "single", date: madridDay(-1) }, tok58);
+eq(await stock58(arroz65.id), 1000, "1.0.65: al pasar el día no descuenta (1000)");
+await call("setMealNotMade", { mealPlanId: plan65a.id, notMade: false, memberId: me58 }, tok58);
+eq(await stock58(arroz65.id), 800, "1.0.65: deshacer en día anterior descuenta una vez (800)");
+// Deshacer hoy: descuenta al pasar el día, una sola vez.
+const plan65b = await plan63(receta65.id, "Arroz QA65 receta", madridDay(0), "almuerzo");
+await call("setMealNotMade", { mealPlanId: plan65b.id, notMade: true, memberId: me58 }, tok58);
+await call("setMealNotMade", { mealPlanId: plan65b.id, notMade: false, memberId: me58 }, tok58);
+eq(await stock58(arroz65.id), 800, "1.0.65: deshacer hoy no descuenta al instante (800)");
+await call("updateMealPlan", { mealPlanId: plan65b.id, scope: "single", date: madridDay(-1) }, tok58);
+eq(await stock58(arroz65.id), 600, "1.0.65: al pasar el día descuenta 200 una vez (600)");
+// Preparada hoy: no se hizo devuelve, sí se hizo re-descuenta.
+const plan65c = await plan63(receta65.id, "Arroz QA65 receta", madridDay(0), "desayuno");
+await call("markMealPrepared", { mealPlanId: plan65c.id, memberId: me58, deductions: [{ productId: arroz65.id, quantity: 200, unit: "g" }] }, tok58);
+eq(await stock58(arroz65.id), 400, "1.0.65: preparar hoy descuenta (400)");
+await call("setMealNotMade", { mealPlanId: plan65c.id, notMade: true, memberId: me58 }, tok58);
+eq(await stock58(arroz65.id), 600, "1.0.65: no se hizo tras preparar devuelve (600)");
+await call("setMealNotMade", { mealPlanId: plan65c.id, notMade: false, memberId: me58 }, tok58);
+eq(await stock58(arroz65.id), 400, "1.0.65: sí se hizo tras preparar re-descuenta al instante (400)");
 
 console.log(`\nResultado: ${passed} OK, ${failed} fallos`);
 process.exit(failed ? 1 : 0);
